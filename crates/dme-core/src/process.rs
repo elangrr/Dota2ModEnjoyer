@@ -13,11 +13,17 @@ pub fn is_dota_running() -> bool {
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
 
+        const DOTA: &[u8] = b"dota2.exe";
         let mut found = false;
         let mut more = Process32FirstW(snapshot, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("dota2.exe") {
+            if len == DOTA.len()
+                && entry.szExeFile[..len]
+                    .iter()
+                    .zip(DOTA)
+                    .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+            {
                 found = true;
                 break;
             }

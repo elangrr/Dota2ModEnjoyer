@@ -20,7 +20,7 @@ pub fn write_atomic_with<T>(path: &Path, mut write: impl FnMut(&mut BufWriter<Fi
     let tmp = temp_sibling(path);
     let written = patiently(|| {
         let file = File::create(&tmp)?;
-        let mut out = BufWriter::new(file);
+        let mut out = BufWriter::with_capacity(256 * 1024, file);
         let value = write(&mut out)?;
         out.flush()?;
         out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()?;

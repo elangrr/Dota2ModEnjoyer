@@ -1148,7 +1148,7 @@ Two files keep apart what the player wants and what is in the game.
   was made from, the number of the rewrite rules it was made by, which heroes got the effects
   of events, and the tag of any in-game shop builds (`shop_builds_tag`, 6.6). The number goes up
   whenever sections 3.3, 3.4, 3.14 to 3.26 or 6.6 change what is written
-  for the same picks; it is 15 now. The file is deleted before the first of the game's files is
+  for the same picks; it is 16 now. The file is deleted before the first of the game's files is
   written and written again after the last, so that a write that fails on the way leaves no
   picks that pass for the ones in the game, and the next Play writes them all. Going back to
   normal Dota deletes it too.
@@ -1805,8 +1805,9 @@ hero's model is (Juggernaut's, in `hero_base`, 3.3):
 1. The default item that stands for the hero as a whole, the one of `hero_base`, takes the
    persona's look (3.3, 3.4), without its block of type `persona`. A hero without a default for
    `hero_base` (10 of the 12 persona heroes) has it on the default of `persona_selector`, and the
-   persona's non-`persona`, non-`entity_model` visuals (sounds, particles, ability icons) are
-   mirrored onto an always-worn hero default slot so they also take effect online.
+   persona's non-model asset modifiers (such as sounds, particles, and ability icons, excluding
+   `styles`, `alternate_icons`, `spawn_in_loadout_only`, and `npc_dota_loadout_generic` blocks)
+   are mirrored onto an always-worn hero default slot so they also take effect online.
 2. Picking a persona set or any `*_persona_N` piece automatically includes and activates the
    hero's matching `persona_selector` item (27 of 30 persona sets in `items_game.txt` omit
    `persona_selector`), even when the player does not own the persona.
@@ -1886,14 +1887,17 @@ game looks for the default's own:
 2. The picked model's compiled file goes in the package under the default model's name:
    `models/heroes/dragon_knight/weapon.vmdl_c` holds the bytes of the picked sword's
    `.vmdl_c`. A compiled model names its materials and the rest by their full paths (2.13), so
-   it finds them where it is put. Unused hero default slots cleared for a persona (3.22) receive
-   `models/props_nature/prop_null.vmdl_c` under their default model's name.
-3. `"type" "additional_wearable"` blocks on rewritten hero default items are reconciled against
-   the vanilla default item's own `additional_wearable`s: paired blocks (such as Phoenix's default
-   `phoenix_wings_fx.vmdl` receiving a picked back's `*_fx.vmdl`) are placed at the default's
-   precached path and rewritten back to it; leftover vanilla `additional_wearable`s are hidden
-   with `prop_null.vmdl`; extra unprecached `additional_wearable` blocks that have no vanilla slot
-   are stripped so they cannot spawn a red `ERROR`.
+   it finds them where it is put. Only unused hero default slots intentionally cleared for a
+   persona (3.22, `Plan::bare`) receive `models/props_nature/prop_null.vmdl_c` under their default
+   model's name; non-persona multi-model variant keys (such as Tiny or Night Stalker) are never
+   replaced with the empty model.
+3. `"type" "additional_wearable"` blocks on rewritten hero default items (in the active first
+   style; non-default styles are stripped) are reconciled against the vanilla default item's own
+   `additional_wearable`s: paired blocks (such as Phoenix's default `phoenix_wings_fx.vmdl`
+   receiving a picked back's `*_fx.vmdl`) are placed at the default's precached path and rewritten
+   back to it; leftover vanilla `additional_wearable`s are hidden with `prop_null.vmdl`; extra
+   unprecached `additional_wearable` blocks that have no vanilla slot are stripped so they cannot
+   spawn a red `ERROR`.
 4. Everything else of the rewrite stays: the picked item's effects, name, icon, portrait and
    the skin of a style (3.4). The model of a style is the one that is put in place: 3.4 works
    in the first style too where it names a model of its own (146 items on build 6975, 11 of
@@ -1935,12 +1939,13 @@ So the game is given the sound the server asks for, made like the item's. After 
    did not have in Valve's, each once, in the order of the items. Of a block marked for a style,
    only those for the first count, the style the game shows a default item in (3.4). Blocks for
    ability effects count wherever they ride (3.14).
-2. A swap is made if the event it swaps from is in a hero's own file of events and the one it
-   swaps to is in one of them too. Events elsewhere are shared by every hero, such as Blink
-   Dagger's and the teleport's: making one of them like an item's would give every hero that
-   sound, and they are left alone (8 swaps of 4 items on build 6975, among them Zeus's and
-   Earthshaker's arcanas for Blink Dagger and Tinker's Mecha Boots for the teleport). So are
-   two of Disruptor's, whose event no file has.
+2. A swap is made if both the event it swaps from and the event it swaps to live in the same
+   hero's file of sound events (`game_sounds_heroes/`). Cross-hero swaps are left alone because the
+   target file lacks the other hero's `RERL` `.vsnd` dependencies. Events elsewhere are shared by
+   every hero, such as Blink Dagger's and the teleport's: making one of them like an item's would
+   give every hero that sound, and they are left alone (8 swaps of 4 items on build 6975, among
+   them Zeus's and Earthshaker's arcanas for Blink Dagger and Tinker's Mecha Boots for the
+   teleport). So are two of Disruptor's, whose event no file has.
 3. The event swapped from becomes a copy of the event swapped to, as the game has it. Where two
    swaps are of the same event, the first is made. A swap whose event plays the hero's own event
    along with it, through another event or not, is left alone, as the copy would play itself;
@@ -1974,21 +1979,25 @@ four kinds of blocks in `visuals`:
   `models/heroes/lycan/lycan_wolf.vmdl` for Lycan's Shapeshift, and also Terrorblade's
   Metamorphosis, Dragon Knight's dragon, Lone Druid's and Muerta's true forms and Undying's
   golem.
-- `entity_model` whose `asset` is a hero summon/unit (`npc_dota_phoenix_sun`,
+- `entity_model` or `entity_clientside_model` whose `asset` is a hero summon/unit (`npc_dota_phoenix_sun`,
   `npc_dota_warlock_golem`, `npc_dota_visage_familiar`, `npc_dota_shadow_shaman_ward`, etc.) or
-  world ward (`npc_dota_observer_wards`, `npc_dota_sentry_wards`), resolved to its precached
-  default model via `scripts/npc/npc_units.txt` (`UnitFiles`).
+  world ward/creep/structure/Roshan (`npc_dota_observer_wards`, `npc_dota_sentry_wards`,
+  `radiant_creeps`, etc.), resolved to its precached default model via `scripts/npc/npc_units.txt`
+  (`UnitFiles`).
 - `courier` and `courier_flying` on the world courier default item, placed at Valve's default
   courier paths (`models/props_gameplay/donkey*.vmdl`).
 
 After the rewrite and 3.24, `bodies::place_all` places each picked model at the server-precached
-default path (`models/heroes/`, `particles/models/heroes/`, or `models/props_gameplay/` for
-wards/couriers) AND rewrites the block's `"modifier"` inside `items_game.txt` back to that default
-path so the client never asks for an unprecached `.vmdl`. Swaps are left out where the target is
-outside those folders, where the model is swapped for itself, where the game lacks the item's
-model, or where another placement already claimed that path for a different model. On build 6975,
-145 items of heroes swap a body; `dme dev bodies` puts 150 of their 151 swaps in place, the one
-left being a model swapped for itself.
+default path (`models/heroes/`, `particles/models/heroes/`, or `models/props_gameplay/` /
+`models/creeps/` / `models/props_structures/` for world units) AND rewrites the block's
+`"modifier"` inside `items_game.txt` back to that default path so the client never asks for an
+unprecached `.vmdl`. If multiple blocks share the same default target (such as distinct observer and
+sentry ward models targeting `default_ward.vmdl`), later blocks still rewrite their `"modifier"` to
+that placed path; any non-vanilla `.vmdl` swap block that cannot be placed at a precached path (and
+non-vanilla world `additional_wearable`/`model` blocks) is stripped rather than left dangling. Swaps
+are left out where the target is outside those folders, where the model is swapped for itself, or
+where the game lacks the item's model. On build 6975, 145 items of heroes swap a body;
+`dme dev bodies` puts 150 of their 151 swaps in place, the one left being a model swapped for itself.
 
 Left out on purpose: the models of a hex (`hex_model`), as the item database names most of them
 only as `hex` and the game's files do not say which model each hero's hex is, nor whether

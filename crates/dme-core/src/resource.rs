@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -39,6 +40,39 @@ pub fn references(file: &[u8]) -> Result<Vec<String>> {
 const CHECKED: [&str; 4] = [".vpcf", ".vtex", ".vmat", ".vmdl"];
 const NAMING: [&str; 3] = [".vpcf", ".vmat", ".vmdl"];
 
+const RERL_PREFIX_BYTES: usize = 16 * 1024;
+
+fn references_from_prefix(prefix: &[u8]) -> Option<Vec<String>> {
+    let u32_at = |at: usize| -> Option<usize> {
+        prefix.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let blocks_at = 8usize.checked_add(u32_at(8)?)?;
+    let block_count = u32_at(12)?.min(64);
+    let table_end = blocks_at.checked_add(12 * block_count)?;
+    if table_end > prefix.len() {
+        return None;
+    }
+    let mut rerl: Option<(usize, usize)> = None;
+    for index in 0..block_count {
+        let entry = blocks_at + 12 * index;
+        if &prefix[entry..entry + 4] == b"RERL" {
+            let start = entry + 4 + u32_at(entry + 4)?;
+            let len = u32_at(entry + 8)?;
+            rerl = Some((start, len));
+        }
+    }
+    let Some((start, len)) = rerl else {
+        return Some(Vec::new());
+    };
+    if start.checked_add(len).is_some_and(|end| end <= prefix.len()) {
+        references(prefix).ok()
+    } else {
+        None
+    }
+}
+
+type NameIndex = HashMap<(String, String), Vec<u32>>;
+
 pub struct Wholeness<'a> {
     archive: &'a Archive,
     core: Option<Archive>,
@@ -47,6 +81,7 @@ pub struct Wholeness<'a> {
     waiting_at: RefCell<HashMap<String, usize>>,
     gone: RefCell<BTreeSet<String>>,
     stand_ins: RefCell<BTreeMap<String, String>>,
+    by_name: RefCell<Option<NameIndex>>,
     open: OpenFiles,
 }
 
@@ -62,6 +97,7 @@ impl<'a> Wholeness<'a> {
             waiting_at: RefCell::new(HashMap::new()),
             gone: RefCell::new(BTreeSet::new()),
             stand_ins: RefCell::new(BTreeMap::new()),
+            by_name: RefCell::new(None),
             open: OpenFiles::default(),
         }
     }
@@ -70,11 +106,28 @@ impl<'a> Wholeness<'a> {
         let (folders, file) = compiled.rsplit_once('/')?;
         let (name, ext) = file.rsplit_once('.')?;
         let wanted: Vec<&str> = folders.split('/').collect();
-        let one_folder_apart = |path: &String| {
+        let one_folder_apart = |path: &str| {
             let there: Vec<&str> = path.rsplit_once('/').map_or(Vec::new(), |(folders, _)| folders.split('/').collect());
             there.len() == wanted.len() && there.iter().zip(&wanted).filter(|(there, wanted)| !there.eq_ignore_ascii_case(wanted)).count() == 1
         };
-        let mut near = self.archive.named(name, ext).into_iter().filter(one_folder_apart);
+        let mut by_name = self.by_name.borrow_mut();
+        let index = by_name.get_or_insert_with(|| {
+            let entries = self.archive.entries();
+            let mut map: HashMap<(String, String), Vec<u32>> = HashMap::with_capacity(entries.len() / 2);
+            for (idx, entry) in entries.iter().enumerate() {
+                let (_, n, e) = self.archive.entry_parts(entry);
+                let n = String::from_utf8_lossy(n).to_ascii_lowercase();
+                let e = String::from_utf8_lossy(e).to_ascii_lowercase();
+                map.entry((n, e)).or_default().push(idx as u32);
+            }
+            map
+        });
+        let candidates = index.get(&(name.to_ascii_lowercase(), ext.to_ascii_lowercase()))?;
+        let entries = self.archive.entries();
+        let mut near = candidates
+            .iter()
+            .map(|&idx| self.archive.path_of(&entries[idx as usize]))
+            .filter(|path| one_folder_apart(path));
         let found = near.next()?;
         near.next().is_none().then_some(found)
     }
@@ -83,10 +136,18 @@ impl<'a> Wholeness<'a> {
         self.stand_ins.borrow().iter().map(|(named, there)| (named.clone(), there.clone())).collect()
     }
 
-    fn find(&self, compiled: &str) -> Option<(&Archive, String)> {
-        let archives = || std::iter::once(self.archive).chain(self.core.as_ref());
-        let paths = [compiled.to_string(), format!("{INTERFACE_PICTURES}{compiled}")];
-        paths.into_iter().find_map(|path| Some((archives().find(|archive| archive.contains(&path))?, path)))
+    fn find<'s, 'c>(&'s self, compiled: &'c str) -> Option<(&'s Archive, Cow<'c, str>)> {
+        if self.archive.contains(compiled) {
+            return Some((self.archive, Cow::Borrowed(compiled)));
+        }
+        if let Some(core) = self.core.as_ref().filter(|c| c.contains(compiled)) {
+            return Some((core, Cow::Borrowed(compiled)));
+        }
+        let ui_path = format!("{INTERFACE_PICTURES}{compiled}");
+        if self.archive.contains(&ui_path) {
+            return Some((self.archive, Cow::Owned(ui_path)));
+        }
+        self.core.as_ref().filter(|c| c.contains(&ui_path)).map(|c| (c, Cow::Owned(ui_path)))
     }
 
     pub fn gone(&self) -> Vec<String> {
@@ -114,7 +175,7 @@ impl<'a> Wholeness<'a> {
         let found = self.find(&compiled).or_else(|| {
             let there = self.stand_in(&compiled)?;
             self.stand_ins.borrow_mut().insert(compiled.clone(), there.clone());
-            Some((self.archive, there))
+            Some((self.archive, Cow::Owned(there)))
         });
         let (whole, leans_on) = match found {
             None => {
@@ -122,14 +183,25 @@ impl<'a> Wholeness<'a> {
                 (false, None)
             }
             Some(_) if !NAMING.iter().any(|ending| path.ends_with(ending)) => (true, None),
-            Some((archive, at)) => match archive.read_keeping_open(&at, &self.open) {
-                Ok(Some(file)) => {
-                    let parts = references(&file).unwrap_or_default();
-                    let answers = parts.iter().filter(|named| !named.eq_ignore_ascii_case(path)).map(|named| self.look(&normal(named)));
-                    answers.fold((true, None), |(whole, first), (part, on)| (whole && part, first.into_iter().chain(on).min()))
+            Some((archive, at)) => {
+                let parts = match archive.read_prefix_keeping_open(&at, &self.open, RERL_PREFIX_BYTES) {
+                    Ok(Some(prefix)) => match references_from_prefix(&prefix) {
+                        Some(parts) => Some(parts),
+                        None => match archive.read_keeping_open(&at, &self.open) {
+                            Ok(Some(file)) => Some(references(&file).unwrap_or_default()),
+                            _ => None,
+                        },
+                    },
+                    _ => None,
+                };
+                match parts {
+                    Some(parts) => {
+                        let answers = parts.iter().filter(|named| !named.eq_ignore_ascii_case(path)).map(|named| self.look(&normal(named)));
+                        answers.fold((true, None), |(whole, first), (part, on)| (whole && part, first.into_iter().chain(on).min()))
+                    }
+                    None => (false, None),
                 }
-                _ => (false, None),
-            },
+            }
         };
         if leans_on.is_some_and(|on| on < place) {
             return (whole, leans_on);

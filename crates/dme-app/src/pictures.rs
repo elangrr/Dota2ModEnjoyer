@@ -11,10 +11,12 @@ const LARGEST_SIDE: u32 = 256;
 const LOADERS: usize = 3;
 const MOST_WAITING: usize = 240;
 const MOST_KEPT: usize = 500;
+const MAX_UPLOADS_PER_FRAME: usize = 16;
 
 pub struct Pictures {
     ctx: egui::Context,
     known: HashMap<String, Slot>,
+    loading_count: usize,
     wanted: Vec<String>,
     shared: Arc<Shared>,
     read: Receiver<(String, Option<egui::ColorImage>)>,
@@ -50,25 +52,35 @@ impl Pictures {
                 .spawn(move || load_pictures(&shared, &sender, &ctx))
                 .expect("a thread can be started");
         }
-        Pictures { ctx: ctx.clone(), known: HashMap::new(), wanted: Vec::new(), shared, read, frame: 0 }
+        Pictures { ctx: ctx.clone(), known: HashMap::new(), loading_count: 0, wanted: Vec::new(), shared, read, frame: 0 }
     }
 
     pub fn use_archive(&mut self, archive: Arc<Archive>) {
         *self.shared.archive.lock().unwrap_or_else(PoisonError::into_inner) = Some(archive);
         self.known.clear();
+        self.loading_count = 0;
     }
 
     pub fn begin_frame(&mut self) {
         self.frame += 1;
-        while let Ok((path, image)) = self.read.try_recv() {
+        let mut uploaded = 0usize;
+        while uploaded < MAX_UPLOADS_PER_FRAME
+            && let Ok((path, image)) = self.read.try_recv()
+        {
             let slot = match image {
                 Some(image) => {
+                    uploaded += 1;
                     let texture = self.ctx.load_texture(path.as_str(), image, egui::TextureOptions::LINEAR);
                     Slot::Ready { texture, shown: self.frame }
                 }
                 None => Slot::Missing,
             };
-            self.known.insert(path, slot);
+            if matches!(self.known.insert(path, slot), Some(Slot::Loading)) {
+                self.loading_count = self.loading_count.saturating_sub(1);
+            }
+        }
+        if uploaded == MAX_UPLOADS_PER_FRAME {
+            self.ctx.request_repaint();
         }
         if self.frame.is_multiple_of(120) {
             self.forget_old();
@@ -84,7 +96,9 @@ impl Pictures {
         if waiting.len() > MOST_WAITING {
             let stale = waiting.len() - MOST_WAITING;
             for path in waiting.drain(..stale) {
-                self.known.remove(&path);
+                if matches!(self.known.remove(&path), Some(Slot::Loading)) {
+                    self.loading_count = self.loading_count.saturating_sub(1);
+                }
             }
         }
         drop(waiting);
@@ -100,6 +114,7 @@ impl Pictures {
             Some(Slot::Loading | Slot::Missing) => None,
             None => {
                 self.known.insert(path.to_string(), Slot::Loading);
+                self.loading_count += 1;
                 self.wanted.push(path.to_string());
                 None
             }
@@ -107,7 +122,7 @@ impl Pictures {
     }
 
     pub fn loading(&self) -> usize {
-        self.known.values().filter(|slot| matches!(slot, Slot::Loading)).count()
+        self.loading_count
     }
 
     fn forget_old(&mut self) {
@@ -141,6 +156,8 @@ impl Drop for Pictures {
 }
 
 fn load_pictures(shared: &Shared, read: &Sender<(String, Option<egui::ColorImage>)>, ctx: &egui::Context) {
+    let mut open = dme_core::vpk::OpenFiles::default();
+    let mut open_for: Option<usize> = None;
     loop {
         let path = {
             let mut waiting = shared.waiting.lock().unwrap_or_else(PoisonError::into_inner);
@@ -151,11 +168,21 @@ fn load_pictures(shared: &Shared, read: &Sender<(String, Option<egui::ColorImage
                 if let Some(path) = waiting.pop() {
                     break path;
                 }
+                open.clear();
+                open_for = None;
                 waiting = shared.wake.wait(waiting).unwrap_or_else(PoisonError::into_inner);
             }
         };
         let archive = shared.archive.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let image = archive.and_then(|archive| std::panic::catch_unwind(|| read_picture(&archive, &path)).ok().flatten());
+        let image = archive.and_then(|archive| {
+            let ptr = Arc::as_ptr(&archive) as usize;
+            if open_for != Some(ptr) {
+                open = dme_core::vpk::OpenFiles::default();
+                open_for = Some(ptr);
+            }
+            let file = archive.read_keeping_open(&path, &open).ok()??;
+            std::panic::catch_unwind(|| decode_picture(&file)).ok().flatten()
+        });
         if read.send((path, image)).is_err() {
             return;
         }
@@ -163,8 +190,7 @@ fn load_pictures(shared: &Shared, read: &Sender<(String, Option<egui::ColorImage
     }
 }
 
-fn read_picture(archive: &Archive, path: &str) -> Option<egui::ColorImage> {
-    let file = archive.read(path).ok()??;
-    let picture = pictures::decode(&file).ok()?.fit_within(LARGEST_SIDE, LARGEST_SIDE);
+fn decode_picture(file: &[u8]) -> Option<egui::ColorImage> {
+    let picture = pictures::decode(file).ok()?.fit_within(LARGEST_SIDE, LARGEST_SIDE);
     Some(egui::ColorImage::from_rgba_unmultiplied([picture.width as usize, picture.height as usize], &picture.rgba))
 }

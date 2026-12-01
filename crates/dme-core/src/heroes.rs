@@ -74,11 +74,9 @@ pub struct HeroFiles {
 impl HeroFiles {
     pub fn read(archive: &Archive) -> HeroFiles {
         let mut files = HeroFiles::default();
-        let mut paths: Vec<String> =
-            archive.entries().iter().map(|entry| archive.path_of(entry)).filter(|path| path.to_ascii_lowercase().starts_with(HERO_FILES)).collect();
-        paths.sort();
-        for path in paths {
-            if let Ok(Some(file)) = archive.read(&path) {
+        let open = crate::vpk::OpenFiles::default();
+        for path in archive.paths_in_dir(HERO_FILES, None) {
+            if let Ok(Some(file)) = archive.read_keeping_open(&path, &open) {
                 files.add(&file);
             }
         }

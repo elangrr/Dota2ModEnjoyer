@@ -7,6 +7,25 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 
+#[derive(Default)]
+pub struct StreamingMd5(Md5);
+
+impl StreamingMd5 {
+    pub fn new() -> Self {
+        Self(Md5::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finalize_reset(&mut self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&self.0.finalize_reset());
+        out
+    }
+}
+
 pub fn sha1_hex(data: &[u8]) -> String {
     hex_upper(&Sha1::digest(data))
 }

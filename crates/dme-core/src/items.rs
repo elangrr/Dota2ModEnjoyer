@@ -21,11 +21,18 @@ pub struct ItemsGame<'a> {
     by_name: HashMap<&'a str, usize>,
     prefabs: HashMap<String, Block<'a>>,
     sets: Vec<ItemSet<'a>>,
+    raw_sets_len: usize,
     world_slots: Vec<&'a str>,
     hero_defaults: HashMap<(String, String), usize>,
     world_defaults: HashMap<String, usize>,
     rarities: Vec<RarityDef<'a>>,
     attached: Vec<AttachedEffect<'a>>,
+    indexed: bool,
+    hero_items: HashMap<(String, String), Vec<usize>>,
+    hero_effect_items: HashMap<String, Vec<usize>>,
+    world_items: HashMap<String, Vec<usize>>,
+    sets_by_key: HashMap<String, usize>,
+    sets_by_hero: HashMap<String, Vec<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +240,14 @@ pub fn persona_of(slot: &str) -> &str {
 
 impl<'a> ItemsGame<'a> {
     pub fn parse(src: &'a [u8]) -> Result<ItemsGame<'a>> {
+        ItemsGame::parse_inner(src, true)
+    }
+
+    pub(crate) fn parse_fast(src: &'a [u8]) -> Result<ItemsGame<'a>> {
+        ItemsGame::parse_inner(src, false)
+    }
+
+    fn parse_inner(src: &'a [u8], full: bool) -> Result<ItemsGame<'a>> {
         kv::validate(src, WHAT)?;
         let root = Block::document(src)
             .block("items_game")
@@ -246,11 +261,11 @@ impl<'a> ItemsGame<'a> {
         let (mut rarities, mut colors) = (None, None);
         for section in root.pairs() {
             let Value::Block(block) = section.value else { continue };
-            if section.key.eq_ignore_ascii_case(b"rarities") {
+            if full && section.key.eq_ignore_ascii_case(b"rarities") {
                 rarities = Some(block);
-            } else if section.key.eq_ignore_ascii_case(b"colors") {
+            } else if full && section.key.eq_ignore_ascii_case(b"colors") {
                 colors = Some(block);
-            } else if section.key.eq_ignore_ascii_case(ATTACHED_EFFECTS.as_bytes()) {
+            } else if full && section.key.eq_ignore_ascii_case(ATTACHED_EFFECTS.as_bytes()) {
                 attached.extend(block.pairs().filter_map(read_attached_effect));
             } else if section.key.eq_ignore_ascii_case(b"items") {
                 items.extend(block.pairs().filter_map(read_item));
@@ -278,6 +293,7 @@ impl<'a> ItemsGame<'a> {
                 by_name.entry(name).or_insert(index);
             }
         }
+        let raw_sets_len = sets.len();
         let mut game = ItemsGame {
             src,
             items,
@@ -285,15 +301,105 @@ impl<'a> ItemsGame<'a> {
             by_name,
             prefabs,
             sets,
+            raw_sets_len,
             world_slots,
             hero_defaults: HashMap::new(),
             world_defaults: HashMap::new(),
-            rarities: rarities.map(|rarities| read_rarities(rarities, colors)).unwrap_or_default(),
+            rarities: if full { rarities.map(|rarities| read_rarities(rarities, colors)).unwrap_or_default() } else { Vec::new() },
             attached,
+            indexed: full,
+            hero_items: HashMap::new(),
+            hero_effect_items: HashMap::new(),
+            world_items: HashMap::new(),
+            sets_by_key: HashMap::new(),
+            sets_by_hero: HashMap::new(),
         };
         (game.hero_defaults, game.world_defaults) = game.find_defaults();
-        game.add_bundle_sets();
+        if full {
+            game.add_bundle_sets();
+            game.build_indexes();
+        }
         Ok(game)
+    }
+
+    fn build_indexes(&mut self) {
+        let mut hero_items: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        let mut hero_effect_items: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut world_items: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (index, item) in self.items.iter().enumerate() {
+            if item.is_default() {
+                continue;
+            }
+            if item.heroes.is_empty() {
+                if !self.is_base(item)
+                    && let Some(slot) = self.world_slot(item)
+                {
+                    world_items.entry(slot).or_default().push(index);
+                }
+                continue;
+            }
+            let slot = self.slot(item);
+            let has_effects = !item.effects_numbers().is_empty();
+            if slot.is_none() && !has_effects {
+                continue;
+            }
+            let mut seen_heroes: Vec<String> = Vec::with_capacity(item.heroes.len());
+            for &hero in &item.heroes {
+                let lower = hero.to_ascii_lowercase();
+                if seen_heroes.contains(&lower) {
+                    continue;
+                }
+                if let Some(slot) = &slot {
+                    hero_items.entry((lower.clone(), slot.clone())).or_default().push(index);
+                }
+                if has_effects {
+                    hero_effect_items.entry(lower.clone()).or_default().push(index);
+                }
+                seen_heroes.push(lower);
+            }
+        }
+
+        let mut sets_by_key: HashMap<String, usize> = HashMap::with_capacity(self.sets.len());
+        let mut sets_by_hero: HashMap<String, Vec<usize>> = HashMap::new();
+        for (set_index, set) in self.sets.iter().enumerate() {
+            sets_by_key.entry(set.key.to_ascii_lowercase()).or_insert(set_index);
+            if set.item_names.is_empty() {
+                continue;
+            }
+            let mut resolved = Vec::with_capacity(set.item_names.len());
+            let mut complete = true;
+            for name in &set.item_names {
+                match self.item_named(name) {
+                    Some(item) => resolved.push(item),
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete {
+                continue;
+            }
+            let first = resolved[0];
+            let mut seen_heroes: Vec<String> = Vec::with_capacity(first.heroes.len());
+            for &hero in &first.heroes {
+                let lower = hero.to_ascii_lowercase();
+                if seen_heroes.contains(&lower) {
+                    continue;
+                }
+                seen_heroes.push(lower.clone());
+                if resolved[1..].iter().all(|item| item.used_by(&lower)) {
+                    sets_by_hero.entry(lower).or_default().push(set_index);
+                }
+            }
+        }
+
+        self.hero_items = hero_items;
+        self.hero_effect_items = hero_effect_items;
+        self.world_items = world_items;
+        self.sets_by_key = sets_by_key;
+        self.sets_by_hero = sets_by_hero;
     }
 
     fn add_bundle_sets(&mut self) {
@@ -303,6 +409,12 @@ impl<'a> ItemsGame<'a> {
             .iter()
             .map(|set| set.item_names.iter().copied().collect())
             .collect();
+        let mut by_piece: HashMap<&str, Vec<usize>> = HashMap::with_capacity(existing_item_sets.len() * 4);
+        for (set_idx, set) in existing_item_sets.iter().enumerate() {
+            for &piece in set {
+                by_piece.entry(piece).or_default().push(set_idx);
+            }
+        }
         let mut extra = Vec::new();
         for item in &self.items {
             if !item.has_prefab("bundle") {
@@ -345,7 +457,10 @@ impl<'a> ItemsGame<'a> {
                 continue;
             }
             let wearable_set: HashSet<&str> = wearables.iter().copied().collect();
-            if existing_item_sets.iter().any(|known| wearable_set.is_subset(known)) {
+            let covered = by_piece
+                .get(wearables[0])
+                .is_some_and(|candidates| candidates.iter().any(|&idx| wearable_set.is_subset(&existing_item_sets[idx])));
+            if covered {
                 continue;
             }
             extra.push(ItemSet {
@@ -411,6 +526,10 @@ impl<'a> ItemsGame<'a> {
         &self.sets
     }
 
+    pub(crate) fn raw_sets_len(&self) -> usize {
+        self.raw_sets_len
+    }
+
     pub fn item(&self, id: &str) -> Option<&Item<'a>> {
         self.by_id.get(id).map(|&i| &self.items[i])
     }
@@ -420,6 +539,9 @@ impl<'a> ItemsGame<'a> {
     }
 
     pub fn set(&self, key: &str) -> Option<&ItemSet<'a>> {
+        if self.indexed {
+            return self.sets_by_key.get(&key.to_ascii_lowercase()).map(|&i| &self.sets[i]);
+        }
         self.sets.iter().find(|s| s.key.eq_ignore_ascii_case(key))
     }
 
@@ -512,7 +634,15 @@ impl<'a> ItemsGame<'a> {
 
     pub fn effects_slots(&self, hero: &str) -> Vec<String> {
         let mut found = std::collections::BTreeSet::new();
-        for item in self.items.iter().filter(|item| item.used_by(hero) && !item.is_default()) {
+        let candidates: Vec<&Item<'a>> = if self.indexed {
+            self.hero_effect_items
+                .get(&hero.to_ascii_lowercase())
+                .map(|idxs| idxs.iter().map(|&i| &self.items[i]).collect())
+                .unwrap_or_default()
+        } else {
+            self.items.iter().filter(|item| item.used_by(hero) && !item.is_default()).collect()
+        };
+        for item in candidates {
             let numbers = item.effects_numbers();
             if numbers.is_empty() {
                 continue;
@@ -529,6 +659,30 @@ impl<'a> ItemsGame<'a> {
     }
 
     pub fn items_for(&self, hero: Option<&str>, slot: &str) -> Vec<&Item<'a>> {
+        if self.indexed {
+            return match hero {
+                Some(hero) if effects_slot(slot).is_some() => self
+                    .hero_effect_items
+                    .get(&hero.to_ascii_lowercase())
+                    .map(|idxs| {
+                        idxs.iter()
+                            .map(|&i| &self.items[i])
+                            .filter(|item| self.fits(item, Some(hero), slot))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Some(hero) => self
+                    .hero_items
+                    .get(&(hero.to_ascii_lowercase(), slot.to_ascii_lowercase()))
+                    .map(|idxs| idxs.iter().map(|&i| &self.items[i]).collect())
+                    .unwrap_or_default(),
+                None => self
+                    .world_items
+                    .get(&slot.to_ascii_lowercase())
+                    .map(|idxs| idxs.iter().map(|&i| &self.items[i]).collect())
+                    .unwrap_or_default(),
+            };
+        }
         self.items.iter().filter(|item| self.fits(item, hero, slot)).collect()
     }
 
@@ -577,6 +731,13 @@ impl<'a> ItemsGame<'a> {
     }
 
     pub fn sets_for(&self, hero: &str) -> Vec<&ItemSet<'a>> {
+        if self.indexed {
+            return self
+                .sets_by_hero
+                .get(&hero.to_ascii_lowercase())
+                .map(|idxs| idxs.iter().map(|&i| &self.sets[i]).collect())
+                .unwrap_or_default();
+        }
         self.sets.iter().filter(|set| self.set_is_for(set, hero)).collect()
     }
 

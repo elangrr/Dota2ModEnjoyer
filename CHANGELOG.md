@@ -2,6 +2,13 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 0.6.1
+
+- Fixed more red ERROR models and missing variants in online matches, including Tiny and Night Stalker models, wards, creeps, towers, and world items. Press Play once after updating to rebuild your picks.
+- Stopped sound swaps from copying across different heroes, which could leave a hero silent when the other hero's sound files were not loaded.
+- Made the app start up faster, scroll more smoothly through large hero and item lists, and apply picks much quicker when pressing Play.
+- The app now closes its game archive handles when idle so Steam updates to Dota 2 are never held up while the app is open.
+
 ## 0.6.0
 
 - Fixed Dota 2 crashing in matches when using items with custom sounds or large packs, and made Play faster with lower memory use. Press Play once after updating to rebuild your picks.

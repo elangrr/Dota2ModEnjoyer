@@ -103,7 +103,7 @@ fn place_all_rewrites_hero_summon_and_ward_modifiers_back_to_default_paths() {
         "\"596\"\n{\n\"name\" \"Default Ward\"\n\"prefab\" \"ward\"\n\"visuals\"\n{\n\"asset_modifier0\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_observer_wards\" \"modifier\" \"models/items/wards/eye.vmdl\" }\n\"asset_modifier1\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_sentry_wards\" \"modifier\" \"models/items/wards/eye.vmdl\" }\n}\n}\n",
     );
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new() };
+    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
     let unit_model = |unit: &str| match unit {
         "npc_dota_phoenix_sun" => Some("models/heroes/phoenix/phoenix_egg.vmdl".to_string()),
         "npc_dota_observer_wards" | "npc_dota_sentry_wards" => Some("models/props_gameplay/default_ward.vmdl".to_string()),
@@ -125,4 +125,39 @@ fn place_all_rewrites_hero_summon_and_ward_modifiers_back_to_default_paths() {
     assert_eq!(ward_mods.len(), 2);
     assert_eq!(ward_mods[0].str("modifier").unwrap(), b"models/props_gameplay/default_ward.vmdl");
     assert_eq!(ward_mods[1].str("modifier").unwrap(), b"models/props_gameplay/default_ward.vmdl");
+}
+
+#[test]
+fn place_all_handles_distinct_ward_models_world_creeps_and_strips_unplaceable() {
+    let before = format!(
+        "\"items_game\"\n{{\n\"player_loadout_slots\" {{ \"0\" \"ward\" \"1\" \"radiant_creeps\" }}\n\"prefabs\" {{ \"ward\" {{ \"item_slot\" \"ward\" \"baseitem\" \"1\" }} \"creeps\" {{ \"item_slot\" \"radiant_creeps\" \"baseitem\" \"1\" }} }}\n\"items\"\n{{\n{}\n\"596\"\n{{\n\"name\" \"Default Ward\"\n\"prefab\" \"ward\"\n\"visuals\" {{}}\n}}\n\"597\"\n{{\n\"name\" \"Default Creeps\"\n\"prefab\" \"creeps\"\n\"visuals\" {{}}\n}}\n}}\n}}\n",
+        default_item("1", "npc_dota_hero_axe", ""),
+    );
+    let after = format!(
+        "\"items_game\"\n{{\n\"player_loadout_slots\" {{ \"0\" \"ward\" \"1\" \"radiant_creeps\" }}\n\"prefabs\" {{ \"ward\" {{ \"item_slot\" \"ward\" \"baseitem\" \"1\" }} \"creeps\" {{ \"item_slot\" \"radiant_creeps\" \"baseitem\" \"1\" }} }}\n\"items\"\n{{\n{}\n\"596\"\n{{\n\"name\" \"Default Ward\"\n\"prefab\" \"ward\"\n\"visuals\"\n{{\n\"asset_modifier0\" {{ \"type\" \"entity_model\" \"asset\" \"npc_dota_observer_wards\" \"modifier\" \"models/items/wards/obs_a.vmdl\" }}\n\"asset_modifier1\" {{ \"type\" \"entity_model\" \"asset\" \"npc_dota_sentry_wards\" \"modifier\" \"models/items/wards/sentry_b.vmdl\" }}\n\"asset_modifier2\" {{ \"type\" \"additional_wearable\" \"asset\" \"models/items/wards/extra.vmdl\" }}\n}}\n}}\n\"597\"\n{{\n\"name\" \"Default Creeps\"\n\"prefab\" \"creeps\"\n\"visuals\"\n{{\n\"asset_modifier0\" {{ \"type\" \"entity_model\" \"asset\" \"npc_dota_creep_goodguys_melee\" \"modifier\" \"models/items/creeps/fancy_melee.vmdl\" }}\n\"asset_modifier1\" {{ \"type\" \"entity_model\" \"asset\" \"npc_dota_unknown_unit\" \"modifier\" \"models/items/creeps/unprecached.vmdl\" }}\n}}\n}}\n}}\n}}\n",
+        default_item("1", "NPC_DOTA_HERO_AXE", &block("entity_model", "NPC_DOTA_HERO_AXE", "models/items/axe/bare.vmdl", "")),
+    );
+    let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
+    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let unit_model = |unit: &str| match unit.to_ascii_lowercase().as_str() {
+        "npc_dota_observer_wards" | "npc_dota_sentry_wards" => Some("models/props_gameplay/default_ward.vmdl".to_string()),
+        "npc_dota_creep_goodguys_melee" => Some("models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl".to_string()),
+        _ => None,
+    };
+    let placed = place_all(&before_game, &mut patched, &hero_model, &unit_model, &|_| true).unwrap();
+    assert!(placed.contains(&Placed { at: "models/heroes/axe/axe.vmdl".to_string(), model: "models/items/axe/bare.vmdl".to_string() }));
+    assert!(placed.contains(&Placed { at: "models/props_gameplay/default_ward.vmdl".to_string(), model: "models/items/wards/obs_a.vmdl".to_string() }));
+    assert!(placed.contains(&Placed {
+        at: "models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl".to_string(),
+        model: "models/items/creeps/fancy_melee.vmdl".to_string()
+    }));
+    let rewritten = ItemsGame::parse(&patched.bytes).unwrap();
+    let ward_mods = rewritten.item("596").unwrap().visuals_of_type("entity_model", true);
+    assert_eq!(ward_mods.len(), 2);
+    assert_eq!(ward_mods[0].str("modifier").unwrap(), b"models/props_gameplay/default_ward.vmdl");
+    assert_eq!(ward_mods[1].str("modifier").unwrap(), b"models/props_gameplay/default_ward.vmdl");
+    assert!(rewritten.item("596").unwrap().visuals_of_type("additional_wearable", true).is_empty());
+    let creep_mods = rewritten.item("597").unwrap().visuals_of_type("entity_model", true);
+    assert_eq!(creep_mods.len(), 1);
+    assert_eq!(creep_mods[0].str("modifier").unwrap(), b"models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl");
 }

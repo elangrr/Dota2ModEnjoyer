@@ -136,16 +136,25 @@ impl Picture {
             ((old_width * height as u64 / old_height).max(1), height as u64)
         };
 
+        let old_width_usize = old_width as usize;
+        let x_ranges: Vec<(usize, usize)> = (0..new_width)
+            .map(|x| {
+                let left = (x * old_width / new_width) as usize;
+                let right = (((x + 1) * old_width / new_width).max(x * old_width / new_width + 1)).min(old_width) as usize;
+                (left * 4, right * 4)
+            })
+            .collect();
         let mut rgba = Vec::with_capacity((new_width * new_height * 4) as usize);
         for y in 0..new_height {
-            let (top, bottom) = (y * old_height / new_height, ((y + 1) * old_height / new_height).max(y * old_height / new_height + 1));
-            for x in 0..new_width {
-                let (left, right) = (x * old_width / new_width, ((x + 1) * old_width / new_width).max(x * old_width / new_width + 1));
+            let top = (y * old_height / new_height) as usize;
+            let bottom = (((y + 1) * old_height / new_height).max(y * old_height / new_height + 1)).min(old_height) as usize;
+            let rows = (bottom - top) as u64;
+            for &(left_byte, right_byte) in &x_ranges {
+                let cols = ((right_byte - left_byte) / 4) as u64;
                 let (mut red, mut green, mut blue, mut alpha) = (0u64, 0u64, 0u64, 0u64);
-                for source_y in top..bottom.min(old_height) {
-                    let row = (source_y * old_width) as usize * 4;
-                    for source_x in left..right.min(old_width) {
-                        let pixel = &self.rgba[row + source_x as usize * 4..][..4];
+                for source_y in top..bottom {
+                    let row = source_y * old_width_usize * 4;
+                    for &pixel in self.rgba[row + left_byte..row + right_byte].as_chunks::<4>().0 {
                         let opacity = pixel[3] as u64;
                         red += pixel[0] as u64 * opacity;
                         green += pixel[1] as u64 * opacity;
@@ -153,7 +162,7 @@ impl Picture {
                         alpha += opacity;
                     }
                 }
-                let count = (bottom.min(old_height) - top) * (right.min(old_width) - left);
+                let count = rows * cols;
                 match alpha {
                     0 => rgba.extend_from_slice(&[0, 0, 0, 0]),
                     _ => rgba.extend_from_slice(&[(red / alpha) as u8, (green / alpha) as u8, (blue / alpha) as u8, (alpha / count) as u8]),

@@ -175,6 +175,12 @@ fn same_owner(a: Option<&str>, b: Option<&str>) -> bool {
 }
 
 pub fn same_picks(a: &[Pick], b: &[Pick]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
     let key = |pick: &Pick| {
         let place = (pick.hero.as_deref().map(str::to_ascii_lowercase), pick.slot.to_ascii_lowercase());
         (place, pick.item.clone(), pick.style, pick.effect)

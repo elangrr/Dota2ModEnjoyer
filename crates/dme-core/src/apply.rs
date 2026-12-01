@@ -173,6 +173,7 @@ pub struct Patched {
     pub bytes: Vec<u8>,
     pub changes: Vec<Change>,
     pub placed: Vec<Placed>,
+    pub(crate) bare: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,8 +376,18 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
                 .flat_map(|visuals| visuals.pairs())
                 .filter(|pair| {
                     pair.value.as_block().is_some_and(|block| {
-                        let kind = block.str("type").map(<[u8]>::to_ascii_lowercase);
-                        !matches!(kind.as_deref(), Some(b"persona" | b"entity_model"))
+                        let Some(kind) = block.str("type").map(<[u8]>::to_ascii_lowercase) else {
+                            return false;
+                        };
+                        let excluded_kind = matches!(
+                            kind.as_slice(),
+                            b"persona" | b"entity_model" | b"entity_clientside_model" | b"hero_model_change" | b"model" | b"additional_wearable"
+                        );
+                        let loadout_only = block.str("spawn_in_loadout_only").and_then(as_text).is_some_and(|v| v.trim() == "1");
+                        let loadout_asset = block.str("asset").and_then(as_text).is_some_and(|a| a.trim().eq_ignore_ascii_case("npc_dota_loadout_generic"));
+                        !excluded_kind
+                            && !loadout_only
+                            && !loadout_asset
                             && block.str("style").and_then(parse_number).is_none_or(|s| s == persona.style)
                     })
                 })
@@ -421,8 +432,12 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
     let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
     let mut changes: Vec<(usize, Change)> = Vec::new();
     let mut expected = Vec::new();
+    let mut bare = HashSet::new();
     for plan in &mut plans {
         let default = plan.default;
+        if plan.bare {
+            bare.insert(default.id.to_string());
+        }
         let mut rewritten = match &plan.look {
             Some(look) => with_looks(vanilla, default.block, look.item, look.style, &look.slot)?,
             None if plan.bare => without_looks(vanilla, default),
@@ -530,7 +545,7 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
 
     let bytes = splice(vanilla, edits)?;
     check(game, &bytes, &expected)?;
-    Ok(Patched { bytes, changes, placed: Vec::new() })
+    Ok(Patched { bytes, changes, placed: Vec::new(), bare })
 }
 
 pub fn place_models(before: &ItemsGame<'_>, patched: &mut Patched, exists: &dyn Fn(&str) -> bool) -> Result<()> {
@@ -540,7 +555,7 @@ pub fn place_models(before: &ItemsGame<'_>, patched: &mut Patched, exists: &dyn 
     let mut places: Vec<(String, &str)> = Vec::new();
     let mut placed_set: HashSet<String> = HashSet::new();
     {
-        let after = ItemsGame::parse(&patched.bytes)?;
+        let after = ItemsGame::parse_fast(&patched.bytes)?;
         let model_swaps = hero_model_swaps(&after);
         for own in before.items().iter().filter(|item| item.is_default() && !item.heroes.is_empty()) {
             let Some(rewritten) = after.item(own.id) else { continue };
@@ -586,7 +601,7 @@ pub fn place_models(before: &ItemsGame<'_>, patched: &mut Patched, exists: &dyn 
                         placed.push(Placed { at: at.to_string(), model: resolved });
                     }
                     None => {
-                        if exists(EMPTY_MODEL) && !placed_set.contains(&at_path) {
+                        if patched.bare.contains(own.id) && exists(EMPTY_MODEL) && !placed_set.contains(&at_path) {
                             placed_set.insert(at_path);
                             placed.push(Placed { at: at.to_string(), model: EMPTY_MODEL.to_string() });
                         }
@@ -619,6 +634,11 @@ pub fn place_models(before: &ItemsGame<'_>, patched: &mut Patched, exists: &dyn 
                         continue;
                     }
                     if kind.as_deref() == Some(b"additional_wearable") {
+                        let style_zero = block.str("style").and_then(parse_number).is_none_or(|s| s == 0);
+                        if !style_zero {
+                            vis_changed = true;
+                            continue;
+                        }
                         let Some(model_aw) = block.str("asset").and_then(as_text) else {
                             vis_changed = true;
                             continue;
@@ -661,8 +681,8 @@ pub fn place_models(before: &ItemsGame<'_>, patched: &mut Patched, exists: &dyn 
     if !edits.is_empty() {
         let bytes = splice(&patched.bytes, edits)?;
         let wrong = |detail: String| Error::format("the edited item database", detail);
-        let after = ItemsGame::parse(&bytes)?;
-        if after.items().len() != before.items().len() || after.sets().len() != before.sets().len() {
+        let after = ItemsGame::parse_fast(&bytes)?;
+        if after.items().len() != before.items().len() || after.raw_sets_len() != before.raw_sets_len() {
             return Err(wrong("the number of items or sets changed as models were put in place".to_string()));
         }
         for (id, key) in &places {
@@ -1494,8 +1514,8 @@ struct Expected {
 
 fn check(before: &ItemsGame<'_>, bytes: &[u8], expected: &[Expected]) -> Result<()> {
     let wrong = |detail: String| Error::format("the edited item database", detail);
-    let after = ItemsGame::parse(bytes)?;
-    if after.items().len() != before.items().len() || after.sets().len() != before.sets().len() {
+    let after = ItemsGame::parse_fast(bytes)?;
+    if after.items().len() != before.items().len() || after.raw_sets_len() != before.raw_sets_len() {
         return Err(wrong("the number of items or sets changed".to_string()));
     }
     for expected in expected {

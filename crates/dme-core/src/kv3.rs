@@ -96,7 +96,7 @@ impl<'a> Compiled<'a> {
             last_end = last_end.max(end);
         }
         let (entry, data) = found.ok_or_else(|| Error::format(WHAT, "it has no block DATA"))?;
-        if data.end != last_end || data.end > file.len() {
+        if data.end != last_end || data.end != file.len() {
             return Err(Error::format(WHAT, "its block DATA is not the last thing in it"));
         }
         Ok(Compiled { file, entry, data })

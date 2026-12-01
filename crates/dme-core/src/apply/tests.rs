@@ -1697,6 +1697,60 @@ fn a_first_style_with_a_model_of_its_own_is_worked_in_and_put_in_place() {
 }
 
 #[test]
+fn non_persona_variant_models_do_not_place_empty_model_and_styles_filter_additional_wearables() {
+    let text = SAMPLE
+        .replace(
+            "\"model_player\"\t\t\"models/heroes/axe/axe_weapon.vmdl\"",
+            "\"model_player\"\t\t\"models/heroes/axe/axe_weapon.vmdl\"\r\n\t\t\t\"model_player1\"\t\t\"models/heroes/axe/axe_weapon_big.vmdl\"",
+        )
+        .replace(
+            "\"model_player\"\t\t\"models/heroes/axe/axe_ponytail.vmdl\"",
+            "\"model_player\"\t\t\"models/heroes/axe/axe_ponytail.vmdl\"\r\n\t\t\t\"visuals\" { \"asset_modifier0\" { \"type\" \"additional_wearable\" \"asset\" \"models/heroes/axe/axe_head_fx.vmdl\" } }",
+        )
+        .replace(
+            "\"model_player\"\t\t\"models/items/axe/vanguard_head/vanguard_head.vmdl\"",
+            "\"model_player\"\t\t\"models/items/axe/vanguard_head/vanguard_head.vmdl\"\r\n\t\t\t\"visuals\" { \"asset_modifier0\" { \"type\" \"additional_wearable\" \"asset\" \"models/items/axe/vanguard_head/style1_fx.vmdl\" \"style\" \"1\" } \"asset_modifier1\" { \"type\" \"additional_wearable\" \"asset\" \"models/items/axe/vanguard_head/style0_fx.vmdl\" \"style\" \"0\" } }",
+        );
+    let game = ItemsGame::parse(text.as_bytes()).unwrap();
+    let mut result = patch(&game, text.as_bytes(), &[Pick::hero(AXE, "weapon", "9040"), Pick::hero(AXE, "head", "8910")]).unwrap();
+    place_models(&game, &mut result, &|_| true).unwrap();
+    assert!(
+        !result.placed.iter().any(|p| p.at == "models/heroes/axe/axe_weapon_big.vmdl" && p.model == EMPTY_MODEL),
+        "must not place EMPTY_MODEL on non-persona variant keys: {:?}",
+        result.placed
+    );
+    assert!(
+        result.placed.contains(&placed_pair("models/heroes/axe/axe_head_fx.vmdl", "models/items/axe/vanguard_head/style0_fx.vmdl")),
+        "style-0 additional_wearable must not be stolen by style-1: {:?}",
+        result.placed
+    );
+    let after = ItemsGame::parse(&result.bytes).unwrap();
+    let aw = after.item("4").unwrap().visuals_of_type("additional_wearable", true);
+    assert_eq!(aw.len(), 1);
+    assert_eq!(aw[0].str("asset").unwrap(), b"models/heroes/axe/axe_head_fx.vmdl");
+}
+
+#[test]
+fn baseless_persona_mirroring_only_copies_valid_asset_modifiers() {
+    let raw = PERSONA_TEXT
+        .replace("\"item_slot\"  \"hero_base\"", "\"item_slot\"  \"costume\"")
+        .replace(
+            "\"asset_modifier\"\n            {\n                \"type\"  \"sound\"\n                \"asset\"  \"Hero_Pudge.Attack\"\n                \"modifier\"  \"Hero_Pudge.Cute.Attack\"\n            }",
+            "\"styles\"\n            {\n                \"0\"\n                {\n                    \"name\"  \"#Style_0\"\n                }\n            }\n            \"alternate_icons\"\n            {\n                \"1\"\n                {\n                    \"icon_path\"  \"econ/items/pudge/cute\"\n                }\n            }\n            \"asset_modifier_model\"\n            {\n                \"type\"  \"model\"\n                \"asset\"  \"models/pudge/hook.vmdl\"\n                \"modifier\"  \"models/cute/other.vmdl\"\n            }\n            \"asset_modifier_aw\"\n            {\n                \"type\"  \"additional_wearable\"\n                \"asset\"  \"models/cute/aw.vmdl\"\n            }\n            \"asset_modifier_loadout\"\n            {\n                \"type\"  \"particle\"\n                \"modifier\"  \"particles/loadout.vpcf\"\n                \"spawn_in_loadout_only\"  \"1\"\n            }\n            \"asset_modifier_sound\"\n            {\n                \"type\"  \"sound\"\n                \"asset\"  \"Hero_Pudge.Attack\"\n                \"modifier\"  \"Hero_Pudge.Cute.Attack\"\n            }",
+        );
+    let text = crate::items::tests::laid_out(&raw, "\n");
+    let result = patch_items_game(text.as_bytes(), &[Pick::hero(PUDGE, "persona_selector", "20")]).unwrap();
+    let game = ItemsGame::parse(&result.bytes).unwrap();
+    let visuals = game.item("1").unwrap().block.block("visuals").unwrap();
+    assert!(visuals.block("styles").is_none());
+    assert!(visuals.block("alternate_icons").is_none());
+    assert!(game.item("1").unwrap().visuals_of_type("model", true).is_empty());
+    assert!(game.item("1").unwrap().visuals_of_type("additional_wearable", true).is_empty());
+    assert_eq!(game.item("1").unwrap().visuals_of_type("sound", true).len(), 1);
+    assert!(game.item("1").unwrap().visuals_of_type("particle", true).is_empty());
+}
+
+#[test]
 fn without_picks_nothing_is_put_in_place() {
     let mut result = patched(&[]);
     place_models(&game(), &mut result, &|_| true).unwrap();

@@ -133,9 +133,10 @@ pub fn names_file(file: &str, language: &str) -> String {
 pub fn read_names(archive: &Archive, language: &str) -> Names {
     let mut names = Names::default();
     let languages = if language == "english" { vec!["english"] } else { vec![language, "english"] };
+    let open = crate::vpk::OpenFiles::default();
     for language in languages {
         for file in NAME_FILES {
-            if let Ok(Some(bytes)) = archive.read(&names_file(file, language)) {
+            if let Ok(Some(bytes)) = archive.read_keeping_open(&names_file(file, language), &open) {
                 names.extend(Names::parse(&bytes));
             }
         }

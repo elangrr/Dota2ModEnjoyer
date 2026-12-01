@@ -17,7 +17,7 @@ use crate::{bodies, effects, fsutil, gameinfo, map_effect, process, sounds, tree
 
 pub const ITEMS_GAME: &str = "scripts/items/items_game.txt";
 
-const REWRITE_RULES: u32 = 15;
+const REWRITE_RULES: u32 = 16;
 
 const BRANCH_FILE: &str = "gameinfo_branchspecific.gi";
 
@@ -270,27 +270,24 @@ impl Engine {
             let moved_data = |path: &str| moved.iter().find(|(known, _)| known == path).map(|(_, data)| data.clone());
             let exists = |model: &str| archive.contains(&compiled(model)) || moved_data(&compiled(model)).is_some();
             apply::place_models(&game, &mut patched, &exists)?;
-            let read_now;
-            let heroes = match &hero_files {
-                Some(files) => files,
-                None => {
-                    read_now = HeroFiles::read(archive);
-                    &read_now
-                }
-            };
-            let units = UnitFiles::read(archive);
+            let hero_cell: std::cell::OnceCell<HeroFiles> = std::cell::OnceCell::new();
+            if let Some(files) = hero_files {
+                let _ = hero_cell.set(files);
+            }
+            let unit_cell: std::cell::OnceCell<UnitFiles> = std::cell::OnceCell::new();
             let bodies_placed = bodies::place_all(
                 &game,
                 &mut patched,
-                &|hero| heroes.model(hero).map(str::to_string),
-                &|unit| units.model(unit).map(str::to_string),
+                &|hero| hero_cell.get_or_init(|| HeroFiles::read(archive)).model(hero).map(str::to_string),
+                &|unit| unit_cell.get_or_init(|| UnitFiles::read(archive)).model(unit).map(str::to_string),
                 &exists,
             )?;
-            let after = ItemsGame::parse(&patched.bytes)?;
-            let mut placed_files: Vec<NewFile> = Vec::new();
+            let after = ItemsGame::parse_fast(&patched.bytes)?;
+            let open = crate::vpk::OpenFiles::default();
+            let mut placed_files: Vec<NewFile> = Vec::with_capacity(patched.placed.len() + bodies_placed.len());
             for placed in patched.placed.iter().chain(&bodies_placed) {
                 let from = compiled(&placed.model);
-                let data = match archive.read(&from)? {
+                let data = match archive.read_keeping_open(&from, &open)? {
                     Some(data) => data,
                     None => moved_data(&from).ok_or_else(|| Error::format("the game's archive", format!("{from} is missing")))?,
                 };
@@ -298,11 +295,11 @@ impl Engine {
             }
             let swaps = sounds::swaps(&game, &after);
             drop(after);
-            let sound_files = if swaps.is_empty() { Vec::new() } else { sounds::Sounds::read(archive)?.files_for(&swaps)?.files };
+            let sound_files = if swaps.is_empty() { Vec::new() } else { sounds::Sounds::read_for_swaps(archive, &swaps)?.files_for(&swaps)?.files };
             let mut emblem_files: Vec<NewFile> = Vec::new();
             for change in patched.changes.iter().filter(|change| change.hero.is_none() && change.slot == effects::EMBLEM_SLOT) {
                 for path in change.files.iter().map(|file| compiled(file)) {
-                    let held = archive.read(&path)?.and_then(|data| effects::held_on_the_hero(&data).ok().flatten());
+                    let held = archive.read_keeping_open(&path, &open)?.and_then(|data| effects::held_on_the_hero(&data).ok().flatten());
                     emblem_files.extend(held.map(|data| (path, data)));
                 }
             }
@@ -631,15 +628,21 @@ pub fn missing_files(dota: &DotaInstall, archive: &Archive, changes: &[Change]) 
 }
 
 fn moved_files(archive: &Archive, changes: &[Change]) -> Result<Vec<NewFile>> {
+    if changes.iter().all(|change| change.files.is_empty()) {
+        return Ok(Vec::new());
+    }
     let wholeness = Wholeness::new(archive);
     for file in changes.iter().flat_map(|change| &change.files) {
         wholeness.is_whole(file);
     }
+    let stand_ins = wholeness.stand_ins();
+    drop(wholeness);
+    let open = crate::vpk::OpenFiles::default();
     let copy = |(named, there): (String, String)| {
-        let data = archive.read(&there)?.ok_or_else(|| Error::format("the game's archive", format!("{there} is missing")))?;
+        let data = archive.read_keeping_open(&there, &open)?.ok_or_else(|| Error::format("the game's archive", format!("{there} is missing")))?;
         Ok((named, data))
     };
-    wholeness.stand_ins().into_iter().map(copy).collect()
+    stand_ins.into_iter().map(copy).collect()
 }
 
 pub fn game_has_file(dota: &DotaInstall, archive: &Archive, file: &str) -> bool {

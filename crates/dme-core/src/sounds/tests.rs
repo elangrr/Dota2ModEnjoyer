@@ -83,6 +83,14 @@ fn the_first_swap_of_a_sound_counts() {
 }
 
 #[test]
+fn sounds_in_another_heros_file_are_left_alone() {
+    let made = sounds().files_for(&[swap("Hero_Axe.Attack", "Hero_Juggernaut.Attack.Serra")]).unwrap();
+    assert!(made.files.is_empty());
+    assert!(made.done.is_empty());
+    assert_eq!(made.left.len(), 1);
+}
+
+#[test]
 fn sounds_the_heroes_files_lack_are_left_alone() {
     let swaps = [swap("DOTA_Item.BlinkDagger.Activate", "Hero_Axe.Attack.Jungle"), swap("Hero_Axe.Attack", "Hero_Axe.Attack.Gone")];
     let made = sounds().files_for(&swaps).unwrap();

@@ -10,6 +10,8 @@ use crate::resource;
 const HEROES_MODELS: &str = "models/heroes/";
 const HERO_PARTICLE_MODELS: &str = "particles/models/heroes/";
 const GAMEPLAY_MODELS: &str = "models/props_gameplay/";
+const CREEP_MODELS: &str = "models/creeps/";
+const STRUCTURE_MODELS: &str = "models/props_structures/";
 const DONKEY_RADIANT: &str = "models/props_gameplay/donkey.vmdl";
 const DONKEY_DIRE: &str = "models/props_gameplay/donkey_dire.vmdl";
 const DONKEY_FLY_RADIANT: &str = "models/props_gameplay/donkey_wings.vmdl";
@@ -103,7 +105,7 @@ pub fn place_all(
         .collect();
     let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
     {
-        let after = ItemsGame::parse(&patched.bytes)?;
+        let after = ItemsGame::parse_fast(&patched.bytes)?;
         for own in before.items().iter().filter(|item| item.is_default() || before.is_base(item)) {
             let Some(rewritten) = after.item(own.id) else { continue };
             let own_vis = own.block.block("visuals").map(|b| before.src_slice(b));
@@ -123,36 +125,24 @@ pub fn place_all(
                 .filter_map(|p| p.value.as_block())
                 .filter_map(|b| {
                     let k = apply::as_text(b.str("type")?)?.to_ascii_lowercase();
-                    let a = apply::as_text(b.str("asset")?).unwrap_or("").to_ascii_lowercase();
-                    let m = resource::normal(apply::as_text(b.str("modifier")?)?);
+                    let a = b.str("asset").and_then(apply::as_text).unwrap_or("").trim().to_ascii_lowercase();
+                    let m = b.str("modifier").and_then(apply::as_text).map(resource::normal).unwrap_or_default();
                     Some((k, a, m))
                 })
                 .collect();
 
-            let is_world_courier = own.heroes.is_empty() && before.world_slot(own).as_deref() == Some("courier");
-            let is_world_ward = own.heroes.is_empty() && before.world_slot(own).as_deref() == Some("ward");
             let is_hero = !own.heroes.is_empty();
-            if !is_hero && !is_world_courier && !is_world_ward {
-                continue;
-            }
+            let is_world = own.heroes.is_empty();
+            let is_world_courier = is_world && before.world_slot(own).as_deref() == Some("courier");
 
             let mut new_parts: Vec<Cow<'_, [u8]>> = Vec::new();
             let mut vis_changed = false;
-            let mut claim = |at: &str, model: &str| -> bool {
-                let (at_norm, model_norm) = (resource::normal(at), resource::normal(model));
-                if at_norm == model_norm || !exists(model) {
-                    return false;
-                }
-                match claimed.get(&at_norm) {
-                    Some(prev) if *prev == model_norm => true,
-                    Some(_) => false,
-                    None => {
-                        claimed.insert(at_norm, model_norm);
-                        placed.push(Placed { at: at.to_string(), model: model.to_string() });
-                        true
-                    }
-                }
-            };
+
+            enum Outcome {
+                Keep,
+                Rewrite(String),
+                Strip,
+            }
 
             for pair in vis_block.pairs() {
                 let Some(block) = pair.value.as_block() else {
@@ -167,61 +157,106 @@ pub fn place_all(
                 let kind = block.str("type").and_then(apply::as_text).map(str::to_ascii_lowercase);
                 let asset = block.str("asset").and_then(apply::as_text).map(str::trim).unwrap_or("");
                 let modifier = block.str("modifier").and_then(apply::as_text).map(str::trim).unwrap_or("");
-                if !style_zero || modifier.is_empty() {
+                let kind_str = kind.as_deref().unwrap_or("");
+
+                if is_world && matches!(kind_str, "additional_wearable" | "model") && resource::normal(asset).ends_with(".vmdl") {
+                    let asset_lower = asset.to_ascii_lowercase();
+                    let already_vanilla = own_blocks.iter().any(|(k, a, _)| k == kind_str && *a == asset_lower);
+                    if !already_vanilla {
+                        vis_changed = true;
+                        continue;
+                    }
+                }
+
+                if modifier.is_empty() {
                     new_parts.push(Cow::Borrowed(&patched.bytes[pair.start..pair.end]));
                     continue;
                 }
-                let kind_str = kind.as_deref().unwrap_or("");
-                let already_vanilla = own_blocks.iter().any(|(k, a, m)| {
-                    k == kind_str && a == &asset.to_ascii_lowercase() && *m == resource::normal(modifier)
-                });
+                let asset_lower = asset.to_ascii_lowercase();
+                let modifier_norm = resource::normal(modifier);
+                let already_vanilla = own_blocks.iter().any(|(k, a, m)| k == kind_str && *a == asset_lower && *m == modifier_norm);
                 if already_vanilla {
                     new_parts.push(Cow::Borrowed(&patched.bytes[pair.start..pair.end]));
                     continue;
                 }
 
-                let rewritten_to: Option<String> = match kind_str {
-                    "entity_model" if !asset.is_empty() && !asset.eq_ignore_ascii_case("npc_dota_loadout_generic") => {
-                        let at = if asset.starts_with("npc_dota_hero_") {
-                            hero_model(asset)
-                        } else if resource::normal(asset).ends_with(".vmdl") {
-                            Some(asset.to_string())
-                        } else {
-                            unit_model(asset)
-                        };
-                        at.filter(|at| {
-                            let norm = resource::normal(at);
-                            (is_hero && (norm.starts_with(HEROES_MODELS) || norm.starts_with(HERO_PARTICLE_MODELS)))
-                                || (is_world_ward && norm.starts_with(GAMEPLAY_MODELS))
-                        })
-                        .filter(|at| claim(at, modifier))
-                    }
-                    "hero_model_change" if is_hero && !asset.is_empty() => {
-                        let norm = resource::normal(asset);
-                        (norm.starts_with(HEROES_MODELS) && claim(asset, modifier)).then(|| asset.to_string())
-                    }
-                    "courier" | "courier_flying" if is_world_courier => {
-                        let flying = kind_str == "courier_flying";
-                        let (rad, dire) = if flying { (DONKEY_FLY_RADIANT, DONKEY_FLY_DIRE) } else { (DONKEY_RADIANT, DONKEY_DIRE) };
-                        if asset.eq_ignore_ascii_case("radiant") {
-                            claim(rad, modifier).then(|| rad.to_string())
-                        } else if asset.eq_ignore_ascii_case("dire") {
-                            claim(dire, modifier).then(|| dire.to_string())
-                        } else {
-                            let ok_r = claim(rad, modifier);
-                            let _ = claim(dire, modifier);
-                            ok_r.then(|| rad.to_string())
+                let is_model_swap = matches!(kind_str, "entity_model" | "entity_clientside_model" | "hero_model_change" | "courier" | "courier_flying");
+                let outcome = if !is_model_swap || asset.eq_ignore_ascii_case("npc_dota_loadout_generic") {
+                    Outcome::Keep
+                } else if !style_zero {
+                    if modifier_norm.ends_with(".vmdl") { Outcome::Strip } else { Outcome::Keep }
+                } else {
+                    let target: Option<String> = match kind_str {
+                        "entity_model" | "entity_clientside_model" if !asset.is_empty() => {
+                            let at = if asset.len() >= 14 && asset[..14].eq_ignore_ascii_case("npc_dota_hero_") {
+                                hero_model(&asset.to_ascii_lowercase())
+                            } else if resource::normal(asset).ends_with(".vmdl") {
+                                Some(asset.to_string())
+                            } else {
+                                unit_model(asset)
+                            };
+                            at.filter(|at| {
+                                let norm = resource::normal(at);
+                                if is_hero {
+                                    norm.starts_with(HEROES_MODELS) || norm.starts_with(HERO_PARTICLE_MODELS)
+                                } else {
+                                    norm.starts_with(GAMEPLAY_MODELS)
+                                        || norm.starts_with(CREEP_MODELS)
+                                        || norm.starts_with(STRUCTURE_MODELS)
+                                        || norm.starts_with(HEROES_MODELS)
+                                }
+                            })
                         }
+                        "hero_model_change" if is_hero && !asset.is_empty() => {
+                            let norm = resource::normal(asset);
+                            norm.starts_with(HEROES_MODELS).then(|| asset.to_string())
+                        }
+                        "courier" | "courier_flying" if is_world_courier => {
+                            let flying = kind_str == "courier_flying";
+                            let (rad, dire) = if flying { (DONKEY_FLY_RADIANT, DONKEY_FLY_DIRE) } else { (DONKEY_RADIANT, DONKEY_DIRE) };
+                            if asset.eq_ignore_ascii_case("dire") {
+                                Some(dire.to_string())
+                            } else {
+                                Some(rad.to_string())
+                            }
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(at) = target {
+                        if matches!(kind_str, "courier" | "courier_flying")
+                            && !asset.eq_ignore_ascii_case("radiant")
+                            && !asset.eq_ignore_ascii_case("dire")
+                        {
+                            let dire = if kind_str == "courier_flying" { DONKEY_FLY_DIRE } else { DONKEY_DIRE };
+                            let _ = claim_model(&mut claimed, &mut placed, exists, dire, modifier);
+                        }
+                        let at_norm = resource::normal(&at);
+                        if at_norm == modifier_norm {
+                            Outcome::Keep
+                        } else if claim_model(&mut claimed, &mut placed, exists, &at, modifier) || claimed.contains_key(&at_norm) {
+                            Outcome::Rewrite(at)
+                        } else if modifier_norm.ends_with(".vmdl") {
+                            Outcome::Strip
+                        } else {
+                            Outcome::Keep
+                        }
+                    } else if modifier_norm.ends_with(".vmdl") {
+                        Outcome::Strip
+                    } else {
+                        Outcome::Keep
                     }
-                    _ => None,
                 };
 
-                match rewritten_to {
-                    Some(at) => {
+                match outcome {
+                    Outcome::Keep => new_parts.push(Cow::Borrowed(&patched.bytes[pair.start..pair.end])),
+                    Outcome::Rewrite(at) => {
                         new_parts.push(Cow::Owned(apply::replace_key(&patched.bytes, &pair, block, "modifier", at.as_bytes())));
                         vis_changed = true;
                     }
-                    None => new_parts.push(Cow::Borrowed(&patched.bytes[pair.start..pair.end])),
+                    Outcome::Strip => {
+                        vis_changed = true;
+                    }
                 }
             }
             if vis_changed {
@@ -231,13 +266,35 @@ pub fn place_all(
     }
     if !edits.is_empty() {
         let bytes = apply::splice(&patched.bytes, edits)?;
-        let after = ItemsGame::parse(&bytes)?;
-        if after.items().len() != before.items().len() || after.sets().len() != before.sets().len() {
+        let after = ItemsGame::parse_fast(&bytes)?;
+        if after.items().len() != before.items().len() || after.raw_sets_len() != before.raw_sets_len() {
             return Err(Error::format("the edited item database", "the number of items or sets changed as bodies were put in place"));
         }
         patched.bytes = bytes;
     }
     Ok(placed)
+}
+
+fn claim_model(
+    claimed: &mut HashMap<String, String>,
+    placed: &mut Vec<Placed>,
+    exists: &dyn Fn(&str) -> bool,
+    at: &str,
+    model: &str,
+) -> bool {
+    let (at_norm, model_norm) = (resource::normal(at), resource::normal(model));
+    if at_norm == model_norm || !exists(model) {
+        return false;
+    }
+    match claimed.get(&at_norm) {
+        Some(prev) if *prev == model_norm => true,
+        Some(_) => false,
+        None => {
+            claimed.insert(at_norm, model_norm);
+            placed.push(Placed { at: at.to_string(), model: model.to_string() });
+            true
+        }
+    }
 }
 
 #[cfg(test)]

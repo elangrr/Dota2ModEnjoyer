@@ -70,22 +70,52 @@ pub struct Made {
 
 impl Sounds {
     pub fn read(archive: &Archive) -> Result<Sounds> {
-        let mut paths: Vec<String> = archive
-            .entries()
-            .iter()
-            .map(|entry| archive.path_of(entry))
-            .filter(|path| path.starts_with(FOLDER) && path.ends_with(".vsndevts_c"))
-            .collect();
-        paths.sort();
-        let mut files = Vec::with_capacity(paths.len());
-        for path in paths {
-            let bytes = archive.read(&path)?.ok_or_else(|| Error::format("the game's archive", format!("{path} is missing")))?;
-            let values = match Compiled::parse(&bytes)?.values()? {
-                Value::Object(members) => members,
-                _ => return Err(Error::format(&path, "it does not hold a list of sound events")),
-            };
-            files.push(SoundFile { path, bytes, values });
+        let paths = archive.paths_in_dir(FOLDER, Some("vsndevts_c"));
+        let open = crate::vpk::OpenFiles::default();
+        let files = read_sound_files(archive, &open, &paths)?;
+        Ok(Sounds::from_files(files))
+    }
+
+    pub fn read_for_swaps(archive: &Archive, swaps: &[Swap]) -> Result<Sounds> {
+        if swaps.is_empty() {
+            return Ok(Sounds { files: Vec::new(), events: HashMap::new() });
         }
+        let paths = archive.paths_in_dir(FOLDER, Some("vsndevts_c"));
+        let mut wanted_tokens: Vec<String> = Vec::new();
+        let mut all_prefixed = true;
+        for swap in swaps {
+            if let Some(rest) = swap.from.get(5..).filter(|_| swap.from.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("hero_")))
+                && let Some(token) = rest.split('.').next().filter(|t| !t.is_empty())
+            {
+                let token = token.to_ascii_lowercase();
+                if !wanted_tokens.contains(&token) {
+                    wanted_tokens.push(token);
+                }
+            } else {
+                all_prefixed = false;
+                break;
+            }
+        }
+        if !all_prefixed {
+            return Sounds::read(archive);
+        }
+
+        let matches_token = |path: &str| {
+            let file = path.rsplit('/').next().unwrap_or(path);
+            let stem = file.strip_suffix(".vsndevts_c").unwrap_or(file);
+            let hero_part = stem.strip_prefix("game_sounds_").unwrap_or(stem);
+            wanted_tokens.iter().any(|tok| hero_part.eq_ignore_ascii_case(tok))
+        };
+        let (priority, rest): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| matches_token(p));
+        let open = crate::vpk::OpenFiles::default();
+        let mut files = read_sound_files(archive, &open, &priority)?;
+        let sounds = Sounds::from_files(files);
+        let all_resolved = swaps.iter().all(|s| sounds.event(&s.from).is_some() && sounds.event(&s.to).is_some());
+        if all_resolved || rest.is_empty() {
+            return Ok(sounds);
+        }
+        files = sounds.files;
+        files.extend(read_sound_files(archive, &open, &rest)?);
         Ok(Sounds::from_files(files))
     }
 
@@ -147,10 +177,15 @@ impl Sounds {
                 made.left.push((swap.clone(), "the hero has no such sound of its own"));
                 continue;
             };
-            let Some(to) = self.event(&swap.to) else {
+            let Some(&(to_file, to_place)) = self.events.get(&swap.to.to_ascii_lowercase()) else {
                 made.left.push((swap.clone(), "the game has no such sound in the heroes' files"));
                 continue;
             };
+            if to_file != file {
+                made.left.push((swap.clone(), "the item's sound is in another hero's file"));
+                continue;
+            }
+            let to = &self.files[to_file].values[to_place].1;
             if made.done.iter().any(|done| done.from.eq_ignore_ascii_case(&swap.from)) {
                 made.left.push((swap.clone(), "another pick changes this sound already"));
                 continue;
@@ -176,6 +211,21 @@ impl Sounds {
         }
         Ok(made)
     }
+}
+
+fn read_sound_files(archive: &Archive, open: &crate::vpk::OpenFiles, paths: &[String]) -> Result<Vec<SoundFile>> {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = archive
+            .read_keeping_open(path, open)?
+            .ok_or_else(|| Error::format("the game's archive", format!("{path} is missing")))?;
+        let values = match Compiled::parse(&bytes)?.values()? {
+            Value::Object(members) => members,
+            _ => return Err(Error::format(path, "it does not hold a list of sound events")),
+        };
+        files.push(SoundFile { path: path.clone(), bytes, values });
+    }
+    Ok(files)
 }
 
 #[cfg(test)]

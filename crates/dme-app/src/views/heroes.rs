@@ -171,6 +171,9 @@ fn heading(ui: &mut Ui, text: &str) {
 }
 
 pub(super) fn found<'c>(heroes: impl IntoIterator<Item = &'c Hero>, wanted: &str) -> Vec<&'c Hero> {
+    if wanted.is_empty() {
+        return heroes.into_iter().collect();
+    }
     let mut fitting: Vec<(u8, &Hero)> = heroes.into_iter().filter_map(|hero| Some((hero.fits(wanted)?, hero))).collect();
     fitting.sort_by_key(|(fit, _)| *fit);
     fitting.into_iter().map(|(_, hero)| hero).collect()

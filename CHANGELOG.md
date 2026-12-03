@@ -2,6 +2,11 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 0.6.2
+
+- Fixed Tiny sets, custom lane creeps, Roshan, and Techies mines freezing in matches. Press Play once after updating to rebuild your picks.
+- Updated Builds and Draft data handling so new patches like 7.42 and Tier 1 to 4 neutral items stay up to date automatically.
+
 ## 0.6.1
 
 - Fixed more red ERROR models and missing variants in online matches, including Tiny and Night Stalker models, wards, creeps, towers, and world items. Press Play once after updating to rebuild your picks.

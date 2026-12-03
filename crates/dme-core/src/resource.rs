@@ -37,6 +37,107 @@ pub fn references(file: &[u8]) -> Result<Vec<String>> {
     Ok(found)
 }
 
+const RESOURCE_ID_SEED: u32 = 0xEDAB_CDEF;
+
+pub fn murmur64b(data: &[u8], seed: u32) -> u64 {
+    const M: u32 = 0x5BD1_E995;
+    const R: u32 = 24;
+    let mut len = data.len();
+    let mut h1 = seed ^ (len as u32);
+    let mut h2: u32 = 0;
+    let mut i = 0;
+    while len >= 8 {
+        let mut k1 = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        k1 = k1.wrapping_mul(M);
+        k1 ^= k1 >> R;
+        k1 = k1.wrapping_mul(M);
+        h1 = h1.wrapping_mul(M) ^ k1;
+        i += 4;
+        len -= 4;
+
+        let mut k2 = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        k2 = k2.wrapping_mul(M);
+        k2 ^= k2 >> R;
+        k2 = k2.wrapping_mul(M);
+        h2 = h2.wrapping_mul(M) ^ k2;
+        i += 4;
+        len -= 4;
+    }
+    if len >= 4 {
+        let mut k1 = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        k1 = k1.wrapping_mul(M);
+        k1 ^= k1 >> R;
+        k1 = k1.wrapping_mul(M);
+        h1 = h1.wrapping_mul(M) ^ k1;
+        i += 4;
+        len -= 4;
+    }
+    if len == 3 {
+        h2 ^= u32::from(data[i + 2]) << 16;
+    }
+    if len >= 2 {
+        h2 ^= u32::from(data[i + 1]) << 8;
+    }
+    if len >= 1 {
+        h2 ^= u32::from(data[i]);
+        h2 = h2.wrapping_mul(M);
+    }
+    h1 = (h1 ^ (h2 >> 18)).wrapping_mul(M);
+    h2 = (h2 ^ (h1 >> 22)).wrapping_mul(M);
+    h1 = (h1 ^ (h2 >> 17)).wrapping_mul(M);
+    h2 = (h2 ^ (h1 >> 19)).wrapping_mul(M);
+    (u64::from(h1) << 32) | u64::from(h2)
+}
+
+pub fn redirect_references(file: &[u8], map: &HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+    if map.is_empty() {
+        return Ok(None);
+    }
+    let cut_short = || Error::format(WHAT, "the file is cut short");
+    let u32_at = |at: usize| file.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(cut_short);
+    let blocks_at = 8 + u32_at(8)?;
+    let block_count = u32_at(12)?;
+    let mut list = None;
+    for index in 0..block_count.min(64) {
+        let entry = blocks_at + 12 * index;
+        if file.get(entry..entry + 4).ok_or_else(cut_short)? == b"RERL" {
+            list = Some(entry + 4 + u32_at(entry + 4)?);
+        }
+    }
+    let Some(list) = list else { return Ok(None) };
+    let entries = list + u32_at(list)?;
+    let count = u32_at(list + 4)?;
+    let mut hits: Vec<(usize, usize, usize, &str)> = Vec::new();
+    for index in 0..count.min(100_000) {
+        let entry_start = entries + 16 * index;
+        let at = entry_start + 8;
+        let path_at = at + u32_at(at)?;
+        let rest = file.get(path_at..).ok_or_else(cut_short)?;
+        let len = rest.iter().position(|&byte| byte == 0).ok_or_else(cut_short)?;
+        let raw = std::str::from_utf8(&rest[..len]).unwrap_or("");
+        if let Some(alias) = map.get(&normal(raw)) {
+            if alias.len() != len {
+                return Err(Error::format(WHAT, format!("replacement path {alias} does not match length of {raw}")));
+            }
+            hits.push((entry_start, path_at, path_at + len, alias.as_str()));
+        }
+    }
+    if hits.is_empty() {
+        return Ok(None);
+    }
+    let mut out = file.to_vec();
+    for (entry_start, start, end, alias) in hits {
+        let rid = murmur64b(alias.as_bytes(), RESOURCE_ID_SEED);
+        out[entry_start..entry_start + 8].copy_from_slice(&rid.to_le_bytes());
+        out[start..end].copy_from_slice(alias.as_bytes());
+    }
+    let compiled = crate::kv3::Compiled::parse(&out)?;
+    if let Some(new_data) = crate::kv3::replace_strings_same_len(compiled.data(), map)? {
+        return compiled.with_data(&new_data).map(Some);
+    }
+    Ok(Some(out))
+}
+
 const CHECKED: [&str; 4] = [".vpcf", ".vtex", ".vmat", ".vmdl"];
 const NAMING: [&str; 3] = [".vpcf", ".vmat", ".vmdl"];
 

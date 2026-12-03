@@ -161,3 +161,128 @@ fn place_all_handles_distinct_ward_models_world_creeps_and_strips_unplaceable() 
     assert_eq!(creep_mods.len(), 1);
     assert_eq!(creep_mods[0].str("modifier").unwrap(), b"models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl");
 }
+
+fn fake_vmdl(refs: &[&str], data: &[u8]) -> Vec<u8> {
+    let mut rerl = Vec::new();
+    rerl.extend_from_slice(&8u32.to_le_bytes());
+    rerl.extend_from_slice(&(refs.len() as u32).to_le_bytes());
+    let str_base = 8 + 16 * refs.len();
+    let mut strings = Vec::new();
+    for (idx, path) in refs.iter().enumerate() {
+        let rid = resource::murmur64b(path.as_bytes(), 0xEDAB_CDEF);
+        let entry_at = 8 + 16 * idx;
+        let soff = (str_base + strings.len() - (entry_at + 8)) as u32;
+        rerl.extend_from_slice(&rid.to_le_bytes());
+        rerl.extend_from_slice(&soff.to_le_bytes());
+        rerl.extend_from_slice(&0u32.to_le_bytes());
+        strings.extend_from_slice(path.as_bytes());
+        strings.push(0);
+    }
+    rerl.extend_from_slice(&strings);
+
+    let rerl_start = 40usize;
+    let data_start = rerl_start + rerl.len();
+    let total = data_start + data.len();
+    let mut file = Vec::with_capacity(total);
+    file.extend_from_slice(&(total as u32).to_le_bytes());
+    file.extend_from_slice(&12u16.to_le_bytes());
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&8u32.to_le_bytes());
+    file.extend_from_slice(&2u32.to_le_bytes());
+    file.extend_from_slice(b"RERL");
+    file.extend_from_slice(&((rerl_start - 20) as u32).to_le_bytes());
+    file.extend_from_slice(&(rerl.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"DATA");
+    file.extend_from_slice(&((data_start - 32) as u32).to_le_bytes());
+    file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    file.extend_from_slice(&rerl);
+    file.extend_from_slice(data);
+    file
+}
+
+#[test]
+fn murmur64b_matches_valves_source2_resource_id() {
+    assert_eq!(
+        resource::murmur64b(b"models/heroes/tiny/tiny_01/tiny_01.vmdl", 0xEDAB_CDEF),
+        0xf75a_10f9_80b5_a4b1
+    );
+}
+
+#[test]
+fn alias_path_keeps_exact_byte_length() {
+    for path in [
+        "models/heroes/tiny/tiny_01/tiny_01.vmdl",
+        "models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl",
+        "models/creeps/roshan/roshan.vmdl",
+        "models/props_gameplay/default_ward.vmdl",
+        "models/props_structures/tower_good.vmdl",
+        "particles/models/heroes/tidehunter/tidehunter_chain_model.vmdl",
+    ] {
+        let alias = alias_path(path).unwrap();
+        assert_eq!(alias.len(), path.len());
+        assert_ne!(alias, path);
+    }
+}
+
+#[test]
+fn break_reference_cycles_redirects_direct_and_indirect_kv3_v5_and_v3_models() {
+    use crate::kv3::{self, Value, earlier};
+
+    let tiny_target = "models/heroes/tiny/tiny_01/tiny_01.vmdl";
+    let creep_target = "models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl";
+    let flag_target = "models/creeps/lane_creeps/creep_radiant_melee/radiant_flagbearer.vmdl";
+
+    let mut template = vec![5, b'3', b'V', b'K'];
+    template.resize(20 + 25 * 4, 0);
+    let tiny_data = kv3::write(
+        &Value::Object(vec![("m_refAnimIncludeModels".to_string(), Value::String(Some(tiny_target.to_string())))]),
+        &template,
+    )
+    .unwrap();
+    let tiny_vmdl = fake_vmdl(&[tiny_target], &tiny_data);
+
+    let creep_doc = earlier::Document::made(
+        3,
+        1,
+        Value::Object(vec![("m_refAnimIncludeModels".to_string(), Value::String(Some(creep_target.to_string())))]),
+    );
+    let creep_data = creep_doc.write().unwrap();
+    let creep_vmdl = fake_vmdl(&[creep_target], &creep_data);
+
+    let mut placed_files = vec![
+        (format!("{tiny_target}_c"), tiny_vmdl),
+        (format!("{creep_target}_c"), creep_vmdl.clone()),
+        (format!("{flag_target}_c"), creep_vmdl),
+    ];
+    let vanilla_tiny = b"VANILLA_TINY_BYTES".to_vec();
+    let vanilla_creep = b"VANILLA_CREEP_BYTES".to_vec();
+    let redirected = break_reference_cycles(&mut placed_files, &mut |path| {
+        if path == format!("{tiny_target}_c") {
+            Ok(Some(vanilla_tiny.clone()))
+        } else if path == format!("{creep_target}_c") {
+            Ok(Some(vanilla_creep.clone()))
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap();
+
+    assert_eq!(redirected, 3);
+    let tiny_alias = alias_path(tiny_target).unwrap();
+    let creep_alias = alias_path(creep_target).unwrap();
+
+    assert!(placed_files.iter().any(|(p, d)| p == &format!("{tiny_alias}_c") && d == &vanilla_tiny));
+    assert!(placed_files.iter().any(|(p, d)| p == &format!("{creep_alias}_c") && d == &vanilla_creep));
+
+    let tiny_out = &placed_files[0].1;
+    assert_eq!(resource::references(tiny_out).unwrap(), vec![tiny_alias.clone()]);
+    let tiny_val = kv3::Compiled::parse(tiny_out).unwrap().values().unwrap();
+    assert_eq!(tiny_val.get("m_refAnimIncludeModels"), Some(&Value::String(Some(tiny_alias))));
+
+    for idx in [1, 2] {
+        let out = &placed_files[idx].1;
+        assert_eq!(resource::references(out).unwrap(), vec![creep_alias.clone()]);
+        let doc = earlier::read(kv3::Compiled::parse(out).unwrap().data()).unwrap();
+        assert_eq!(doc.root.get("m_refAnimIncludeModels"), Some(&Value::String(Some(creep_alias.clone()))));
+    }
+}

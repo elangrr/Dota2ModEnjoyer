@@ -1148,7 +1148,7 @@ Two files keep apart what the player wants and what is in the game.
   was made from, the number of the rewrite rules it was made by, which heroes got the effects
   of events, and the tag of any in-game shop builds (`shop_builds_tag`, 6.6). The number goes up
   whenever sections 3.3, 3.4, 3.14 to 3.26 or 6.6 change what is written
-  for the same picks; it is 16 now. The file is deleted before the first of the game's files is
+  for the same picks; it is 17 now. The file is deleted before the first of the game's files is
   written and written again after the last, so that a write that fails on the way leaves no
   picks that pass for the ones in the game, and the next Play writes them all. Going back to
   normal Dota deletes it too.
@@ -1996,8 +1996,21 @@ sentry ward models targeting `default_ward.vmdl`), later blocks still rewrite th
 that placed path; any non-vanilla `.vmdl` swap block that cannot be placed at a precached path (and
 non-vanilla world `additional_wearable`/`model` blocks) is stripped rather than left dangling. Swaps
 are left out where the target is outside those folders, where the model is swapped for itself, or
-where the game lacks the item's model. On build 6975, 145 items of heroes swap a body;
-`dme dev bodies` puts 150 of their 151 swaps in place, the one left being a model swapped for itself.
+where the game lacks the item's model.
+
+Some cosmetic body/unit models (9 of 11 Tiny sets, 2021 and Crownfall lane creeps, Greeviled
+Roshan, and one Techies remote mine) inherit animations from the vanilla default `.vmdl` via
+`m_refAnimIncludeModels` (`RERL` + KV3 `DATA`). Placing such a model directly over the vanilla
+default creates a self-reference cycle in Source 2 and freezes the hero or unit's animations (or
+stalls the loader). Before packing, `bodies::break_reference_cycles` scans every placed `.vmdl_c`'s
+`RERL` against all placed targets (catching both direct and indirect cycles such as flagbearer ->
+melee creep), copies Valve's original vanilla target into the package under a same-byte-length
+alias path (`models/dme_hr/...`, `models/dme_cr/...`, etc.), and rewrites both the `RERL` entry
+(string + 64-bit `MurmurHash2B` resource ID with seed `0xEDABCDEF`) and the KV3 `DATA` string
+table (v2–v5, written uncompressed) to point at that alias.
+
+On build 6975, 145 items of heroes swap a body; `dme dev bodies` puts 150 of their 151 swaps in
+place, the one left being a model swapped for itself.
 
 Left out on purpose: the models of a hex (`hex_model`), as the item database names most of them
 only as `hex` and the game's files do not say which model each hero's hex is, nor whether
@@ -2881,14 +2894,19 @@ enhancement.
 A pro match has, for each player, what was made at each tier (`neutral_item_history`), in
 order: the first of tier 1, the second of tier 2, and so on, each with the trinket and the
 enhancement. One without a trinket kept the one before. What comes after the fourth is made
-again at tier 4 and is not counted. OpenDota calls the Defiant Shell `guardian_shell`, and the
-maker gives it the game's name. The roles are told apart as for what pros buy (6.1).
+again at tier 4 and is not counted. OpenDota calls the Defiant Shell `guardian_shell` and a
+broken Divine Regalia `divine_regalia_broken`, and the maker maps both to the game's item
+names (merging duplicate counts after mapping). The roles are told apart as for what pros buy
+(6.1).
 
-A hero in a role is said where at least 5 pros played it so (`LEAST_NEUTRAL_PROS`). For the
-other roles, the hero in every role together is said, where at least 5 pros played it at all.
-A tier is said where at least 3 of them made something of it (`LEAST_NEUTRAL_TIER`), and a
-trinket or an enhancement where at least 15 of 100 of those, and two at the least, took it:
-three trinkets and two enhancements of each tier at the most. The maker also records an optional
+A hero in a role is said where at least 3 pros played it so (`LEAST_NEUTRAL_PROS`). For the
+other roles, the hero in every role together is said, where at least 3 pros played it at all.
+A tier is said where at least 2 of them made something of it (`LEAST_NEUTRAL_TIER`), and a
+trinket or an enhancement where at least 15 of 100 of those took it (and two at the least once
+six or more got as far): three trinkets and two enhancements of each tier at the most. The maker
+also merges OpenDota's `constants/patch` into STRATZ's `constants.gameVersions` whenever STRATZ
+lags behind a new patch (such as 7.42), so both `draft.json` and `builds.json` label and scope
+the newest patch promptly. The maker also records an optional
 `"minutes"` array with the average minute pros crafted each tier (rounded to the nearest whole
 minute from `neutral_item_history` timestamps), so Tier 1 shows the real pro craft minute (for
 example around minute 9) instead of the game file's `0 min` when present; older files without

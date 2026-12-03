@@ -17,7 +17,7 @@ use crate::{bodies, effects, fsutil, gameinfo, map_effect, process, sounds, tree
 
 pub const ITEMS_GAME: &str = "scripts/items/items_game.txt";
 
-const REWRITE_RULES: u32 = 16;
+const REWRITE_RULES: u32 = 17;
 
 const BRANCH_FILE: &str = "gameinfo_branchspecific.gi";
 
@@ -293,6 +293,7 @@ impl Engine {
                 };
                 placed_files.push((compiled(&placed.at), data));
             }
+            bodies::break_reference_cycles(&mut placed_files, &mut |path| archive.read_keeping_open(path, &open))?;
             let swaps = sounds::swaps(&game, &after);
             drop(after);
             let sound_files = if swaps.is_empty() { Vec::new() } else { sounds::Sounds::read_for_swaps(archive, &swaps)?.files_for(&swaps)?.files };

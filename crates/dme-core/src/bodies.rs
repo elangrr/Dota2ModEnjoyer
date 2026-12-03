@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::apply::{self, Patched, Placed};
@@ -295,6 +295,69 @@ fn claim_model(
             true
         }
     }
+}
+
+pub fn alias_path(target: &str) -> Option<String> {
+    let norm = resource::normal(target);
+    let swapped = if let Some(rest) = norm.strip_prefix("models/heroes/") {
+        format!("models/dme_hr/{rest}")
+    } else if let Some(rest) = norm.strip_prefix("models/creeps/") {
+        format!("models/dme_cr/{rest}")
+    } else if let Some(rest) = norm.strip_prefix("models/props_gameplay/") {
+        format!("models/dme_prop_gamep/{rest}")
+    } else if let Some(rest) = norm.strip_prefix("models/props_structures/") {
+        format!("models/dme_prop_structu/{rest}")
+    } else if let Some(rest) = norm.strip_prefix("particles/models/heroes/") {
+        format!("particles/models/dme_hr/{rest}")
+    } else {
+        let rest = norm.strip_prefix("models/")?;
+        format!("dme_00/{rest}")
+    };
+    (swapped.len() == norm.len() && swapped != norm).then_some(swapped)
+}
+
+pub fn break_reference_cycles(
+    placed_files: &mut Vec<(String, Vec<u8>)>,
+    read_vanilla: &mut dyn FnMut(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<usize> {
+    let placed_targets: HashSet<String> = placed_files
+        .iter()
+        .filter_map(|(path, _)| resource::normal(path).strip_suffix("_c").filter(|p| p.ends_with(".vmdl")).map(str::to_string))
+        .collect();
+    if placed_targets.is_empty() {
+        return Ok(0);
+    }
+    let mut vanilla_copies: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut redirected = 0usize;
+    for (path, data) in placed_files.iter_mut() {
+        if !resource::normal(path).ends_with(".vmdl_c") {
+            continue;
+        }
+        let Ok(refs) = resource::references(data) else { continue };
+        let mut redirects: HashMap<String, String> = HashMap::new();
+        for ref_path in refs {
+            let norm = resource::normal(&ref_path);
+            if !placed_targets.contains(&norm) || redirects.contains_key(&norm) {
+                continue;
+            }
+            let Some(alias) = alias_path(&norm) else { continue };
+            let alias_compiled = format!("{alias}_c");
+            if let std::collections::btree_map::Entry::Vacant(entry) = vanilla_copies.entry(alias_compiled) {
+                let Some(orig_bytes) = read_vanilla(&format!("{norm}_c"))? else { continue };
+                entry.insert(orig_bytes);
+            }
+            redirects.insert(norm, alias);
+        }
+        if redirects.is_empty() {
+            continue;
+        }
+        if let Some(updated) = resource::redirect_references(data, &redirects)? {
+            *data = updated;
+            redirected += 1;
+        }
+    }
+    placed_files.extend(vanilla_copies);
+    Ok(redirected)
 }
 
 #[cfg(test)]

@@ -38,6 +38,7 @@ then made for that many heroes only.
 """
 
 import collections
+import datetime
 import json
 import math
 import os
@@ -54,9 +55,10 @@ API = "https://api.stratz.com/graphql"
 CAPACITY = "at capacity"
 BUSY_WAIT = 60
 BUSY_TRIES = 10
-# OpenDota's database of pro matches, which takes a question in SQL, and its ability id map.
+# OpenDota's database of pro matches, which takes a question in SQL, and its ability/patch maps.
 PRO_API = "https://api.opendota.com/api/explorer?sql="
 OPENDOTA_ABILITY_IDS = "https://api.opendota.com/api/constants/ability_ids"
+OPENDOTA_PATCHES = "https://api.opendota.com/api/constants/patch"
 
 # The pairs of ranks, in the order the file has them. STRATZ counts hero against hero for a
 # pair as a whole (the first name), and wins by role for each of its two ranks (the two names
@@ -159,11 +161,12 @@ LOST_BY_STRATZ = {"item_bottle"}
 # Revenant's Brooch a trinket). A hero in a role is said where at least LEAST_NEUTRAL_PROS pros
 # played it so; where fewer did, the hero in any role, where at least as many played it. A tier
 # is said where at least LEAST_NEUTRAL_TIER of them got as far, and a trinket or enhancement
-# where at least NEUTRAL_SHARE of those took it, and two at the least: one pro is nobody to go
-# by. No more than MOST_TRINKETS and MOST_ENHANCEMENTS of each tier. The newest patch's pro
-# matches are counted over no more than NEUTRAL_MOST_DAYS, which only bounds the question.
-LEAST_NEUTRAL_PROS = 5
-LEAST_NEUTRAL_TIER = 3
+# where at least NEUTRAL_SHARE of those took it (and two at the least once six or more got as
+# far, so a lone outlier does not crowd out a large sample). No more than MOST_TRINKETS and
+# MOST_ENHANCEMENTS of each tier. The newest patch's pro matches are counted over no more than
+# NEUTRAL_MOST_DAYS, which only bounds the question.
+LEAST_NEUTRAL_PROS = 3
+LEAST_NEUTRAL_TIER = 2
 NEUTRAL_SHARE = 0.15
 MOST_TRINKETS, MOST_ENHANCEMENTS = 3, 2
 NEUTRAL_TIERS = 4
@@ -174,7 +177,7 @@ LEAST_PRO_SKILLS = 8
 # The role of a hero's neutral items that are of every role it was played in.
 ANY_ROLE = 5
 # What OpenDota calls a neutral item where the game's files call it otherwise.
-OPENDOTA_NEUTRALS = {"guardian_shell": "defiant_shell"}
+OPENDOTA_NEUTRALS = {"guardian_shell": "defiant_shell", "divine_regalia_broken": "divine_regalia"}
 
 
 def token():
@@ -232,6 +235,41 @@ class Asker:
             time.sleep(0.3)
             return said["data"]
         sys.exit("STRATZ kept refusing")
+
+
+def opendota_patches():
+    """OpenDota's list of patches with their start timestamps, used when STRATZ's
+    `constants.gameVersions` lags behind a new patch (such as 7.42)."""
+    try:
+        asked = urllib.request.Request(OPENDOTA_PATCHES, headers={"User-Agent": "make-numbers/1.0"})
+        with urllib.request.urlopen(asked, timeout=30) as answer:
+            said = json.load(answer)
+    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        print(f"  OpenDota patch list could not be asked ({error}): using STRATZ patches alone")
+        return []
+    out = []
+    for entry in said if isinstance(said, list) else []:
+        name, when = entry.get("name"), entry.get("date")
+        if not name or not when:
+            continue
+        try:
+            ts = int(datetime.datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            continue
+        out.append({"name": str(name), "asOfDateTime": ts})
+    return out
+
+
+def merge_patches(stratz_versions, extra):
+    """Adds any patch from `extra` that began after STRATZ's newest listed patch."""
+    merged = list(stratz_versions)
+    latest = max((version["asOfDateTime"] for version in merged), default=0)
+    seen = {version["name"] for version in merged}
+    for version in extra:
+        if version["asOfDateTime"] > latest and version["name"] not in seen:
+            merged.append(version)
+            seen.add(version["name"])
+    return merged
 
 
 def patches_of(versions, weeks):
@@ -591,12 +629,12 @@ def neutrals_of(rows):
         elif kind == "t" and not name:
             # Kept the trinket of the tier before, and took only a new enhancement.
             reached[(hero, role, tier)] += count
-            taken.setdefault((hero, role, tier), {"kept": 0, "t": [], "e": []})["kept"] += count
+            taken.setdefault((hero, role, tier), {"kept": 0, "t": collections.Counter(), "e": collections.Counter()})["kept"] += count
         elif kind in ("t", "e") and name:
             if kind == "t":
                 reached[(hero, role, tier)] += count
             name = "item_" + OPENDOTA_NEUTRALS.get(name, name)
-            taken.setdefault((hero, role, tier), {"kept": 0, "t": [], "e": []})[kind].append((name, count))
+            taken.setdefault((hero, role, tier), {"kept": 0, "t": collections.Counter(), "e": collections.Counter()})[kind][name] += count
     names, heroes = [], {}
     for hero in sorted({hero for hero, _ in players}):
         roles = [role for role in range(ANY_ROLE) if players.get((hero, role), 0) >= LEAST_NEUTRAL_PROS]
@@ -609,10 +647,11 @@ def neutrals_of(rows):
                 got = reached[(hero, role, tier)]
                 if got < LEAST_NEUTRAL_TIER:
                     continue
-                of_tier = taken.get((hero, role, tier), {"kept": 0, "t": [], "e": []})
+                of_tier = taken.get((hero, role, tier), {"kept": 0, "t": collections.Counter(), "e": collections.Counter()})
+                least = 2 if got >= 6 else 1
 
                 def most(entries, at_most):
-                    enough = [(name, count) for name, count in entries if count >= 2 and count >= NEUTRAL_SHARE * got]
+                    enough = [(name, count) for name, count in entries.items() if count >= least and count >= NEUTRAL_SHARE * got]
                     return [[place_of(names, name), count] for name, count in sorted(enough, key=lambda entry: (-entry[1], entry[0]))[:at_most]]
 
                 tiers.append([tier, got, of_tier["kept"], most(of_tier["t"], MOST_TRINKETS), most(of_tier["e"], MOST_ENHANCEMENTS)])
@@ -946,7 +985,8 @@ def make(asker, now):
     and STRATZ's newest patch."""
     start = asker.ask("{ constants { heroes { id name displayName } gameVersions { id name asOfDateTime } } heroStats { winWeek(heroIds:[1]) { week } } }")
     names = {hero["id"]: hero["name"] for hero in start["constants"]["heroes"] if hero.get("name")}
-    patch = max(start["constants"]["gameVersions"], key=lambda version: version["id"])
+    versions = merge_patches(start["constants"]["gameVersions"], opendota_patches())
+    patch = max(versions, key=lambda version: version["asOfDateTime"])
     weeks = weeks_to_add_up([row["week"] for row in start["heroStats"]["winWeek"]], patch["asOfDateTime"], now)
     if not weeks:
         sys.exit("STRATZ has no whole week of matches to add up")
@@ -997,7 +1037,7 @@ def make(asker, now):
         "format": 1,
         "made": now,
         "source": "STRATZ",
-        "patch": patches_of(start["constants"]["gameVersions"], weeks),
+        "patch": patches_of(versions, weeks),
         "weeks": len(weeks),
         "heroes": [names[hero] for hero in heroes],
         "ranks": ranks,
@@ -1262,30 +1302,40 @@ def check():
     assert "talents and 10 items in 0 of 750" in hollow(builds_of(talents=False)), "builds without their talents"
     assert "in 0 of 750" in hollow(builds_of(items=3)), "builds with three items"
 
-    # Neutral items. Hero 1: 10 pros as carry and 3 as mid. All 13 made tier 1, 6 of the
-    # carries tier 2, and 2 tier 3, which is too few to say.
+    # Patch merging: OpenDota's newer patch supersedes stale STRATZ gameVersions,
+    # while a newer STRATZ patch still wins over an older OpenDota list.
+    merged = merge_patches([{"id": 190, "name": "7.41f", "asOfDateTime": 1000}], [{"name": "7.41f", "asOfDateTime": 1000}, {"name": "7.42", "asOfDateTime": 2000}])
+    assert max(merged, key=lambda v: v["asOfDateTime"])["name"] == "7.42"
+    ahead = merge_patches([{"id": 192, "name": "7.42a", "asOfDateTime": 3000}], [{"name": "7.42", "asOfDateTime": 2000}])
+    assert [v["name"] for v in ahead] == ["7.42a"]
+
+    # Neutral items. Hero 1: 10 pros as carry and 2 as mid. All 12 made tier 1, 6 of the
+    # carries tier 2, 2 tier 3 (small sample: single pick allowed, and broken/whole merge),
+    # and 1 tier 4 (too few to say).
     def row(kind, hero, role, tier, name, count):
         return {"kind": kind, "hero_id": hero, "role": role, "tier": tier, "name": name, "count": str(count)}
 
     rows = [
         row("m", 0, 0, 0, "7.42", 40), row("a", 0, 0, 1, "", 9), row("a", 0, 0, 2, "", 18),
-        row("p", 1, 0, 0, "", 10), row("p", 1, 1, 0, "", 3), row("p", 1, ANY_ROLE, 0, "", 13), row("p", 2, 4, 0, "", 4), row("p", 2, ANY_ROLE, 0, "", 4),
+        row("p", 1, 0, 0, "", 10), row("p", 1, 1, 0, "", 2), row("p", 1, ANY_ROLE, 0, "", 12), row("p", 2, 4, 0, "", 2), row("p", 2, ANY_ROLE, 0, "", 2),
     ]
     rows += [row("t", 1, 0, 1, "pogo_stick", 7), row("t", 1, 0, 1, "guardian_shell", 2), row("t", 1, 0, 1, "chipped_vest", 1), row("e", 1, 0, 1, "enhancement_alert", 9), row("e", 1, 0, 1, "enhancement_vital", 1)]
-    rows += [row("t", 1, 0, 2, "brick", 4), row("t", 1, 0, 2, "", 2), row("e", 1, 0, 2, "enhancement_alert", 6), row("t", 1, 0, 3, "balmhook", 2)]
-    rows += [row("t", 1, ANY_ROLE, 1, "pogo_stick", 10), row("t", 1, ANY_ROLE, 1, "guardian_shell", 3), row("e", 1, ANY_ROLE, 1, "enhancement_alert", 13)]
+    rows += [row("t", 1, 0, 2, "brick", 4), row("t", 1, 0, 2, "", 2), row("e", 1, 0, 2, "enhancement_alert", 6)]
+    rows += [row("t", 1, 0, 3, "divine_regalia", 1), row("t", 1, 0, 3, "divine_regalia_broken", 1), row("t", 1, 0, 4, "balmhook", 1)]
+    rows += [row("t", 1, ANY_ROLE, 1, "pogo_stick", 9), row("t", 1, ANY_ROLE, 1, "guardian_shell", 3), row("e", 1, ANY_ROLE, 1, "enhancement_alert", 12)]
     made = neutrals_of(rows)
     assert (made["patch"], made["matches"], made["source"]) == ("7.42", 40, "OpenDota")
     assert made["minutes"] == [9, 18, 0, 0], "pro average craft minutes per tier"
     assert list(made["heroes"]) == [1], "hero 2: too few pros in any role"
     carry, any_role = made["heroes"][1]
     names = made["names"]
-    assert carry[:2] == [0, 10] and any_role[:2] == [ANY_ROLE, 13], "the carry's own, and every role for the mid of 3 pros"
-    tier_1, tier_2 = carry[2]
-    assert [names[place] for place, _ in tier_1[3]] == ["item_pogo_stick", "item_defiant_shell"], "the game's own names, the most taken first; one pro is nobody to go by"
+    assert carry[:2] == [0, 10] and any_role[:2] == [ANY_ROLE, 12], "the carry's own, and every role for the mid of 2 pros"
+    tier_1, tier_2, tier_3 = carry[2]
+    assert [names[place] for place, _ in tier_1[3]] == ["item_pogo_stick", "item_defiant_shell"], "the game's own names, the most taken first; one pro is filtered out in a large sample"
     assert tier_1[:3] == [1, 10, 0] and [names[place] for place, _ in tier_1[4]] == ["item_enhancement_alert"]
     assert tier_2[:3] == [2, 6, 2] and tier_2[3] == [[names.index("item_brick"), 4]], "2 of the 6 kept the trinket they had"
-    assert len(carry[2]) == 2, "tier 3: 2 pros got as far, too few"
+    assert tier_3[:3] == [3, 2, 0] and tier_3[3] == [[names.index("item_divine_regalia"), 2]], "divine_regalia_broken merges into divine_regalia"
+    assert len(carry[2]) == 3, "tier 4: 1 pro got as far, too few"
     empty = neutrals_of([])
     assert empty["heroes"] == {} and empty["matches"] == 0 and empty["names"] == [] and "minutes" not in empty, "nothing asked, nothing said"
 

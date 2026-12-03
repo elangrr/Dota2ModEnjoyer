@@ -541,6 +541,132 @@ pub fn write(value: &Value, like: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+pub fn replace_strings_same_len(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+    if map.is_empty() || block.len() < 4 || &block[1..4] != b"3VK" {
+        return Ok(None);
+    }
+    match block[0] {
+        5 => replace_strings_v5(block, map),
+        2..=4 => replace_strings_earlier(block, map),
+        _ => Ok(None),
+    }
+}
+
+fn replace_c_strings(table: &mut [u8], limit: Option<usize>, map: &std::collections::HashMap<String, String>) -> Result<bool> {
+    let mut changed = false;
+    let mut pos = 0usize;
+    let mut seen = 0usize;
+    while pos < table.len() {
+        if limit.is_some_and(|max| seen >= max) {
+            break;
+        }
+        let Some(rel_end) = table[pos..].iter().position(|&b| b == 0) else { break };
+        let end = pos + rel_end;
+        if let Ok(text) = std::str::from_utf8(&table[pos..end])
+            && let Some(alias) = map.get(&crate::resource::normal(text))
+        {
+            if alias.len() != end - pos {
+                return Err(Error::format(WHAT, format!("replacement path {alias} does not match length of {text}")));
+            }
+            table[pos..end].copy_from_slice(alias.as_bytes());
+            changed = true;
+        }
+        pos = end + 1;
+        seen += 1;
+    }
+    Ok(changed)
+}
+
+fn replace_strings_v5(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+    if block.len() < HEADER {
+        return Err(Error::format(WHAT, "its values are cut short"));
+    }
+    let mut header = Header::default();
+    for (index, number) in header.numbers.iter_mut().enumerate() {
+        *number = u32_at(block, 20 + 4 * index)?;
+    }
+    let cut_short = || Error::format(WHAT, "its values are cut short");
+    let (mut first, second, tail_start) = match header.numbers[Header::COMPRESSION] {
+        UNPACKED => {
+            let first_end = HEADER.checked_add(header.get(Header::FIRST_SIZE)).ok_or_else(cut_short)?;
+            let second_end = first_end.checked_add(header.get(Header::SECOND_SIZE)).ok_or_else(cut_short)?;
+            let first = block.get(HEADER..first_end).ok_or_else(cut_short)?.to_vec();
+            let second = block.get(first_end..second_end).ok_or_else(cut_short)?.to_vec();
+            (first, second, second_end)
+        }
+        LZ4 => {
+            let first_end = HEADER.checked_add(header.get(Header::FIRST_PACKED)).ok_or_else(cut_short)?;
+            let second_end = first_end.checked_add(header.get(Header::SECOND_PACKED)).ok_or_else(cut_short)?;
+            let first = lz4::unpack(block.get(HEADER..first_end).ok_or_else(cut_short)?, header.get(Header::FIRST_SIZE))?;
+            let second = lz4::unpack(block.get(first_end..second_end).ok_or_else(cut_short)?, header.get(Header::SECOND_SIZE))?;
+            (first, second, second_end)
+        }
+        _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
+    };
+    let string_bytes = header.get(Header::STRING_BYTES).min(first.len());
+    if !replace_c_strings(&mut first[..string_bytes], None, map)? {
+        return Ok(None);
+    }
+    header.numbers[Header::COMPRESSION] = UNPACKED;
+    header.numbers[1] = 0;
+    header.numbers[Header::TOTAL_PACKED] = header.numbers[Header::TOTAL];
+    header.numbers[Header::FIRST_PACKED] = 0;
+    header.numbers[Header::SECOND_PACKED] = 0;
+    let tail = &block[tail_start..];
+    let mut out = Vec::with_capacity(HEADER + first.len() + second.len() + tail.len());
+    out.extend_from_slice(&block[..20]);
+    for number in header.numbers {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    out.extend_from_slice(&first);
+    out.extend_from_slice(&second);
+    out.extend_from_slice(tail);
+    Ok(Some(out))
+}
+
+fn replace_strings_earlier(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+    let ver = block[0];
+    let header_len = if ver >= 4 { 72 } else { 64 };
+    if block.len() < header_len {
+        return Err(Error::format(WHAT, "its values are cut short"));
+    }
+    let compression = u32_at(block, 20)?;
+    let bytes_cnt = u32_at(block, 28)? as usize;
+    let ints_cnt = u32_at(block, 32)? as usize;
+    let eights_cnt = u32_at(block, 36)? as usize;
+    let sk_len = u32_at(block, 40)? as usize;
+    let size = u32_at(block, 48)? as usize;
+    let packed = u32_at(block, 52)? as usize;
+    let twos = if ver >= 4 { u32_at(block, 64)? as usize } else { 0 };
+    let payload_end = header_len.checked_add(packed).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
+    let payload = block.get(header_len..payload_end).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
+    let mut buf = match compression {
+        UNPACKED => payload.to_vec(),
+        LZ4 => lz4::unpack(payload, size)?,
+        _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
+    };
+    let after_twos = if ver >= 4 && twos > 0 { align(bytes_cnt, 2) + 2 * twos } else { bytes_cnt };
+    let ints_at = align(after_twos, 4);
+    let string_count = u32_at(&buf, ints_at)? as usize;
+    let eights_at = align(ints_at + 4 * ints_cnt, 8);
+    let rest_at = eights_at + 8 * eights_cnt;
+    let rest_end = rest_at.checked_add(sk_len).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
+    if rest_end > buf.len() {
+        return Err(Error::format(WHAT, "its values are cut short"));
+    }
+    if !replace_c_strings(&mut buf[rest_at..rest_end], Some(string_count), map)? {
+        return Ok(None);
+    }
+    let tail = &block[payload_end..];
+    let mut out = Vec::with_capacity(header_len + buf.len() + tail.len());
+    out.extend_from_slice(&block[..header_len]);
+    out[20..28].fill(0);
+    out[52..56].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+    out.extend_from_slice(&buf);
+    out.extend_from_slice(tail);
+    Ok(Some(out))
+}
+
 pub mod lz4 {
     use crate::error::{Error, Result};
 

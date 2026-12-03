@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/a3477e1e5a0de16f942b38ee5eeb183e48cebb88e25d5ad0f9fa7e9463d59add"><img src="https://img.shields.io/badge/VirusTotal-3%20of%2068%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 3 of 68 scanners flag it" height="40"></a><!-- /virustotal -->
+  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/56a967de60cb272dfbbca6bda7c23e579479aa6a7933d97bed89210781488e92"><img src="https://img.shields.io/badge/VirusTotal-2%20of%2067%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 2 of 67 scanners flag it" height="40"></a><!-- /virustotal -->
   &nbsp;
   <a href="#support-us"><img src="assets/buttons/donate.svg" alt="Support us" height="40"></a>
 </p>
@@ -160,6 +160,7 @@ link opens the full result for that file. A release that Microsoft's scanner fla
 
 | Version | The app | The command-line tool |
 |---|---|---|
+| 0.6.2 | [2 of 67 scanners flag it](https://www.virustotal.com/gui/file/56a967de60cb272dfbbca6bda7c23e579479aa6a7933d97bed89210781488e92) | [1 of 68 scanners flag it](https://www.virustotal.com/gui/file/b30594a4e04745a59485cbc4e65eb14257212496fd7f0cc462d637bef4bd144d) |
 | 0.6.1 | [3 of 68 scanners flag it](https://www.virustotal.com/gui/file/a3477e1e5a0de16f942b38ee5eeb183e48cebb88e25d5ad0f9fa7e9463d59add) | [1 of 68 scanners flag it](https://www.virustotal.com/gui/file/2a359a4bd85ee47f078343b1dd2f7b3b16950c7b8f0ad1e0b6998eb9698cc3c3) |
 | 0.6.0 | [2 of 70 scanners flag it](https://www.virustotal.com/gui/file/40d846c11dd2f343193720a9f651a0121862c17875152233e2a7a53f2b2f4221) | [1 of 69 scanners flag it](https://www.virustotal.com/gui/file/3bc6bb02a6ab009431f7eefa06bf1fd0b24a8ff4405215c53689971956b01df6) |
 | 0.5.0 | [2 of 71 scanners flag it](https://www.virustotal.com/gui/file/5c9482ed8d7ec9924441f6f09549225d73963b6cbb68a9c587f682e0eea6facb) | [1 of 70 scanners flag it](https://www.virustotal.com/gui/file/bedd95c6fb62d976dae4893aaff05c47f4165eaa64dd518ee0c0f7096aa78f4e) |

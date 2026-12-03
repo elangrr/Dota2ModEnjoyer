@@ -401,8 +401,9 @@ fn bodies(dota: &DotaInstall) -> Result<()> {
     let heroes = HeroFiles::read(&archive);
     let hero_model = |hero: &str| heroes.model(hero).map(str::to_string);
     let exists = |model: &str| archive.contains(&format!("{}_c", dme_core::resource::normal(model)));
-    let (mut items, mut done) = (0, 0);
+    let (mut items, mut done, mut cycles_fixed, mut cycles_failed) = (0, 0, 0, 0);
     let mut left: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let open = dme_core::vpk::OpenFiles::default();
     for item in game.items().iter().filter(|item| !item.heroes.is_empty() && !item.is_default()) {
         let swaps = bodies::all_swaps(item);
         if swaps.is_empty() {
@@ -411,18 +412,35 @@ fn bodies(dota: &DotaInstall) -> Result<()> {
         items += 1;
         for swap in swaps {
             let (placed, not) = bodies::placements(std::slice::from_ref(&swap), &hero_model, &exists, &[]);
+            for entry in &placed {
+                let from = format!("{}_c", dme_core::resource::normal(&entry.model));
+                let to = format!("{}_c", dme_core::resource::normal(&entry.at));
+                if let Some(data) = archive.read_keeping_open(&from, &open)? {
+                    let mut files = vec![(to, data)];
+                    match bodies::break_reference_cycles(&mut files, &mut |path| archive.read_keeping_open(path, &open)) {
+                        Ok(n) => cycles_fixed += n,
+                        Err(error) => {
+                            cycles_failed += 1;
+                            println!("  FAILED cycle redirect {} ({}): {error}", item.name.unwrap_or(item.id), item.id);
+                        }
+                    }
+                }
+            }
             done += placed.len();
             for (swap, why) in not {
                 left.entry(why).or_default().push(format!("{} ({}): {} to {}", item.name.unwrap_or(item.id), item.id, swap.from, swap.model));
             }
         }
     }
-    println!("{items} items of heroes swap a body: {done} of their swaps are put in place, {} left out", left.values().map(Vec::len).sum::<usize>());
+    println!("{items} items of heroes swap a body: {done} of their swaps are put in place ({cycles_fixed} self-referencing models redirected, {cycles_failed} failed), {} left out", left.values().map(Vec::len).sum::<usize>());
     for (why, lines) in &left {
         println!("  {} left out because {why}:", lines.len());
         for line in lines.iter().take(12) {
             println!("    {line}");
         }
+    }
+    if cycles_failed > 0 {
+        bail!("{cycles_failed} self-referencing body models FAILED to redirect");
     }
     Ok(())
 }

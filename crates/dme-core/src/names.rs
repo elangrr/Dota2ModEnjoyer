@@ -9,21 +9,24 @@ pub struct Names {
 
 impl Names {
     pub fn parse(bytes: &[u8]) -> Names {
-        let tokens = Block::document(bytes)
+        let mut names = Names::default();
+        names.parse_into(bytes);
+        names
+    }
+
+    pub fn parse_into(&mut self, bytes: &[u8]) {
+        let Some(tokens) = Block::document(bytes)
             .pairs()
             .find_map(|pair| pair.value.as_block())
             .and_then(|lang| lang.block("Tokens"))
-            .map(|tokens| {
-                tokens
-                    .pairs()
-                    .filter_map(|pair| {
-                        let key = std::str::from_utf8(pair.key).ok()?.to_ascii_lowercase();
-                        Some((key, kv::unescape(pair.value.as_str()?)))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Names { tokens }
+        else {
+            return;
+        };
+        for pair in tokens.pairs() {
+            let (Ok(key), Some(raw)) = (std::str::from_utf8(pair.key), pair.value.as_str()) else { continue };
+            let key = key.to_ascii_lowercase();
+            self.tokens.entry(key).or_insert_with(|| kv::unescape(raw));
+        }
     }
 
     pub fn extend(&mut self, other: Names) {
@@ -81,8 +84,10 @@ mod tests {
         let file = |tokens: &str| format!("\"lang\" {{ \"Tokens\" {{ {tokens} }} }}");
         let mut names = Names::parse(file("\"Item_A\" \"A\" \"Shared\" \"first\"").as_bytes());
         names.extend(Names::parse(file("\"Style_B\" \"B\" \"SHARED\" \"second\"").as_bytes()));
-        assert_eq!(names.len(), 3);
+        names.parse_into(file("\"Style_C\" \"C\" \"SHARED\" \"third\"").as_bytes());
+        assert_eq!(names.len(), 4);
         assert_eq!(names.get("#Style_B"), Some("B"));
+        assert_eq!(names.get("#Style_C"), Some("C"));
         assert_eq!(names.get("#Shared"), Some("first"), "the name already there is kept");
     }
 

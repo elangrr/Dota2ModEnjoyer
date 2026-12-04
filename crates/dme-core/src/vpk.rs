@@ -357,33 +357,43 @@ fn dir_stem(dir_path: &Path) -> Option<&str> {
 pub fn package_is_complete(dir_path: &Path) -> bool {
     let Ok(mut file) = File::open(dir_path) else { return false };
     let mut head = [0u8; 28];
-    let Ok(read) = file.read(&mut head) else { return false };
-    if read < 12 || u32_at(&head, 0) != MAGIC {
+    if file.read_exact(&mut head[..12]).is_err() || u32_at(&head, 0) != MAGIC {
         return false;
     }
-    if u32_at(&head, 4) == 2 && read == 28 && u32_at(&head, 12) == 0 {
-        if !chunk_path_for(dir_path, 0).is_ok_and(|chunk| chunk.is_file()) {
+    if u32_at(&head, 4) == 2 {
+        if file.read_exact(&mut head[12..28]).is_err() {
             return false;
         }
-        let tree_len = u32_at(&head, 8) as u64;
-        let archive_md5_len = u32_at(&head, 16) as usize;
-        if archive_md5_len > 0 && archive_md5_len.is_multiple_of(28) && archive_md5_len <= 16 * 1024 * 1024 {
-            if file.seek(SeekFrom::Start(28 + tree_len)).is_err() {
-                return false;
+        if u32_at(&head, 12) == 0 {
+            let tree_len = u32_at(&head, 8) as u64;
+            let archive_md5_len = u32_at(&head, 16) as usize;
+            let mut required: BTreeMap<u16, u64> = BTreeMap::new();
+            required.insert(0, 0);
+            if archive_md5_len > 0 {
+                if !archive_md5_len.is_multiple_of(28) || archive_md5_len > 16 * 1024 * 1024 {
+                    return false;
+                }
+                if file.seek(SeekFrom::Start(28 + tree_len)).is_err() {
+                    return false;
+                }
+                let mut md5_sec = vec![0u8; archive_md5_len];
+                if file.read_exact(&mut md5_sec).is_err() {
+                    return false;
+                }
+                for record in md5_sec.as_chunks::<28>().0 {
+                    let Ok(idx16) = u16::try_from(u32_at(record, 0)) else { return false };
+                    let start = u64::from(u32_at(record, 4));
+                    let len = u64::from(u32_at(record, 8));
+                    let Some(end) = start.checked_add(len) else { return false };
+                    let slot = required.entry(idx16).or_insert(0);
+                    *slot = (*slot).max(end);
+                }
             }
-            let mut md5_sec = vec![0u8; archive_md5_len];
-            if file.read_exact(&mut md5_sec).is_err() {
-                return false;
-            }
-            let mut checked: Vec<u32> = Vec::new();
-            for record in md5_sec.as_chunks::<28>().0 {
-                let idx = u32_at(record, 0);
-                if !checked.contains(&idx) {
-                    checked.push(idx);
-                    let Ok(idx16) = u16::try_from(idx) else { return false };
-                    if !chunk_path_for(dir_path, idx16).is_ok_and(|chunk| chunk.is_file()) {
-                        return false;
-                    }
+            for (idx16, needed) in required {
+                let Ok(chunk) = chunk_path_for(dir_path, idx16) else { return false };
+                let Ok(meta) = std::fs::metadata(&chunk) else { return false };
+                if !meta.is_file() || meta.len() < needed {
+                    return false;
                 }
             }
         }
@@ -392,6 +402,10 @@ pub fn package_is_complete(dir_path: &Path) -> bool {
 }
 
 type Groups<'a> = BTreeMap<String, BTreeMap<String, BTreeMap<String, &'a [u8]>>>;
+
+pub struct PreparedPackage<'a> {
+    groups: Groups<'a>,
+}
 
 fn group_files<'a>(files: &[PackFile<'a>]) -> Result<Groups<'a>> {
     let bad = |detail: String| Error::format("the mod package", detail);
@@ -412,8 +426,12 @@ fn group_files<'a>(files: &[PackFile<'a>]) -> Result<Groups<'a>> {
     Ok(groups)
 }
 
+pub fn prepare<'a>(files: &[PackFile<'a>]) -> Result<PreparedPackage<'a>> {
+    Ok(PreparedPackage { groups: group_files(files)? })
+}
+
 pub fn validate(files: &[PackFile<'_>]) -> Result<()> {
-    group_files(files)?;
+    prepare(files)?;
     Ok(())
 }
 
@@ -465,8 +483,12 @@ pub fn build(files: &[PackFile<'_>]) -> Result<Vec<u8>> {
 }
 
 pub fn write_package(dir_path: &Path, files: &[PackFile<'_>]) -> Result<usize> {
+    write_prepared(dir_path, &prepare(files)?)
+}
+
+pub fn write_prepared(dir_path: &Path, prepared: &PreparedPackage<'_>) -> Result<usize> {
     let bad = |detail: String| Error::format("the mod package", detail);
-    let groups = group_files(files)?;
+    let groups = &prepared.groups;
     chunk_path_for(dir_path, 0)?;
 
     let mut tree = Vec::new();
@@ -474,7 +496,7 @@ pub fn write_package(dir_path: &Path, files: &[PackFile<'_>]) -> Result<usize> {
     let mut archive_idx: u16 = 0;
     let mut offset: usize = 0;
 
-    for (ext, dirs) in &groups {
+    for (ext, dirs) in groups {
         push_cstr(&mut tree, ext);
         for (dir, names) in dirs {
             push_cstr(&mut tree, dir);
@@ -513,12 +535,23 @@ pub fn write_package(dir_path: &Path, files: &[PackFile<'_>]) -> Result<usize> {
     tree.push(0);
     let tree_len = u32::try_from(tree.len()).map_err(|_| bad("the file list is too large".into()))?;
 
+    remove_staged_leftovers(dir_path);
+
+    let mut staged_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(chunks.len() + 1);
+    let cleanup = |pairs: &[(PathBuf, PathBuf)]| {
+        for (staged, _) in pairs {
+            let _ = std::fs::remove_file(staged);
+        }
+    };
+
     let mut archive_md5 = Vec::new();
     let mut total_data_bytes = 0usize;
     let zeros = [0u8; DATA_ALIGN];
     for (index, entries) in chunks.iter().enumerate() {
         let chunk_path = chunk_path_for(dir_path, index as u16)?;
-        let (written, records) = fsutil::write_atomic_with(&chunk_path, |out| {
+        let staged = staged_path(&chunk_path);
+        staged_pairs.push((staged.clone(), chunk_path));
+        let wrote = write_staged_with(&staged, |out| {
             let mut records = Vec::new();
             let mut hasher = hash::StreamingMd5::new();
             let mut hashed = 0usize;
@@ -554,12 +587,25 @@ pub fn write_package(dir_path: &Path, files: &[PackFile<'_>]) -> Result<usize> {
                 push_archive_record(&mut records, index as u32, chunk_start, hashed as u32, &digest);
             }
             Ok((written, records))
-        })?;
+        });
+        let (written, records) = match wrote {
+            Ok(done) => done,
+            Err(err) => {
+                cleanup(&staged_pairs);
+                return Err(err);
+            }
+        };
         total_data_bytes += written;
         archive_md5.extend_from_slice(&records);
     }
 
-    let archive_md5_len = u32::try_from(archive_md5.len()).map_err(|_| bad("the archive checksum section is too large".into()))?;
+    let archive_md5_len = match u32::try_from(archive_md5.len()) {
+        Ok(len) => len,
+        Err(_) => {
+            cleanup(&staged_pairs);
+            return Err(bad("the archive checksum section is too large".into()));
+        }
+    };
     let mut out = Vec::with_capacity(28 + tree.len() + archive_md5.len() + OTHER_MD5_LEN);
     for field in [MAGIC, 2, tree_len, 0, archive_md5_len, OTHER_MD5_LEN as u32, 0] {
         out.extend_from_slice(&field.to_le_bytes());
@@ -570,10 +616,55 @@ pub fn write_package(dir_path: &Path, files: &[PackFile<'_>]) -> Result<usize> {
     out.extend_from_slice(&hash::md5(&archive_md5));
     let whole = hash::md5(&out);
     out.extend_from_slice(&whole);
-    fsutil::write_atomic(dir_path, &out)?;
+
+    let dir_staged = staged_path(dir_path);
+    staged_pairs.push((dir_staged.clone(), dir_path.to_path_buf()));
+    if let Err(err) = write_staged_with(&dir_staged, |w| w.write_all(&out)) {
+        cleanup(&staged_pairs);
+        return Err(err);
+    }
+
+    for (staged, target) in &staged_pairs {
+        if let Err(err) = fsutil::patiently(|| std::fs::rename(staged, target)) {
+            cleanup(&staged_pairs);
+            return Err(Error::io("write", target, err));
+        }
+    }
 
     remove_stale_chunks(dir_path, chunks.len());
     Ok(out.len() + total_data_bytes)
+}
+
+fn staged_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".dme-new");
+    path.with_file_name(name)
+}
+
+fn write_staged_with<T>(staged: &Path, mut write: impl FnMut(&mut std::io::BufWriter<File>) -> std::io::Result<T>) -> Result<T> {
+    fsutil::patiently(|| {
+        let file = File::create(staged)?;
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
+        let value = write(&mut out)?;
+        out.flush()?;
+        out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()?;
+        Ok(value)
+    })
+    .map_err(|e| Error::io("write", staged, e))
+}
+
+fn remove_staged_leftovers(dir_path: &Path) {
+    let (Some(parent), Some(stem)) = (dir_path.parent(), dir_stem(dir_path)) else { return };
+    let prefix = format!("{}_", stem.to_ascii_lowercase());
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(&prefix) && lower.ends_with(".vpk.dme-new") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn push_archive_record(out: &mut Vec<u8>, archive: u32, start: u32, len: u32, digest: &[u8; 16]) {
@@ -592,7 +683,7 @@ fn remove_stale_chunks(dir_path: &Path, keep: usize) {
         let Some(name) = name.to_str() else { continue };
         let lower = name.to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix(".vpk")) else { continue };
-        if rest.len() == 3 && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<usize>().is_ok_and(|n| n >= keep) {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<usize>().is_ok_and(|n| n >= keep) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -954,7 +1045,25 @@ mod tests {
         std::fs::write(&dir_path, &out).unwrap();
         std::fs::write(dir.path().join("pak01_000.vpk"), b"a").unwrap();
         assert!(!package_is_complete(&dir_path), "missing chunk 001 must fail completeness");
+        std::fs::write(dir.path().join("pak01_001.vpk"), b"").unwrap();
+        assert!(!package_is_complete(&dir_path), "truncated chunk 001 must fail completeness");
         std::fs::write(dir.path().join("pak01_001.vpk"), b"b").unwrap();
+        assert!(package_is_complete(&dir_path));
+    }
+
+    #[test]
+    fn remove_stale_chunks_cleans_any_digit_length_and_write_prepared_leaves_no_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().join("pak01_dir.vpk");
+        let stale4 = dir.path().join("pak01_1000.vpk");
+        let leftover = dir.path().join("pak01_000.vpk.dme-new");
+        std::fs::write(&stale4, b"old").unwrap();
+        std::fs::write(&leftover, b"leftover").unwrap();
+        let files = [PackFile { path: "a/b.txt", data: b"hello" }];
+        let prepared = prepare(&files).unwrap();
+        write_prepared(&dir_path, &prepared).unwrap();
+        assert!(!stale4.exists(), "4-digit stale chunk is removed");
+        assert!(!leftover.exists(), "staged leftover is cleaned up");
         assert!(package_is_complete(&dir_path));
     }
 }

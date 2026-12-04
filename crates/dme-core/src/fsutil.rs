@@ -1,9 +1,12 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const HELD_FOR: Duration = if cfg!(test) { Duration::from_millis(1200) } else { Duration::from_secs(5) };
 const PAUSE: Duration = Duration::from_millis(200);
@@ -34,8 +37,9 @@ pub fn write_atomic_with<T>(path: &Path, mut write: impl FnMut(&mut BufWriter<Fi
 }
 
 fn temp_sibling(path: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.dme-tmp", std::process::id()));
+    name.push(format!(".{}.{}.dme-tmp", std::process::id(), seq));
     path.with_file_name(name)
 }
 
@@ -92,9 +96,13 @@ mod tests {
     #[test]
     fn two_programs_never_write_through_the_same_temporary_file() {
         let path = Path::new(r"C:\data\picks.json");
-        let tmp = temp_sibling(path);
-        assert_eq!(tmp.parent(), path.parent());
-        assert_eq!(tmp.file_name().unwrap().to_string_lossy(), format!("picks.json.{}.dme-tmp", std::process::id()));
+        let first = temp_sibling(path);
+        let second = temp_sibling(path);
+        assert_eq!(first.parent(), path.parent());
+        assert_ne!(first, second, "concurrent threads in one process get distinct temp names");
+        let name = first.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(&format!("picks.json.{}.", std::process::id())));
+        assert!(name.ends_with(".dme-tmp"));
     }
 
     #[cfg(windows)]

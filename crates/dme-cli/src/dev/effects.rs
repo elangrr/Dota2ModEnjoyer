@@ -2,17 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use dme_core::dota::DotaInstall;
-use dme_core::items::{self, Item, ItemsGame};
-use dme_core::kv::{self, Block, Value};
-use dme_core::vpk::Archive;
+use dme_core::heroes::HERO_FILES;
+use dme_core::items::{self, EFFECTS_MARK as MARK, Item, ItemsGame};
+use dme_core::kv::{self, Block};
+use dme_core::vpk::{Archive, OpenFiles};
 use dme_core::{catalog, pictures};
 
 use super::{Counter, ITEMS_GAME};
 
-const ATTRIBUTE: &str = "can_equip_as_ability_effects";
-const MARK: &str = "apply_when_equipped_in_ability_effects_slot";
 const SLOT_PREFIX: &str = "ability_effects_";
-const HERO_FILES: &str = "scripts/npc/heroes/";
 
 #[derive(Default)]
 struct Replacers<'a> {
@@ -290,15 +288,7 @@ pub fn effects(dota: &DotaInstall) -> Result<()> {
 }
 
 fn numbers(item: &Item<'_>) -> Vec<String> {
-    let attributes = item.block.block("static_attributes");
-    let values = attributes.into_iter().flat_map(|attributes| attributes.pairs()).filter(|pair| pair.key.eq_ignore_ascii_case(ATTRIBUTE.as_bytes()));
-    values
-        .filter_map(|pair| match pair.value {
-            Value::Str(value) => Some(value),
-            Value::Block(block) => block.str("value"),
-        })
-        .map(|value| String::from_utf8_lossy(value).trim().to_string())
-        .collect()
+    item.effects_numbers().into_iter().map(|n| n.to_string()).collect()
 }
 
 fn marked<'a>(item: &Item<'a>) -> impl Iterator<Item = (Block<'a>, &'a [u8])> {
@@ -320,10 +310,9 @@ fn family(kind: &str, asset: &str) -> String {
 fn hero_slots(archive: &Archive) -> Result<(Vec<HeroSlot>, usize)> {
     let mut found = Vec::new();
     let mut files = 0;
-    let mut paths: Vec<String> = archive.entries().iter().map(|entry| archive.path_of(entry)).filter(|path| path.starts_with(HERO_FILES)).collect();
-    paths.sort();
-    for path in paths {
-        let Some(bytes) = archive.read(&path)? else { continue };
+    let open = OpenFiles::default();
+    for path in archive.paths_in_dir(HERO_FILES, None) {
+        let Some(bytes) = archive.read_keeping_open(&path, &open)? else { continue };
         if let Err(error) = kv::validate(&bytes, &path) {
             println!("skipped: {error}");
             continue;

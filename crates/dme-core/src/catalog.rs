@@ -1,10 +1,16 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
 
 use crate::apply::{self, Pick};
+use crate::dota::DotaInstall;
 use crate::effects;
 use crate::engine::ITEMS_GAME;
 use crate::error::{Error, Result};
+use crate::fsutil;
 use crate::heroes::{Attribute, HeroFiles};
 use crate::items::{self, AttachedEffect, Item, ItemSet, ItemsGame, Style};
 use crate::kv;
@@ -15,7 +21,9 @@ use crate::resource::Wholeness;
 use crate::trees;
 use crate::vpk::Archive;
 
-#[derive(Debug, Default)]
+const CATALOG_CACHE_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
     pub heroes: Vec<Hero>,
     pub every_hero: Vec<(String, String)>,
@@ -25,23 +33,29 @@ pub struct Catalog {
     pub lost_files: Vec<String>,
     pub moved_files: Vec<(String, String)>,
     pub english: HashMap<String, String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub hero_index: HashMap<String, (bool, usize)>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub all_hero_order: Vec<(bool, usize)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Effect {
     pub id: u32,
     pub name: String,
     pub for_couriers: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Gap {
     Files,
     ArcanaLevel,
     Checkered,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rarity {
     pub id: String,
     pub name: String,
@@ -50,7 +64,7 @@ pub struct Rarity {
 
 pub const NO_COLOR: [u8; 3] = [0xb0, 0xb0, 0xb0];
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Hero {
     pub id: String,
     pub name: String,
@@ -66,22 +80,85 @@ impl Hero {
         if wanted.is_empty() {
             return Some(0);
         }
-        let name = self.name.to_lowercase();
-        let aliases = || self.aliases.iter().map(|alias| alias.to_lowercase());
-        let starts_a_word = |text: &str| text.split([' ', '-', '\'']).any(|word| word.starts_with(wanted));
-        if name.starts_with(wanted) || aliases().any(|alias| alias == wanted) {
-            Some(0)
-        } else if starts_a_word(&name) || aliases().any(|alias| starts_a_word(&alias)) {
-            Some(1)
-        } else if name.contains(wanted) || aliases().any(|alias| alias.contains(wanted)) {
-            Some(2)
-        } else {
-            None
+        if wanted.is_ascii() {
+            let name_fits = ascii_fits(&self.name, wanted, false);
+            if name_fits == Some(0) {
+                return Some(0);
+            }
+            let mut best = name_fits;
+            for alias in &self.aliases {
+                let rank = if alias.is_ascii() {
+                    ascii_fits(alias, wanted, true)
+                } else {
+                    unicode_fits(alias, wanted, true)
+                };
+                if let Some(rank) = rank {
+                    best = Some(best.map_or(rank, |prev| prev.min(rank)));
+                    if best == Some(0) {
+                        return Some(0);
+                    }
+                }
+            }
+            return best;
         }
+        let mut best = unicode_fits(&self.name, wanted, false);
+        if best == Some(0) {
+            return Some(0);
+        }
+        for alias in &self.aliases {
+            if let Some(rank) = unicode_fits(alias, wanted, true) {
+                best = Some(best.map_or(rank, |prev| prev.min(rank)));
+                if best == Some(0) {
+                    return Some(0);
+                }
+            }
+        }
+        best
     }
 }
 
-#[derive(Debug)]
+fn ascii_fits(text: &str, wanted: &str, exact_is_zero: bool) -> Option<u8> {
+    if !text.is_ascii() {
+        return unicode_fits(text, wanted, exact_is_zero);
+    }
+    let bytes = text.as_bytes();
+    let needle = wanted.as_bytes();
+    let starts_with_ci = |hay: &[u8]| hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle);
+    if exact_is_zero {
+        if bytes.eq_ignore_ascii_case(needle) {
+            return Some(0);
+        }
+    } else if starts_with_ci(bytes) {
+        return Some(0);
+    }
+    if text.split([' ', '-', '\'']).any(|word| starts_with_ci(word.as_bytes())) {
+        return Some(1);
+    }
+    if bytes.windows(needle.len()).any(|win| win.eq_ignore_ascii_case(needle)) {
+        return Some(2);
+    }
+    None
+}
+
+fn unicode_fits(text: &str, wanted: &str, exact_is_zero: bool) -> Option<u8> {
+    let lower = text.to_lowercase();
+    if exact_is_zero {
+        if lower == wanted {
+            return Some(0);
+        }
+    } else if lower.starts_with(wanted) {
+        return Some(0);
+    }
+    if lower.split([' ', '-', '\'']).any(|word| word.starts_with(wanted)) {
+        Some(1)
+    } else if lower.contains(wanted) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Set {
     pub key: String,
     pub name: String,
@@ -90,7 +167,7 @@ pub struct Set {
     pub rarity: Option<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Slot {
     pub id: String,
     pub name: String,
@@ -100,13 +177,13 @@ pub struct Slot {
     pub shared_with: Vec<Sharer>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sharer {
     pub id: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -117,7 +194,7 @@ pub struct Entry {
     pub gaps: Vec<Gap>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StyleEntry {
     pub index: u32,
     pub name: String,
@@ -130,16 +207,21 @@ pub fn names_file(file: &str, language: &str) -> String {
     format!("resource/localization/{file}_{language}.txt")
 }
 
-pub fn read_names(archive: &Archive, language: &str) -> Names {
+fn read_language_names(archive: &Archive, open: &crate::vpk::OpenFiles, language: &str) -> Names {
     let mut names = Names::default();
-    let languages = if language == "english" { vec!["english"] } else { vec![language, "english"] };
-    let open = crate::vpk::OpenFiles::default();
-    for language in languages {
-        for file in NAME_FILES {
-            if let Ok(Some(bytes)) = archive.read_keeping_open(&names_file(file, language), &open) {
-                names.extend(Names::parse(&bytes));
-            }
+    for file in NAME_FILES {
+        if let Ok(Some(bytes)) = archive.read_keeping_open(&names_file(file, language), open) {
+            names.parse_into(&bytes);
         }
+    }
+    names
+}
+
+pub fn read_names(archive: &Archive, language: &str) -> Names {
+    let open = crate::vpk::OpenFiles::default();
+    let mut names = read_language_names(archive, &open, language);
+    if language != "english" {
+        names.extend(read_language_names(archive, &open, "english"));
     }
     names
 }
@@ -181,6 +263,30 @@ pub struct English;
 
 impl Words for English {}
 
+#[derive(Serialize, Deserialize)]
+struct CachedCatalog {
+    version: u32,
+    build: String,
+    archive_len: u64,
+    archive_mtime_secs: u64,
+    archive_mtime_nanos: u32,
+    catalog: Catalog,
+}
+
+fn archive_stamp(path: &Path) -> Option<(u64, u64, u32)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((meta.len(), mtime.as_secs(), mtime.subsec_nanos()))
+}
+
+fn cache_slug(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' }).collect()
+}
+
+fn lookup_name<'a>(names: &'a Names, english: Option<&'a Names>, token: &str) -> Option<&'a str> {
+    names.get(token).or_else(|| english.and_then(|en| en.get(token)))
+}
+
 impl Catalog {
     pub fn load(archive: &Archive) -> Result<Catalog> {
         Catalog::load_in(archive, "english", &English)
@@ -191,9 +297,48 @@ impl Catalog {
             .read(ITEMS_GAME)?
             .ok_or_else(|| Error::format("the game's archive", format!("{ITEMS_GAME} is missing")))?;
         let game = ItemsGame::parse(&bytes)?;
-        let names = read_names(archive, language);
-        let english = (language != "english").then(|| read_names(archive, "english"));
+        let open = crate::vpk::OpenFiles::default();
+        let names = read_language_names(archive, &open, language);
+        let english = (language != "english").then(|| read_language_names(archive, &open, "english"));
         Ok(Catalog::build_in(&game, &names, english.as_ref(), archive, words))
+    }
+
+    pub fn load_cached(dota: &DotaInstall, archive: &Archive, language: &str, words: &dyn Words, cache_dir: &Path) -> Result<Catalog> {
+        let build = dota.version().map(|v| v.build).unwrap_or_default();
+        let stamp = archive_stamp(&dota.game_archive());
+        let cache_file = (!build.is_empty()).then(|| {
+            cache_dir.join(format!("catalog_{}_{}_v{CATALOG_CACHE_VERSION}.json", cache_slug(&build), cache_slug(language)))
+        });
+        if let (Some(path), Some((len, secs, nanos))) = (&cache_file, stamp)
+            && let Ok(bytes) = std::fs::read(path)
+            && let Ok(mut cached) = serde_json::from_slice::<CachedCatalog>(&bytes)
+            && cached.version == CATALOG_CACHE_VERSION
+            && cached.build == build
+            && cached.archive_len == len
+            && cached.archive_mtime_secs == secs
+            && cached.archive_mtime_nanos == nanos
+        {
+            cached.catalog.rebuild_indexes();
+            return Ok(cached.catalog);
+        }
+
+        let catalog = Catalog::load_in(archive, language, words)?;
+        if let (Some(path), Some((archive_len, archive_mtime_secs, archive_mtime_nanos))) = (cache_file, stamp) {
+            let _ = fsutil::create_dir_all(cache_dir);
+            let wrapped = CachedCatalog {
+                version: CATALOG_CACHE_VERSION,
+                build,
+                archive_len,
+                archive_mtime_secs,
+                archive_mtime_nanos,
+                catalog,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&wrapped) {
+                let _ = fsutil::write_atomic(&path, &bytes);
+            }
+            return Ok(wrapped.catalog);
+        }
+        Ok(catalog)
     }
 
     pub fn build(game: &ItemsGame<'_>, names: &Names, archive: &Archive) -> Catalog {
@@ -206,7 +351,7 @@ impl Catalog {
             .iter()
             .map(|rarity| Rarity {
                 id: rarity.id.to_ascii_lowercase(),
-                name: match rarity.name_token.and_then(|token| names.get(token)) {
+                name: match rarity.name_token.and_then(|token| lookup_name(names, english, token)) {
                     Some(name) => plain(name).to_string(),
                     None => title(rarity.id),
                 },
@@ -216,7 +361,7 @@ impl Catalog {
         let rarity_places = rarities.iter().enumerate().map(|(place, rarity)| (rarity.id.clone(), place)).collect();
 
         let named = |effect: &AttachedEffect<'_>| {
-            let name = names.get(&format!("Attrib_Particle{}", effect.id))?;
+            let name = lookup_name(names, english, &format!("Attrib_Particle{}", effect.id))?;
             let shown = archive.contains(&format!("{}_c", effect.system));
             shown.then(|| Effect { id: effect.id, name: plain(name).to_string(), for_couriers: effect.is_for_couriers() })
         };
@@ -230,7 +375,11 @@ impl Catalog {
         let (mut heroes, mut plain_heroes): (Vec<Hero>, Vec<Hero>) = game.heroes().into_iter().map(|hero| reader.hero(hero)).partition(|hero| !hero.slots.is_empty() || !hero.sets.is_empty());
         heroes.sort_by_cached_key(|hero| hero.name.to_lowercase());
         plain_heroes.sort_by_cached_key(|hero| hero.name.to_lowercase());
-        let mut every_hero: Vec<(String, String)> = game.heroes().into_iter().map(|hero| (hero.to_string(), reader.hero_name(hero))).collect();
+        let mut every_hero: Vec<(String, String)> = heroes
+            .iter()
+            .chain(&plain_heroes)
+            .map(|hero| (hero.id.clone(), hero.name.clone()))
+            .collect();
         every_hero.sort_by_cached_key(|(_, name)| name.to_lowercase());
         let mut world: Vec<Slot> = game.world_slots().iter().filter_map(|slot| reader.slot(None, slot)).collect();
         world.extend(reader.emblem_slot());
@@ -242,18 +391,82 @@ impl Catalog {
         let (lost_files, moved_files) = (reader.wholeness.gone(), reader.wholeness.stand_ins());
         let english = reader.english_found.take();
         drop(reader);
-        Catalog { heroes, every_hero, plain_heroes, world, rarities, lost_files, moved_files, english }
+        let mut catalog = Catalog {
+            heroes,
+            every_hero,
+            plain_heroes,
+            world,
+            rarities,
+            lost_files,
+            moved_files,
+            english,
+            hero_index: HashMap::new(),
+            all_hero_order: Vec::new(),
+        };
+        catalog.rebuild_indexes();
+        catalog
+    }
+
+    pub fn rebuild_indexes(&mut self) {
+        let mut hero_index = HashMap::with_capacity(self.heroes.len() + self.plain_heroes.len());
+        let mut all_hero_order = Vec::with_capacity(self.heroes.len() + self.plain_heroes.len());
+        for (i, hero) in self.heroes.iter().enumerate() {
+            hero_index.insert(hero.id.to_ascii_lowercase(), (true, i));
+            all_hero_order.push((true, i));
+        }
+        for (i, hero) in self.plain_heroes.iter().enumerate() {
+            hero_index.insert(hero.id.to_ascii_lowercase(), (false, i));
+            all_hero_order.push((false, i));
+        }
+        all_hero_order.sort_by_cached_key(|&(pickable, i)| {
+            let hero = if pickable { &self.heroes[i] } else { &self.plain_heroes[i] };
+            hero.name.to_lowercase()
+        });
+        self.hero_index = hero_index;
+        self.all_hero_order = all_hero_order;
+    }
+
+    fn lookup_hero_ref(&self, id: &str) -> Option<(bool, usize)> {
+        if id.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.hero_index.get(id).copied()
+        } else {
+            self.hero_index.get(&id.to_ascii_lowercase()).copied()
+        }
     }
 
     pub fn hero(&self, id: &str) -> Option<&Hero> {
+        if !self.hero_index.is_empty() {
+            return match self.lookup_hero_ref(id) {
+                Some((true, i)) => self.heroes.get(i),
+                _ => None,
+            };
+        }
         self.heroes.iter().find(|hero| hero.id.eq_ignore_ascii_case(id))
     }
 
     pub fn any_hero(&self, id: &str) -> Option<&Hero> {
+        if !self.hero_index.is_empty() {
+            return match self.lookup_hero_ref(id) {
+                Some((true, i)) => self.heroes.get(i),
+                Some((false, i)) => self.plain_heroes.get(i),
+                None => None,
+            };
+        }
         self.hero(id).or_else(|| self.plain_heroes.iter().find(|hero| hero.id.eq_ignore_ascii_case(id)))
     }
 
+    pub fn hero_by_id(&self, id: &str) -> Option<&Hero> {
+        self.any_hero(id)
+    }
+
     pub fn all_heroes(&self) -> Vec<&Hero> {
+        if !self.all_hero_order.is_empty() {
+            return self
+                .all_hero_order
+                .iter()
+                .filter_map(|&(pickable, i)| if pickable { self.heroes.get(i) } else { self.plain_heroes.get(i) })
+                .collect();
+        }
         let mut all: Vec<&Hero> = self.heroes.iter().chain(&self.plain_heroes).collect();
         all.sort_by_cached_key(|hero| hero.name.to_lowercase());
         all
@@ -407,8 +620,12 @@ impl Reader<'_, '_> {
         Hero { id: id.to_string(), name, aliases, attribute: self.hero_files.attribute(id), picture: self.picture(&format!("heroes/{id}")), sets, slots }
     }
 
+    fn name(&self, token: &str) -> Option<&str> {
+        lookup_name(self.names, self.english, token)
+    }
+
     fn hero_name(&self, id: &str) -> String {
-        match self.names.get(&format!("{id}:n")) {
+        match self.name(&format!("{id}:n")) {
             Some(name) => plain(name).to_string(),
             None => title(items::hero_short_name(id)),
         }
@@ -454,7 +671,7 @@ impl Reader<'_, '_> {
             return None;
         }
         items.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.id.parse::<u64>().unwrap_or(u64::MAX)));
-        let game_name = kind.item.and_then(|item| self.names.get(&format!("DOTA_Tooltip_ability_{item}"))).map(plain);
+        let game_name = kind.item.and_then(|item| self.name(&format!("DOTA_Tooltip_ability_{item}"))).map(plain);
         let name = self.words.event_kind(kind, game_name);
         Some(Slot { id: kind.slot(), name: name.clone(), default: self.nothing(&name, picture), items, effects: Vec::new(), shared_with: Vec::new() })
     }
@@ -570,7 +787,7 @@ impl Reader<'_, '_> {
 
     fn slot_name(&self, hero: Option<&str>, slot: &str) -> String {
         let listed = hero.and_then(|hero| self.hero_files.slot(hero, slot));
-        let own = listed.and_then(|listed| listed.name_token()).and_then(|token| self.names.get(token)).map(|name| plain(name).to_string());
+        let own = listed.and_then(|listed| listed.name_token()).and_then(|token| self.name(token)).map(|name| plain(name).to_string());
         match persona_base(slot) {
             Some(base) => {
                 let of_the_hero = self.slot_name(hero, base);
@@ -584,7 +801,7 @@ impl Reader<'_, '_> {
     }
 
     fn general_name(&self, slot: &str) -> Option<String> {
-        self.names.get(&format!("LoadoutSlot_{slot}")).map(|name| plain(name).to_string())
+        self.name(&format!("LoadoutSlot_{slot}")).map(|name| plain(name).to_string())
     }
 
     fn tell_apart(&self, slots: &mut [Slot]) {
@@ -606,7 +823,7 @@ impl Reader<'_, '_> {
             return None;
         }
         items.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.id.parse::<u64>().unwrap_or(u64::MAX)));
-        let ability_name = match self.names.get(&format!("DOTA_Tooltip_ability_{ability}")) {
+        let ability_name = match self.name(&format!("DOTA_Tooltip_ability_{ability}")) {
             Some(name) => plain(name).to_string(),
             None => title(ability.strip_prefix(items::hero_short_name(hero)).unwrap_or(ability)),
         };
@@ -650,15 +867,13 @@ impl Reader<'_, '_> {
         let mut pieces: Vec<Pick> = found.picks.into_iter().filter(can_show).collect();
         let first = self.game.item(&pieces.first()?.item)?;
         if !pieces.iter().any(|pick| pick.slot.eq_ignore_ascii_case(PERSONA_SELECTOR))
-            && let Some(number) = pieces
-                .iter()
-                .find_map(|pick| items::persona_of(&pick.slot).strip_prefix("_persona_").and_then(|n| n.parse::<u32>().ok()))
+            && let Some(number) = pieces.iter().find_map(|pick| items::persona_number_of(&pick.slot))
             && let Some(persona) = self.game.items_for(Some(hero), PERSONA_SELECTOR).into_iter().find(|item| item.persona_number() == Some(number))
         {
             pieces.insert(0, Pick::hero(hero, PERSONA_SELECTOR, persona.id));
         }
 
-        let name = match set.name_token.and_then(|token| self.names.get(token)) {
+        let name = match set.name_token.and_then(|token| self.name(token)) {
             Some(name) => plain(name).to_string(),
             None => title(set.key),
         };
@@ -735,7 +950,7 @@ impl Reader<'_, '_> {
             let icons = item.block.block("visuals")?.block("alternate_icons")?;
             icons.block(index)?.str("icon_path").and_then(text)
         });
-        let name = match style.name_token.and_then(|token| self.names.get(token)) {
+        let name = match style.name_token.and_then(|token| self.name(token)) {
             Some(name) => plain(name).to_string(),
             None => self.words.style(style.index + 1),
         };
@@ -745,7 +960,7 @@ impl Reader<'_, '_> {
 
     fn item_name(&self, item: &Item<'_>) -> String {
         let token = item.block.str("item_name").and_then(text);
-        let name = match token.and_then(|token| self.names.get(token)) {
+        let name = match token.and_then(|token| self.name(token)) {
             Some(name) => plain(name).to_string(),
             None => kv::unescape(item.name.unwrap_or(item.id).as_bytes()),
         };
@@ -1722,5 +1937,39 @@ mod tests {
         assert_eq!(title("crystal_maiden"), "Crystal Maiden");
         assert_eq!(title("weapon"), "Weapon");
         assert_eq!(title("offhand_weapon_persona_1"), "Offhand Weapon Persona 1");
+    }
+
+    #[test]
+    fn load_cached_writes_reuses_and_invalidates_catalog_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let dota_root = dir.path().join("dota");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(dota_root.join("game/dota")).unwrap();
+        std::fs::create_dir_all(dota_root.join("game/bin/win64")).unwrap();
+        std::fs::write(dota_root.join("game/bin/win64/dota2.exe"), b"").unwrap();
+        std::fs::write(dota_root.join("game/dota/steam.inf"), "ClientVersion=7001\n").unwrap();
+        let vpk_path = dota_root.join("game/dota/pak01_dir.vpk");
+        let files: Vec<PackFile<'_>> = std::iter::once(PackFile { path: ITEMS_GAME, data: SAMPLE.as_bytes() })
+            .chain(MODELS.iter().map(|&path| PackFile { path, data: b"model" }))
+            .collect();
+        vpk::write_package(&vpk_path, &files).unwrap();
+
+        let dota = DotaInstall::at(dota_root).unwrap();
+        let archive = Archive::open(&vpk_path).unwrap();
+        let first = Catalog::load_cached(&dota, &archive, "english", &English, &cache_dir).unwrap();
+        let cache_file = cache_dir.join(format!("catalog_7001_english_v{CATALOG_CACHE_VERSION}.json"));
+        assert!(cache_file.exists(), "cache file should be written on miss");
+        assert!(first.hero_by_id(AXE).is_some());
+        assert!(!first.all_heroes().is_empty());
+
+        let second = Catalog::load_cached(&dota, &archive, "english", &English, &cache_dir).unwrap();
+        assert_eq!(second.heroes.len(), first.heroes.len());
+        assert_eq!(second.hero_by_id(AXE).map(|h| h.name.as_str()), first.hero_by_id(AXE).map(|h| h.name.as_str()));
+        assert_eq!(second.all_heroes().len(), first.all_heroes().len());
+
+        std::fs::write(dota.root().join("game/dota/steam.inf"), "ClientVersion=7002\n").unwrap();
+        let third = Catalog::load_cached(&dota, &archive, "english", &English, &cache_dir).unwrap();
+        assert!(cache_dir.join(format!("catalog_7002_english_v{CATALOG_CACHE_VERSION}.json")).exists());
+        assert_eq!(third.heroes.len(), first.heroes.len());
     }
 }

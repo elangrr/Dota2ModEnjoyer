@@ -7,6 +7,7 @@ mod app;
 mod changelog;
 mod crash;
 mod glass;
+mod http;
 mod logo;
 mod numbers;
 mod one_copy;
@@ -112,11 +113,21 @@ fn opening_size(room: Option<[f32; 2]>) -> [f32; 2] {
 
 #[cfg(windows)]
 fn screen_room() -> Option<[f32; 2]> {
+    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXFULLSCREEN, SM_CYFULLSCREEN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXFULLSCREEN, SM_CYFULLSCREEN, SPI_GETWORKAREA, SystemParametersInfoW,
+    };
 
-    let (width, height, dots_per_inch) =
-        unsafe { (GetSystemMetrics(SM_CXFULLSCREEN), GetSystemMetrics(SM_CYFULLSCREEN), GetDpiForSystem()) };
+    let (width, height, dots_per_inch) = unsafe {
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let (width, height) = if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rect).cast(), 0) != 0 {
+            (rect.right - rect.left, rect.bottom - rect.top)
+        } else {
+            (GetSystemMetrics(SM_CXFULLSCREEN), GetSystemMetrics(SM_CYFULLSCREEN))
+        };
+        (width, height, GetDpiForSystem())
+    };
     let scale = dots_per_inch as f32 / 96.0;
     (width > 0 && height > 0 && scale > 0.0).then(|| [width as f32 / scale, height as f32 / scale])
 }

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use dme_core::builds::{self, Builds};
 use dme_core::draft::{self, Numbers};
@@ -9,6 +9,7 @@ use dme_core::{fsutil, update};
 use eframe::egui;
 
 use crate::Options;
+use crate::http;
 use crate::worker::Failure;
 
 pub const FILE: &str = "draft.json";
@@ -23,6 +24,12 @@ struct Kind<T> {
     parse: Parse<T>,
 }
 
+enum Msg<T> {
+    Kept(T),
+    Done,
+    Fetched(Result<T, String>),
+}
+
 pub struct Fetcher<T> {
     kind: Kind<T>,
     source: Option<String>,
@@ -31,9 +38,10 @@ pub struct Fetcher<T> {
     read: Option<Arc<T>>,
     failure: Option<Failure>,
     fetching: bool,
-    looked: bool,
-    inbox: Receiver<Result<T, String>>,
-    outbox: Sender<Result<T, String>>,
+    boot_loaded: bool,
+    last_checked: Option<Instant>,
+    inbox: Receiver<Msg<T>>,
+    outbox: Sender<Msg<T>>,
 }
 
 const TRIAL_SOURCE: Option<&str> = option_env!("DME_NUMBERS_TRIAL");
@@ -68,9 +76,8 @@ pub fn hero_builds(options: &Options, data_dir: &Path) -> Fetcher<Builds> {
 
 impl<T: Send + 'static> Fetcher<T> {
     fn new(kind: Kind<T>, source: Option<String>, testing: bool, kept: PathBuf) -> Fetcher<T> {
-        let read = std::fs::read(&kept).ok().and_then(|bytes| (kind.parse)(&bytes).ok()).map(Arc::new);
         let (outbox, inbox) = mpsc::channel();
-        Fetcher { kind, source, testing, kept, read, failure: None, fetching: false, looked: false, inbox, outbox }
+        Fetcher { kind, source, testing, kept, read: None, failure: None, fetching: false, boot_loaded: false, last_checked: None, inbox, outbox }
     }
 
     pub fn get(&self) -> Option<&Arc<T>> {
@@ -86,13 +93,57 @@ impl<T: Send + 'static> Fetcher<T> {
     }
 
     pub fn wanted(&mut self, ctx: &egui::Context) {
-        if std::mem::replace(&mut self.looked, true) {
+        if self.fetching || self.last_checked.is_some_and(|at| at.elapsed() < FRESH_FOR) {
             return;
         }
-        let fresh = self.read.is_some() && !self.testing && is_fresh(&self.kept, SystemTime::now());
-        if !fresh {
+        self.last_checked = Some(Instant::now());
+        if !self.boot_loaded {
+            self.boot_loaded = true;
+            if self.source.is_none() && !self.kept.is_file() {
+                return;
+            }
+            self.fetching = true;
+            self.failure = None;
+            let (source, testing, kept, limit, parse) = (self.source.clone(), self.testing, self.kept.clone(), self.kind.limit, self.kind.parse);
+            let (outbox, ctx) = (self.outbox.clone(), ctx.clone());
+            http::spawn("fetching", move || {
+                let kept_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    std::fs::read(&kept).ok().and_then(|bytes| parse(&bytes).ok())
+                }))
+                .ok()
+                .flatten();
+                let had_kept = kept_read.is_some();
+                if let Some(read) = kept_read {
+                    let _ = outbox.send(Msg::Kept(read));
+                    ctx.request_repaint();
+                }
+                let fresh = had_kept && !testing && is_fresh(&kept, SystemTime::now());
+                if fresh {
+                    let _ = outbox.send(Msg::Done);
+                    ctx.request_repaint();
+                    return;
+                }
+                let Some(source) = source else {
+                    let _ = outbox.send(Msg::Done);
+                    ctx.request_repaint();
+                    return;
+                };
+                let fetched = fetch_and_keep(&source, &kept, limit, testing, parse);
+                let _ = outbox.send(Msg::Fetched(fetched));
+                ctx.request_repaint();
+            });
+            return;
+        }
+        if self.read.is_none() || self.testing || !is_fresh(&self.kept, SystemTime::now()) {
             self.fetch(ctx);
         }
+    }
+
+    #[allow(dead_code, reason = "called by Draft/Builds views or manual refresh actions")]
+    pub fn refresh(&mut self, ctx: &egui::Context) {
+        self.boot_loaded = true;
+        self.last_checked = Some(Instant::now());
+        self.fetch(ctx);
     }
 
     pub fn fetch(&mut self, ctx: &egui::Context) {
@@ -101,19 +152,9 @@ impl<T: Send + 'static> Fetcher<T> {
         self.failure = None;
         let (testing, kept, limit, parse) = (self.testing, self.kept.clone(), self.kind.limit, self.kind.parse);
         let (outbox, ctx) = (self.outbox.clone(), ctx.clone());
-        crate::update::spawn("fetching", move || {
-            let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::update::fetch(&source, limit, testing).and_then(|bytes| {
-                    let read = parse(&bytes).map_err(|error| error.to_string())?;
-                    let _ = keep(&kept, &bytes);
-                    Ok(read)
-                })
-            }));
-            let fetched = match worked {
-                Ok(result) => result,
-                Err(_) => Err(crate::crash::last().unwrap_or_else(|| "something went wrong inside the app".to_string())),
-            };
-            let _ = outbox.send(fetched);
+        http::spawn("fetching", move || {
+            let fetched = fetch_and_keep(&source, &kept, limit, testing, parse);
+            let _ = outbox.send(Msg::Fetched(fetched));
             ctx.request_repaint();
         });
     }
@@ -121,10 +162,19 @@ impl<T: Send + 'static> Fetcher<T> {
     pub fn poll(&mut self) {
         loop {
             match self.inbox.try_recv() {
-                Ok(fetched) => {
+                Ok(Msg::Kept(read)) => {
+                    self.read = Some(Arc::new(read));
+                }
+                Ok(Msg::Done) => {
+                    self.fetching = false;
+                }
+                Ok(Msg::Fetched(fetched)) => {
                     self.fetching = false;
                     match fetched {
-                        Ok(read) => self.read = Some(Arc::new(read)),
+                        Ok(read) => {
+                            self.read = Some(Arc::new(read));
+                            self.failure = None;
+                        }
                         Err(error) => {
                             let source = self.source.as_deref().unwrap_or_default();
                             self.failure = Some(Failure {
@@ -142,6 +192,20 @@ impl<T: Send + 'static> Fetcher<T> {
                 }
             }
         }
+    }
+}
+
+fn fetch_and_keep<T>(source: &str, kept: &Path, limit: usize, testing: bool, parse: Parse<T>) -> Result<T, String> {
+    let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        http::fetch(source, limit, testing).and_then(|bytes| {
+            let read = parse(&bytes).map_err(|error| error.to_string())?;
+            let _ = keep(kept, &bytes);
+            Ok(read)
+        })
+    }));
+    match worked {
+        Ok(result) => result,
+        Err(_) => Err(crate::crash::last().unwrap_or_else(|| "something went wrong inside the app".to_string())),
     }
 }
 
@@ -205,10 +269,16 @@ mod tests {
 
         std::fs::write(&source, file(8)).unwrap();
         let mut next = draft_numbers(&options(&source), &data);
-        assert_eq!(next.get().map(|numbers| numbers.made), Some(7));
+        assert!(next.get().is_none(), "kept file is not read synchronously at startup");
         next.wanted(&ctx);
         wait(&mut next);
         assert_eq!(next.get().map(|numbers| numbers.made), Some(8), "and newer ones once they are fetched");
+
+        std::fs::write(&source, file(9)).unwrap();
+        next.refresh(&ctx);
+        assert!(next.is_fetching());
+        wait(&mut next);
+        assert_eq!(next.get().map(|numbers| numbers.made), Some(9));
     }
 
     #[test]

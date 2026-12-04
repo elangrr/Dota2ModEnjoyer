@@ -109,8 +109,21 @@ fn line_start(text: &str, at: usize) -> usize {
 }
 
 fn word(text: &str) -> String {
-    let bare = !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | '"'));
-    if bare { text.to_string() } else { format!("\"{text}\"") }
+    let bare = !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | '"' | '\\'));
+    if bare {
+        text.to_string()
+    } else {
+        let mut out = String::with_capacity(text.len() + 2);
+        out.push('"');
+        for ch in text.chars() {
+            if matches!(ch, '"' | '\\') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    }
 }
 
 #[cfg(test)]
@@ -211,5 +224,20 @@ pub(crate) mod tests {
         assert_eq!(word("dota_*LANGUAGE*"), "dota_*LANGUAGE*");
         assert_eq!(word("two words"), "\"two words\"");
         assert_eq!(word(""), "\"\"");
+        assert_eq!(word(r#"a\b"c"#), r#""a\\b\"c""#);
+    }
+
+    #[test]
+    fn paths_with_quotes_and_backslashes_are_escaped_and_round_trip() {
+        let folder = r#"mod\enjoyer "1""#;
+        let edited = add_our_lines(BRANCH_TEXT, GAMEINFO_TEXT, folder).unwrap();
+        kv::validate(edited.as_bytes(), "edited").unwrap();
+        let paths = file_system_block(edited.as_bytes(), "edited").unwrap().block("SearchPaths").unwrap();
+        let listed: Vec<(String, String)> = paths
+            .pairs()
+            .map(|p| (kv::unescape(p.key), kv::unescape(p.value.as_str().unwrap())))
+            .collect();
+        assert!(listed.contains(&("Game".to_string(), folder.to_string())));
+        assert!(listed.contains(&("Mod".to_string(), folder.to_string())));
     }
 }

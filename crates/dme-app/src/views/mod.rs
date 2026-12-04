@@ -7,6 +7,7 @@ pub mod picks;
 pub mod rarity;
 pub mod settings;
 pub mod tiles;
+pub mod widgets;
 
 use eframe::egui::{self, Align, Align2, CornerRadius, CursorIcon, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 

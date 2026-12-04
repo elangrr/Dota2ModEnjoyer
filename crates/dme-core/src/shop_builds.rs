@@ -77,7 +77,7 @@ fn format_hero_file(builds: &Builds, texts: &GameTexts, hero: &str, build: &Buil
         if !seen_core.insert(item.to_ascii_lowercase()) {
             continue;
         }
-        if late.len() < MOST_PROMOTED_LATE && other.item.minute > LATE_AFTER_MIN && late_needs_promotion(&late, other.item.minute) {
+        if late.len() < MOST_PROMOTED_LATE && other.item.minute > LATE_AFTER_MIN {
             late.push(item);
         } else if other_items.len() < MOST_OTHER_ITEMS {
             other_items.push(item);
@@ -98,10 +98,6 @@ fn format_hero_file(builds: &Builds, texts: &GameTexts, hero: &str, build: &Buil
     write_section(&mut out, "#DOTA_Item_Build_Other_Items", &other_items);
     out.push_str("\t}\r\n}\r\n");
     out
-}
-
-fn late_needs_promotion(late: &[&str], minute: u32) -> bool {
-    late.len() < MOST_PROMOTED_LATE && minute > LATE_AFTER_MIN
 }
 
 fn write_section(out: &mut String, heading: &str, items: &[&str]) {

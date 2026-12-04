@@ -203,3 +203,19 @@ fn a_compiled_file_whose_values_are_not_last_is_refused() {
     let file = compiled_in(&events(), false);
     assert!(Compiled::parse(&file).is_err());
 }
+
+#[test]
+fn malformed_huge_array_length_and_deep_nesting_are_refused() {
+    let mut block = write(&Value::Array(vec![Value::Plain(kind::INT_ZERO)]), &like()).unwrap();
+    let first_size = u32_at(&block, 20 + 4 * Header::FIRST_SIZE).unwrap() as usize;
+    let second_start = HEADER + first_size;
+    block[second_start..second_start + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+    assert!(read(&block).is_err(), "huge ARRAY length must error without OOM");
+
+    let mut deep = Value::Plain(kind::INT_ZERO);
+    for _ in 0..=MAX_DEPTH {
+        deep = Value::Array(vec![deep]);
+    }
+    let deep_block = write(&deep, &like()).unwrap();
+    assert!(read(&deep_block).is_err(), "nesting past MAX_DEPTH must error");
+}

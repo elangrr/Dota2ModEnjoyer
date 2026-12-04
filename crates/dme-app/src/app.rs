@@ -21,6 +21,7 @@ use crate::Options;
 use crate::changelog;
 use crate::crash;
 use crate::glass;
+use crate::http;
 use crate::lang;
 use crate::numbers::{self, Fetcher};
 use crate::pictures::Pictures;
@@ -54,6 +55,45 @@ enum Tab {
     Picks,
     Draft,
     Builds,
+}
+
+pub(super) enum Sheet {
+    Help,
+    Settings {
+        pool: views::settings::PoolState,
+        to_pool: bool,
+    },
+    Support,
+    Share(ShareState),
+}
+
+impl Sheet {
+    fn settings(to_pool: bool) -> Sheet {
+        Sheet::Settings { pool: Default::default(), to_pool }
+    }
+
+    fn share() -> Sheet {
+        Sheet::Share(ShareState { text: String::new(), name: String::new(), just_opened: true, cached: None })
+    }
+}
+
+pub(super) struct ShareState {
+    pub text: String,
+    pub name: String,
+    pub just_opened: bool,
+    pub cached: Option<ShareCached>,
+}
+
+pub(super) struct ShareCached {
+    pub text: String,
+    pub result: Result<ShareTaken, share::NotACode>,
+}
+
+#[derive(Clone)]
+pub(super) struct ShareTaken {
+    pub name: Option<String>,
+    pub picks: Vec<Pick>,
+    pub left_out: usize,
 }
 
 struct Banner {
@@ -102,6 +142,7 @@ pub struct App {
 
     catalog: Option<Arc<Catalog>>,
     load_failure: Option<Failure>,
+    load_gen: u64,
     loadout: Loadout,
     saved: Loadout,
     picks_changed: bool,
@@ -134,17 +175,12 @@ pub struct App {
     texts: Option<Arc<GameTexts>>,
     texts_coming: Option<Receiver<GameTexts>>,
     shop_builds_cache: Option<ShopBuilds>,
+    shop_builds_attempted_tag: String,
+    shop_builds_coming: Option<(String, Receiver<ShopBuilds>)>,
     archive: Option<Arc<dme_core::vpk::Archive>>,
     han_in: bool,
     rarities_asked: BTreeSet<usize>,
-    help_open: bool,
-    settings_open: bool,
-    pool: views::settings::PoolState,
-    to_pool: bool,
-    support_open: bool,
-    share_open: bool,
-    share_text: String,
-    share_name: String,
+    sheet: Option<Sheet>,
     whats_new: Option<Vec<changelog::Version>>,
     look: (theme::Theme, Option<egui::Theme>),
     backdrop: theme::Backdrop,
@@ -212,6 +248,7 @@ impl App {
             folder_text: String::new(),
             catalog: None,
             load_failure: None,
+            load_gen: 0,
             loadout: Loadout::default(),
             saved: Loadout::default(),
             picks_changed: false,
@@ -243,17 +280,12 @@ impl App {
             texts: None,
             texts_coming: None,
             shop_builds_cache: None,
+            shop_builds_attempted_tag: String::new(),
+            shop_builds_coming: None,
             archive: None,
             han_in,
             rarities_asked: BTreeSet::new(),
-            help_open: false,
-            settings_open: false,
-            pool: Default::default(),
-            to_pool: false,
-            support_open: false,
-            share_open: false,
-            share_text: String::new(),
-            share_name: String::new(),
+            sheet: None,
             whats_new,
             look,
             backdrop,
@@ -277,31 +309,47 @@ impl App {
         self.saved = self.loadout.clone();
         let never_saved = self.loadout != Loadout::default() && !engine.loadout_file().exists();
         let worker = Worker::start(engine.clone(), ctx.clone());
-        worker.send(Job::Load { language: self.game_language().to_string() });
         self.engine = Some(engine);
         self.worker = Some(worker);
+        self.send_load();
         self.find_error = None;
         if never_saved {
             self.save_picks();
         }
     }
 
+    fn send_load(&mut self) {
+        let Some(worker) = &self.worker else { return };
+        self.load_gen = self.load_gen.wrapping_add(1);
+        worker.send(Job::Load {
+            ui_language: lang::current(),
+            game_language: self.game_language().to_string(),
+            generation: self.load_gen,
+        });
+    }
+
     fn listen(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|input| input.time);
         while let Some(reply) = self.worker.as_ref().and_then(Worker::poll) {
             match reply {
-                Reply::Loaded(Ok(loaded)) => {
+                Reply::Loaded(generation, outcome) if generation != self.load_gen => {
+                    let _ = outcome;
+                }
+                Reply::Loaded(_, Ok(loaded)) => {
                     self.archive = Some(Arc::clone(&loaded.archive));
                     (self.texts, self.texts_coming) = (None, None);
+                    self.clear_shop_builds_cache();
                     self.pictures.use_archive(loaded.archive);
                     (self.read_at, self.reading_again) = (Some(loaded.build), false);
                     self.take_catalog(loaded.catalog);
                     self.mend_after_an_update();
                 }
-                Reply::Loaded(Err(failure)) => {
+                Reply::Loaded(_, Err(failure)) => {
                     self.reading_again = false;
                     if self.catalog.is_none() {
                         self.load_failure = Some(failure);
+                    } else {
+                        self.banner = Some(Banner::failure(failure));
                     }
                     self.mend_after_an_update();
                 }
@@ -397,41 +445,92 @@ impl App {
                 Ok(texts) => {
                     self.texts = Some(Arc::new(texts));
                     self.texts_coming = None;
-                    self.shop_builds_cache = None;
+                    self.clear_shop_builds_cache();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.texts = Some(Arc::new(GameTexts::default()));
                     self.texts_coming = None;
-                    self.shop_builds_cache = None;
+                    self.clear_shop_builds_cache();
+                }
+            }
+        }
+        if let Some((tag, coming)) = &self.shop_builds_coming {
+            match coming.try_recv() {
+                Ok(generated) => {
+                    if *tag == self.shop_builds_attempted_tag {
+                        self.shop_builds_cache = (!generated.files.is_empty()).then_some(generated);
+                    }
+                    self.shop_builds_coming = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.shop_builds_coming = None;
                 }
             }
         }
         if self.settings.shop_builds {
             self.builds.wanted(ctx);
             self.read_texts(ctx);
-            self.refresh_shop_builds_cache();
+            self.refresh_shop_builds_cache(ctx);
         } else {
-            self.shop_builds_cache = None;
+            self.clear_shop_builds_cache();
         }
     }
 
-    fn refresh_shop_builds_cache(&mut self) {
-        let (Some(builds), Some(texts)) = (self.builds.get(), &self.texts) else {
-            self.shop_builds_cache = None;
-            return;
-        };
-        let wanted = format!(
+    fn clear_shop_builds_cache(&mut self) {
+        self.shop_builds_cache = None;
+        self.shop_builds_attempted_tag.clear();
+        self.shop_builds_coming = None;
+    }
+
+    fn wanted_shop_builds_tag(&self, builds: &Builds) -> String {
+        format!(
             "v1:{}:{}:{}:{}",
             builds.made,
             builds.patch,
             self.settings.draft_rank.place(),
             self.settings.draft_role.map_or(9, Role::place),
-        );
+        )
+    }
+
+    fn refresh_shop_builds_cache(&mut self, ctx: &egui::Context) {
+        let (Some(builds), Some(texts)) = (self.builds.get().cloned(), self.texts.clone()) else {
+            self.clear_shop_builds_cache();
+            return;
+        };
+        let wanted = self.wanted_shop_builds_tag(&builds);
+        if self.shop_builds_attempted_tag == wanted {
+            return;
+        }
+        self.shop_builds_attempted_tag = wanted.clone();
+        self.shop_builds_cache = None;
+        let (rank, role) = (self.settings.draft_rank, self.settings.draft_role);
+        let (outbox, inbox) = mpsc::channel();
+        self.shop_builds_coming = Some((wanted, inbox));
+        let ctx = ctx.clone();
+        http::spawn("shop builds", move || {
+            let generated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shop_builds::generate(&builds, &texts, rank, role)
+            }))
+            .unwrap_or_else(|_| ShopBuilds { tag: String::new(), files: Vec::new() });
+            let _ = outbox.send(generated);
+            ctx.request_repaint();
+        });
+    }
+
+    fn ensure_shop_builds_ready(&mut self) {
+        if !self.settings.shop_builds {
+            return;
+        }
+        let (Some(builds), Some(texts)) = (self.builds.get(), &self.texts) else { return };
+        let wanted = self.wanted_shop_builds_tag(builds);
         if self.shop_builds_cache.as_ref().is_some_and(|cached| cached.tag == wanted) {
             return;
         }
         let generated = shop_builds::generate(builds, texts, self.settings.draft_rank, self.settings.draft_role);
+        self.shop_builds_attempted_tag = wanted;
+        self.shop_builds_coming = None;
         self.shop_builds_cache = (!generated.files.is_empty()).then_some(generated);
     }
 
@@ -445,7 +544,7 @@ impl App {
         self.texts_coming = Some(inbox);
         let ctx = ctx.clone();
         let language = self.game_language().to_string();
-        update::spawn("game texts", move || {
+        http::spawn("game texts", move || {
             let texts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| GameTexts::read_in(&archive, &language))).unwrap_or_default();
             let _ = outbox.send(texts);
             ctx.request_repaint();
@@ -469,10 +568,10 @@ impl App {
         if language.letters == lang::Letters::Han && !self.han_in {
             self.han_in = theme::install_fonts(ctx, true);
         }
+        self.archive = None;
         (self.texts, self.texts_coming) = (None, None);
-        if let Some(worker) = &self.worker {
-            worker.send(Job::Load { language: self.game_language().to_string() });
-        }
+        self.clear_shop_builds_cache();
+        self.send_load();
     }
 
     fn update(&mut self, ctx: &egui::Context) {
@@ -562,10 +661,10 @@ impl App {
                     self.build.set(&hero, role);
                 }
             }
-            Some("help") => self.help_open = true,
-            Some("settings") => self.settings_open = true,
-            Some("support") => self.support_open = true,
-            Some("share") => self.share_open = true,
+            Some("help") => self.sheet = Some(Sheet::Help),
+            Some("settings") => self.sheet = Some(Sheet::settings(false)),
+            Some("support") => self.sheet = Some(Sheet::Support),
+            Some("share") => self.sheet = Some(Sheet::share()),
             _ => {}
         }
     }
@@ -645,17 +744,17 @@ impl App {
     }
 
     fn read_again_after_an_update(&mut self) {
-        let (Some(game), Some(read_at), Some(worker)) = (&self.game, &self.read_at, &self.worker) else { return };
+        let (Some(game), Some(read_at)) = (&self.game, &self.read_at) else { return };
         let tries = if self.read_again.0 == game.build { self.read_again.1 } else { 0 };
         if self.reading_again || !reads_again(read_at, &game.build, game.steam_busy, tries) {
             return;
         }
         (self.reading_again, self.read_again) = (true, (game.build.clone(), tries + 1));
-        worker.send(Job::Load { language: self.game_language().to_string() });
+        self.send_load();
     }
 
     fn play(&mut self) {
-        self.refresh_shop_builds_cache();
+        self.ensure_shop_builds_ready();
         let Some(worker) = &self.worker else { return };
         self.busy = Some(Busy::Playing);
         self.banner = None;
@@ -676,7 +775,7 @@ impl App {
         worker.send(Job::Restore);
         if self.settings.shop_builds {
             self.settings.shop_builds = false;
-            self.shop_builds_cache = None;
+            self.clear_shop_builds_cache();
             self.save_settings();
         }
         self.loadout.put_away();
@@ -722,12 +821,30 @@ impl App {
     }
 
     fn use_preset(&mut self, catalog: &Catalog, place: usize) {
-        let Some(preset) = self.presets.get(place) else { return };
+        let Some(preset) = self.presets.get(place).cloned() else { return };
         let before = self.loadout.clone();
-        let mut picked = Loadout::from_picks(preset.picks.iter().cloned());
+        let mut picked = Loadout::default();
         picked.set_effects_for(before.effects_for().clone());
-        let gone = picked.picks().iter().filter(|pick| catalog.settled(pick).is_none()).count();
-        picked.settle(|pick| catalog.settled(pick));
+        let mut gone = 0usize;
+        for pick in &preset.picks {
+            let Some(settled) = catalog.settled(pick) else {
+                gone += 1;
+                continue;
+            };
+            if let Some(slot) = catalog.slot(settled.hero.as_deref(), &settled.slot) {
+                views::loadout::make_way(&mut picked, slot);
+            }
+            if let Some(hero_id) = settled.hero.as_deref()
+                && let Some(hero) = catalog.hero(hero_id)
+            {
+                views::loadout::equip_persona_for(&mut picked, hero_id, &settled.slot, &hero.slots);
+            }
+            picked.set(settled);
+        }
+        if !preset.picks.is_empty() && picked.is_empty() {
+            self.banner = Some(Banner::new(Tone::Warn, tr!(CodeNothingInGame)));
+            return;
+        }
         let text = match gone {
             0 => tr!(PresetPicked, name = preset.name),
             1 => tr!(PresetPickedWithoutOne, name = preset.name),
@@ -750,6 +867,11 @@ impl App {
         for pick in picks {
             if let Some(slot) = catalog.slot(pick.hero.as_deref(), &pick.slot) {
                 views::loadout::make_way(&mut self.loadout, slot);
+            }
+            if let Some(hero_id) = pick.hero.as_deref()
+                && let Some(hero) = catalog.hero(hero_id)
+            {
+                views::loadout::equip_persona_for(&mut self.loadout, hero_id, &pick.slot, &hero.slots);
             }
             self.loadout.set(pick.clone());
         }
@@ -806,9 +928,12 @@ impl App {
         }
     }
 
+    fn modal_open(&self) -> bool {
+        !self.settings.notice_accepted || !self.settings.tour_seen || self.whats_new.is_some() || self.sheet.is_some()
+    }
+
     fn type_to_search(&mut self, ctx: &egui::Context) {
-        let in_front = self.help_open || self.settings_open || self.support_open || self.share_open || self.whats_new.is_some();
-        if self.catalog.is_none() || !self.settings.notice_accepted || !self.settings.tour_seen || in_front || self.tab == Tab::Picks {
+        if self.catalog.is_none() || self.modal_open() || self.tab == Tab::Picks {
             return;
         }
         let (typed, erased, escaped) = ctx.input(|input| {
@@ -821,7 +946,7 @@ impl App {
             Tab::Builds => &mut self.build.search,
             _ => &mut self.item_search,
         };
-        if escaped {
+        if escaped && !egui::Popup::is_any_open(ctx) {
             search.clear();
         }
         let for_the_box = typed || (erased && !search.is_empty());
@@ -834,7 +959,14 @@ impl App {
         let loaded = self.engine.is_none() || self.catalog.is_some() || self.load_failure.is_some();
         let asking = self.updater.as_ref().is_some_and(|updater| updater.is_working() && !updater.is_fetching());
         let updating = asking || self.start_again;
-        let settled = loaded && self.busy.is_none() && self.pictures.loading() == 0 && !updating && !self.numbers.is_fetching() && !self.builds.is_fetching() && self.texts_coming.is_none();
+        let settled = loaded
+            && self.busy.is_none()
+            && self.pictures.loading() == 0
+            && !updating
+            && !self.numbers.is_fetching()
+            && !self.builds.is_fetching()
+            && self.texts_coming.is_none()
+            && self.shop_builds_coming.is_none();
         if let Some(script) = &mut self.script {
             script.advance(ctx, settled);
         }
@@ -890,14 +1022,8 @@ impl eframe::App for App {
                 self.tour(ui.ctx());
             } else if self.whats_new.is_some() {
                 self.whats_new_sheet(ui.ctx());
-            } else if self.help_open {
-                self.help(ui.ctx());
-            } else if self.settings_open {
-                self.settings_sheet(ui.ctx());
-            } else if self.support_open {
-                self.support_sheet(ui.ctx());
-            } else if self.share_open {
-                self.share_sheet(ui.ctx());
+            } else if self.sheet.is_some() {
+                self.show_sheet(ui.ctx());
             }
         }
         self.pictures.end_frame();
@@ -937,14 +1063,14 @@ impl App {
                 ui.add_space(10.0);
                 look = views::theme_switch(ui);
                 ui.add_space(8.0);
-                if nav_button(ui, Icon::Help, tr!(NavHelp), self.help_open, 0).clicked() {
-                    self.help_open = true;
+                if nav_button(ui, Icon::Help, tr!(NavHelp), matches!(self.sheet, Some(Sheet::Help)), 0).clicked() {
+                    self.sheet = Some(Sheet::Help);
                 }
-                if nav_button(ui, Icon::Settings, tr!(NavSettings), self.settings_open, 0).clicked() {
-                    self.settings_open = true;
+                if nav_button(ui, Icon::Settings, tr!(NavSettings), matches!(self.sheet, Some(Sheet::Settings { .. })), 0).clicked() {
+                    self.sheet = Some(Sheet::settings(false));
                 }
-                if nav_button(ui, Icon::Support, tr!(NavSupport), self.support_open, 0).on_hover_text(tr!(NavSupportHint)).clicked() {
-                    self.support_open = true;
+                if nav_button(ui, Icon::Support, tr!(NavSupport), matches!(self.sheet, Some(Sheet::Support)), 0).on_hover_text(tr!(NavSupportHint)).clicked() {
+                    self.sheet = Some(Sheet::Support);
                 }
                 if let Some(updater) = &self.updater
                     && let Some(offer) = updater.offer()
@@ -1010,13 +1136,20 @@ impl App {
 
     fn message(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|input| input.time);
+        if self.updater.as_ref().is_some_and(|u| u.is_fetching() && u.progress().is_none()) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         let Some(banner) = &mut self.banner else { return self.coming(ctx) };
         let since = *banner.since.get_or_insert(now);
         let (mut close, mut undo, mut update, mut reported) = (false, false, false, false);
         let (mut copied, mut report_at) = (None, None);
         if let Some(stays) = banner.stays() {
-            close = now - since > stays;
-            ctx.request_repaint_after(Duration::from_millis(250));
+            let elapsed = (now - since).max(0.0);
+            if elapsed >= stays {
+                close = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(stays - elapsed));
+            }
         }
         let banner = &*banner;
         let room = ctx.content_rect();
@@ -1127,7 +1260,7 @@ impl App {
                 } else if let Some(preset) = answer.share_preset.and_then(|place| self.presets.get(place)).cloned() {
                     self.share(ui.ctx(), Some(&preset.name), &preset.picks, tr!(SharedPreset, name = preset.name));
                 } else if answer.take_code {
-                    self.share_open = true;
+                    self.sheet = Some(Sheet::share());
                 }
                 if let Some(open) = answer.open {
                     self.go(open);
@@ -1137,7 +1270,7 @@ impl App {
                 Some(hero) => self.hero_page(ui, &catalog, hero),
                 None => {
                     let clicked = views::heroes::show(ui, &catalog, &self.loadout, &mut self.pictures, &mut self.hero_search, &mut self.found, &mut self.hero_filter);
-                    if let Some(open) = clicked {
+                    if let Some(open) = clicked && !self.modal_open() {
                         self.go(open);
                     }
                 }
@@ -1165,9 +1298,7 @@ impl App {
             report = ui.button(tr!(ReportThis)).on_hover_text(tr!(ReportHint)).clicked();
             if again {
                 self.load_failure = None;
-                if let Some(worker) = &self.worker {
-                    worker.send(Job::Load { language: self.game_language().to_string() });
-                }
+                self.send_load();
             }
         });
         let Some(details) = self.load_failure.as_ref().map(|failure| failure.details.clone()).filter(|_| copy_details || report) else { return };
@@ -1305,11 +1436,10 @@ impl App {
             self.banner = Some(Banner::new(Tone::Good, tr!(CopiedForTeam, line)));
         }
         if answer.open_pool {
-            self.settings_open = true;
-            self.to_pool = true;
+            self.sheet = Some(Sheet::settings(true));
         }
-        if answer.try_again {
-            self.numbers.fetch(ui.ctx());
+        if answer.try_again || self.draft.take_refresh() {
+            self.numbers.refresh(ui.ctx());
         }
         if answer.copy_details
             && let Some(failure) = self.numbers.failure()
@@ -1362,8 +1492,8 @@ impl App {
             self.settings.shop_builds = answer.shop_builds.unwrap_or(self.settings.shop_builds);
             self.save_settings();
         }
-        if answer.try_again {
-            self.builds.fetch(ui.ctx());
+        if answer.try_again || self.build.take_refresh() {
+            self.builds.refresh(ui.ctx());
         }
         if answer.copy_details
             && let Some(failure) = self.builds.failure()

@@ -147,20 +147,38 @@ impl<'a> Page<'a> {
         }
     }
 
+    fn filter_choices<'c, T>(
+        &self,
+        ui: &mut Ui,
+        all: &'c [T],
+        key_name: impl Fn(&T) -> (&str, &str),
+        rarity_of: impl Fn(&T) -> Option<usize>,
+        no_named: &str,
+        no_rarity: &str,
+    ) -> Option<(Vec<&'c T>, bool)> {
+        let wanted = self.search.trim().to_lowercase();
+        let named: Vec<&'c T> = all.iter().filter(|item| {
+            let (key, name) = key_name(item);
+            self.fits(key, name, &wanted)
+        }).collect();
+        let shown: Vec<&'c T> = named.iter().copied().filter(|item| rarity::wanted(self.asked, rarity_of(item))).collect();
+        let default_first = wanted.is_empty();
+        if shown.is_empty() {
+            ui.label(dim(if named.is_empty() { no_named } else { no_rarity }));
+            if !default_first {
+                return None;
+            }
+        }
+        Some((shown, default_first))
+    }
+
     fn sets(&mut self, ui: &mut Ui, hero: &Hero) -> bool {
         title_bar(ui, tr!(WholeSets), None, Some((&mut *self.search, tr!(FindSetHint))), |_| {});
         rarity::chips(ui, self.rarities, &hero.sets.iter().filter_map(|set| set.rarity).collect(), self.asked);
 
-        let wanted = self.search.trim().to_lowercase();
-        let named: Vec<&Set> = hero.sets.iter().filter(|set| self.fits(&set.key, &set.name, &wanted)).collect();
-        let shown: Vec<&Set> = named.iter().copied().filter(|set| rarity::wanted(self.asked, set.rarity)).collect();
-        let default_first = wanted.is_empty();
-        if shown.is_empty() {
-            ui.label(dim(if named.is_empty() { tr!(NoSetNamed) } else { tr!(NoSetOfRarity) }));
-            if !default_first {
-                return false;
-            }
-        }
+        let Some((shown, default_first)) = self.filter_choices(ui, &hero.sets, |s| (&s.key, &s.name), |s| s.rarity, tr!(NoSetNamed), tr!(NoSetOfRarity)) else {
+            return false;
+        };
 
         let hero_id = Some(hero.id.as_str());
         let bare = self.loadout.of(hero_id).next().is_none();
@@ -177,8 +195,6 @@ impl<'a> Page<'a> {
             let set = shown[index - usize::from(default_first)];
             let worn = self.loadout.wears(&set.pieces);
             let note = pieces_note(set.pieces.len());
-            let warning = set_gaps_note(set, self.slots);
-            let detail = Detail { rarity: rarity::named(self.rarities, set.rarity), looks: Vec::new(), facts: pieces_of(set, self.slots) };
             let tile = Tile {
                 picture: set.picture.as_deref(),
                 name: &set.name,
@@ -187,11 +203,17 @@ impl<'a> Page<'a> {
                 band: rarity::color(self.rarities, set.rarity),
                 picked: worn,
                 faint: false,
-                warning: warning.as_deref(),
-                detail: Some(&detail),
+                warning: None,
+                detail: None,
                 mark: None,
             };
-            if tiles::tile(ui, self.pictures, look, &tile).clicked() && !worn {
+            let response = tiles::tile_with(ui, self.pictures, look, &tile, set_has_gaps(set, self.slots), || Detail {
+                rarity: rarity::named(self.rarities, set.rarity),
+                looks: Vec::new(),
+                facts: pieces_of(set, self.slots),
+                warning: set_gaps_note(set, self.slots),
+            });
+            if response.clicked() && !worn {
                 self.loadout.put_set(&set.pieces, hero.sets.iter().map(|set| set.pieces.as_slice()));
                 for piece in &set.pieces {
                     if let Some(slot) = self.slots.iter().find(|slot| slot.id == piece.slot) {
@@ -258,16 +280,9 @@ impl<'a> Page<'a> {
             }
         }
 
-        let wanted = self.search.trim().to_lowercase();
-        let named: Vec<&Entry> = slot.items.iter().filter(|entry| self.fits(&entry.id, &entry.name, &wanted)).collect();
-        let shown: Vec<&Entry> = named.iter().copied().filter(|entry| rarity::wanted(self.asked, entry.rarity)).collect();
-        let default_first = wanted.is_empty();
-        if shown.is_empty() {
-            ui.label(dim(if named.is_empty() { tr!(NothingNamed) } else { tr!(NothingOfRarity) }));
-            if !default_first {
-                return changed;
-            }
-        }
+        let Some((shown, default_first)) = self.filter_choices(ui, &slot.items, |e| (&e.id, &e.name), |e| e.rarity, tr!(NothingNamed), tr!(NothingOfRarity)) else {
+            return changed;
+        };
 
         tiles::grid(ui, ("items", hero_id, &slot.id), shown.len() + usize::from(default_first), ITEM_LOOK, |ui, index, look| {
             if default_first && index == 0 {
@@ -286,12 +301,6 @@ impl<'a> Page<'a> {
                 None => entry.picture.as_deref(),
             };
             let styles = styles_note(entry.styles.len(), slot.is_for_an_event());
-            let warning = gaps_note(&entry.gaps);
-            let detail = Detail {
-                rarity: rarity::named(self.rarities, entry.rarity),
-                looks: entry.styles.iter().map(|style| (style.name.as_str(), style.picture.as_deref().or(entry.picture.as_deref()))).collect(),
-                facts: Vec::new(),
-            };
             let tile = Tile {
                 picture,
                 name: &entry.name,
@@ -300,18 +309,19 @@ impl<'a> Page<'a> {
                 band: rarity::color(self.rarities, entry.rarity),
                 picked: picked.is_some(),
                 faint: false,
-                warning: warning.as_deref(),
-                detail: Some(&detail),
+                warning: None,
+                detail: None,
                 mark: None,
             };
-            if tiles::tile(ui, self.pictures, look, &tile).clicked() && picked.is_none() {
-                if let Some(hero) = hero_id
-                    && !dme_core::items::persona_of(&slot.id).is_empty()
-                    && self.loadout.get(Some(hero), dme_core::apply::PERSONA_SELECTOR).is_none()
-                    && let Some(persona_slot) = self.slots.iter().find(|s| s.id.eq_ignore_ascii_case(dme_core::apply::PERSONA_SELECTOR))
-                    && let Some(first_persona) = persona_slot.items.first()
-                {
-                    self.loadout.set(Pick::hero(hero, &persona_slot.id, &first_persona.id));
+            let response = tiles::tile_with(ui, self.pictures, look, &tile, !entry.gaps.is_empty(), || Detail {
+                rarity: rarity::named(self.rarities, entry.rarity),
+                looks: entry.styles.iter().map(|style| (style.name.as_str(), style.picture.as_deref().or(entry.picture.as_deref()))).collect(),
+                facts: Vec::new(),
+                warning: gaps_note(&entry.gaps),
+            });
+            if response.clicked() && picked.is_none() {
+                if let Some(hero) = hero_id {
+                    equip_persona_for(self.loadout, hero, &slot.id, self.slots);
                 }
                 self.loadout.set(pick_of(hero_id, slot, entry, current.as_ref()));
                 make_way(self.loadout, slot);
@@ -345,6 +355,18 @@ fn pieces_of(set: &Set, slots: &[Slot]) -> Vec<String> {
 pub(crate) fn make_way(loadout: &mut Loadout, slot: &Slot) {
     for other in &slot.shared_with {
         loadout.clear(Some(&other.id), &slot.id);
+    }
+}
+
+pub(crate) fn equip_persona_for(loadout: &mut Loadout, hero: &str, slot_id: &str, slots: &[Slot]) {
+    let Some(number) = dme_core::items::persona_number_of(slot_id) else { return };
+    if loadout.get(Some(hero), dme_core::apply::PERSONA_SELECTOR).is_some() {
+        return;
+    }
+    let Some(persona_slot) = slots.iter().find(|s| s.id.eq_ignore_ascii_case(dme_core::apply::PERSONA_SELECTOR)) else { return };
+    let index = number.saturating_sub(1) as usize;
+    if let Some(persona) = persona_slot.items.get(index).or_else(|| persona_slot.items.first()) {
+        loadout.set(Pick::hero(hero, &persona_slot.id, &persona.id));
     }
 }
 
@@ -401,6 +423,12 @@ pub(super) fn gaps_note(gaps: &[Gap]) -> Option<String> {
         })
         .collect();
     (!said.is_empty()).then(|| said.join(" "))
+}
+
+fn set_has_gaps(set: &Set, slots: &[Slot]) -> bool {
+    set.pieces.iter().any(|pick| {
+        slots.iter().find(|slot| slot.id == pick.slot).and_then(|slot| slot.entry(&pick.item)).is_some_and(|entry| !entry.gaps.is_empty())
+    })
 }
 
 pub(super) fn set_gaps_note(set: &Set, slots: &[Slot]) -> Option<String> {
@@ -474,8 +502,11 @@ fn caption(ui: &mut Ui, text: &str) {
     let line = rect.bottom() - 9.0;
     ui.painter().text(pos2(rect.left() + 12.0, line), Align2::LEFT_CENTER, text, FontId::proportional(theme::SMALL), theme::text_dim());
     let words = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(theme::SMALL), theme::text_dim()).size().x;
-    let stroke = Stroke::new(1.0, theme::line());
-    ui.painter().line_segment([pos2(rect.left() + 22.0 + words, line), pos2(rect.right() - 10.0, line)], stroke);
+    let start = rect.left() + 22.0 + words;
+    let end = rect.right() - 10.0;
+    if end > start {
+        ui.painter().line_segment([pos2(start, line), pos2(end, line)], Stroke::new(1.0, theme::line()));
+    }
 }
 
 fn styles_note(styles: usize, of_an_event: bool) -> Option<String> {
@@ -529,7 +560,7 @@ pub(super) fn row(ui: &mut Ui, pictures: &mut Pictures, look: &RowLook<'_>) -> R
         }
 
         let left = thumb.right() + 10.0;
-        let width = rect.right() - left - if look.picked { 38.0 } else { 10.0 };
+        let width = (rect.right() - left - if look.picked { 38.0 } else { 10.0 }).max(0.0);
         painter.text(pos2(left, rect.top() + 11.0), Align2::LEFT_TOP, look.label, FontId::proportional(theme::SMALL), theme::text_dim());
         let color = if look.picked { theme::text() } else { theme::text_dim() };
         let mut value = LayoutJob::simple(look.value.to_string(), FontId::proportional(theme::BODY), color, width);
@@ -542,17 +573,8 @@ pub(super) fn row(ui: &mut Ui, pictures: &mut Pictures, look: &RowLook<'_>) -> R
     let mut cleared = false;
     if look.picked {
         let button = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(26.0, 26.0));
-        let cross = ui.interact(button, response.id.with("clear"), Sense::click());
-        let painter = ui.painter();
-        if cross.hovered() {
-            painter.rect_filled(button, CornerRadius::same(13), theme::line());
-        }
-        let stroke = Stroke::new(1.6, if cross.hovered() { theme::text() } else { theme::text_dim() });
-        let (center, arm) = (button.center(), 4.5);
-        painter.line_segment([center + vec2(-arm, -arm), center + vec2(arm, arm)], stroke);
-        painter.line_segment([center + vec2(-arm, arm), center + vec2(arm, -arm)], stroke);
+        let cross = clear_cross(ui, button, response.id.with("clear"), 4.5, 1.6, theme::text_dim(), look.clear_hint);
         cleared = cross.clicked();
-        cross.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(look.clear_hint);
     }
     let clicked = response.clicked() && !cleared;
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -560,6 +582,21 @@ pub(super) fn row(ui: &mut Ui, pictures: &mut Pictures, look: &RowLook<'_>) -> R
         response.on_hover_text(warning);
     }
     RowAnswer { clicked, cleared }
+}
+
+pub(super) fn clear_cross(ui: &mut Ui, rect: Rect, id: egui::Id, arm: f32, stroke_width: f32, idle_color: Color32, hint: &str) -> egui::Response {
+    let cross = ui.interact(rect, id, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if cross.hovered() {
+            painter.circle_filled(rect.center(), rect.width().min(rect.height()) / 2.0, theme::line());
+        }
+        let stroke = Stroke::new(stroke_width, if cross.hovered() { theme::text() } else { idle_color });
+        let center = rect.center();
+        painter.line_segment([center + vec2(-arm, -arm), center + vec2(arm, arm)], stroke);
+        painter.line_segment([center + vec2(-arm, arm), center + vec2(arm, -arm)], stroke);
+    }
+    cross.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
 }
 
 #[cfg(test)]

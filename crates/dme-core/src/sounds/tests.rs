@@ -154,3 +154,17 @@ fn the_swaps_are_those_the_rewrite_gave_default_items_of_heroes() {
     );
     assert!(swaps(&before, &before).is_empty());
 }
+
+#[test]
+fn into_files_for_produces_the_same_output_as_files_for() {
+    let swaps = [
+        swap("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle"),
+        swap("DOTA_Item.BlinkDagger.Activate", "Hero_Axe.Call.Loud"),
+    ];
+    let borrowed = sounds().files_for(&swaps).unwrap();
+    let owned = sounds().into_files_for(&swaps).unwrap();
+    assert_eq!(owned.done, borrowed.done);
+    assert_eq!(owned.left, borrowed.left);
+    assert_eq!(owned.files, borrowed.files);
+    assert_eq!(normalize_hero_token("ObsidianDestroyer"), normalize_hero_token("obsidian_destroyer"));
+}

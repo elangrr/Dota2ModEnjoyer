@@ -256,12 +256,12 @@ pub fn run(dota: &DotaInstall, command: DevCommand) -> Result<()> {
 fn particles(dota: &DotaInstall) -> Result<()> {
     use dme_core::kv3::earlier;
     let archive = Archive::open(&dota.game_archive())?;
-    let mut paths: Vec<String> = archive.entries().iter().map(|entry| archive.path_of(entry)).filter(|path| path.ends_with(".vpcf_c")).collect();
-    paths.sort();
+    let paths = archive.paths_in_dir("", Some("vpcf_c"));
+    let open = dme_core::vpk::OpenFiles::default();
     let started = Instant::now();
     let (mut same, mut later, mut differ, mut unread) = (0, 0, Vec::new(), Vec::new());
     for path in &paths {
-        let bytes = archive.read(path)?.with_context(|| format!("{path} is not in the game's archive"))?;
+        let bytes = archive.read_keeping_open(path, &open)?.with_context(|| format!("{path} is not in the game's archive"))?;
         let again = Compiled::parse(&bytes).and_then(|compiled| {
             if !earlier::is_earlier(compiled.data()) {
                 return Ok(None);
@@ -319,16 +319,11 @@ fn particles(dota: &DotaInstall) -> Result<()> {
 
 fn sounds(dota: &DotaInstall) -> Result<()> {
     let archive = Archive::open(&dota.game_archive())?;
-    let mut paths: Vec<String> = archive
-        .entries()
-        .iter()
-        .map(|entry| archive.path_of(entry))
-        .filter(|path| path.starts_with("soundevents/") && path.ends_with(".vsndevts_c"))
-        .collect();
-    paths.sort();
+    let paths = archive.paths_in_dir("soundevents/", Some("vsndevts_c"));
+    let open = dme_core::vpk::OpenFiles::default();
     let (mut same, mut differ, mut unread) = (0, Vec::new(), Vec::new());
     for path in &paths {
-        let bytes = archive.read(path)?.with_context(|| format!("{path} is not in the game's archive"))?;
+        let bytes = archive.read_keeping_open(path, &open)?.with_context(|| format!("{path} is not in the game's archive"))?;
         let again = Compiled::parse(&bytes).and_then(|compiled| {
             let written = compiled.with_values(&compiled.values()?)?;
             let before = kv3::unpacked(compiled.data())?;
@@ -673,11 +668,15 @@ fn find(vpk: &Path, text: &str, limit: usize) -> Result<()> {
     let archive = Archive::open(vpk)?;
     let needle = text.to_ascii_lowercase().replace('\\', "/");
     let part = |entry: &dme_core::vpk::Entry| if entry.is_embedded() { "dir".to_string() } else { format!("{:03}", entry.archive_index()) };
-    let mut found: Vec<(String, usize, String)> = archive
-        .entries()
-        .iter()
-        .map(|entry| (archive.path_of(entry), entry.size(), part(entry)))
-        .filter(|(path, ..)| path.to_ascii_lowercase().contains(&needle))
+    let dir_prefix = needle.rfind('/').map_or("", |slash| &needle[..=slash]);
+    let candidates = if dir_prefix.is_empty() { archive.paths_in_dir("", None) } else { archive.paths_in_dir(dir_prefix, None) };
+    let mut found: Vec<(String, usize, String)> = candidates
+        .into_iter()
+        .filter(|path| path.to_ascii_lowercase().contains(&needle))
+        .filter_map(|path| {
+            let entry = archive.find(&path)?;
+            Some((path, entry.size(), part(entry)))
+        })
         .collect();
     found.sort();
     for (path, size, part) in found.iter().take(limit) {
@@ -699,7 +698,7 @@ fn builds(dota: &DotaInstall, file: &Path, hero: Option<&str>) -> Result<()> {
     let builds = Builds::parse(&bytes)?;
     let archive = Archive::open(&dota.game_archive())?;
     let texts = GameTexts::read(&archive);
-    let has = |path: &str| archive.read(path).ok().flatten().is_some();
+    let has = |path: &str| archive.contains(path);
 
     let (mut items, mut skills, mut strangers) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut count = 0;
@@ -1103,7 +1102,6 @@ fn try_all(dota: &DotaInstall) -> Result<()> {
     println!("{held} gems in those items, at most {most} in one");
     failed += run_rounds(&game, &bytes, &made, &in_rounds(&socket_slots)).report(dota, &archive);
 
-    let hero_files = HeroFiles::read(&archive);
     let live = |hero: &str, slot: &str| hero_files.has_slot(hero, slot);
     let carriers = apply::emblem_carriers(&game, &[], &live);
     let emblems: Vec<&str> = catalog.world.iter().filter(|slot| slot.is_for_an_emblem()).flat_map(|slot| &slot.items).map(|entry| entry.id.as_str()).collect();
@@ -1200,14 +1198,12 @@ fn run_rounds<'a>(game: &ItemsGame<'a>, bytes: &'a [u8], made: &Made<'_>, rounds
                 while let Some(round) = rounds.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let (mut changes, mut failures, mut placed, mut sounds_made, mut bodies_placed) = (Vec::new(), Vec::new(), 0, 0, 0);
                     let patch = |picks: &[Pick]| {
-                        let mut patched = apply::patch(game, bytes, picks)?;
-                        apply::place_models(game, &mut patched, &|_| true)?;
+                        let mut prepared = apply::prepare_for(game, bytes, picks, &|_, _| true, &apply::EffectsFor::Every)?;
                         let hero_model = |hero: &str| made.heroes.model(hero).map(str::to_string);
                         let unit_model = |unit: &str| made.units.model(unit).map(str::to_string);
-                        let bodies = bodies::place_all(game, &mut patched, &hero_model, &unit_model, &|_| true)?.len();
-                        let after = ItemsGame::parse(&patched.bytes)?;
-                        let sounds = made.sounds.files_for(&sounds::swaps(game, &after))?.done.len();
-                        drop(after);
+                        let bodies = prepared.place_models_and_bodies(game, &hero_model, &unit_model, &|_| true)?.len();
+                        let (patched, swaps) = prepared.finish(game, bytes, true)?;
+                        let sounds = made.sounds.files_for(&swaps)?.done.len();
                         Ok::<_, dme_core::Error>((patched, sounds, bodies))
                     };
                     match patch(&round.concat()) {

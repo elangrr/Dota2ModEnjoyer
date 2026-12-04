@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, TextStyle, pos2, vec2};
@@ -167,9 +169,14 @@ pub fn install_fonts(ctx: &egui::Context, han: bool) -> bool {
 const HAN_FONTS: [&str; 3] = ["msyh.ttc", "simsun.ttc", "Deng.ttf"];
 
 pub fn han_font() -> Option<std::path::PathBuf> {
-    let windows = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))?;
-    let folder = std::path::Path::new(&windows).join("Fonts");
-    HAN_FONTS.iter().map(|name| folder.join(name)).find(|path| path.is_file())
+    static FOUND: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let windows = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))?;
+            let folder = std::path::Path::new(&windows).join("Fonts");
+            HAN_FONTS.iter().map(|name| folder.join(name)).find(|path| path.is_file())
+        })
+        .clone()
 }
 
 pub fn apply(ctx: &egui::Context, theme: Theme) {
@@ -234,31 +241,85 @@ fn veil() -> Color32 {
     if is_day() { Color32::from_rgba_unmultiplied(0xee, 0xf0, 0xf4, 60) } else { Color32::from_rgba_unmultiplied(0x0e, 0x10, 0x14, 70) }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BackdropKey {
+    width_px: u32,
+    height_px: u32,
+    is_day: bool,
+    backdrop: Backdrop,
+}
+
+struct BackdropCache {
+    key: BackdropKey,
+    stand_in: Vec<egui::Mesh>,
+    glows: [egui::Mesh; 2],
+}
+
+thread_local! {
+    static BACKDROP_CACHE: RefCell<Option<BackdropCache>> = const { RefCell::new(None) };
+}
+
 pub fn paint_backdrop(painter: &egui::Painter, room: Rect, backdrop: Backdrop) {
-    if backdrop == Backdrop::StandIn {
-        paint_stand_in(painter, room);
-    }
-    painter.rect_filled(room, CornerRadius::ZERO, if backdrop == Backdrop::Own { background() } else { veil() });
-    let reach = room.width().max(room.height());
-    let (warm, cool) = if is_day() { (0.13, 0.12) } else { (0.20, 0.09) };
-    let quieter = if backdrop == Backdrop::Own { 1.0 } else { 0.5 };
-    glow(painter, room.left_top() + vec2(room.width() * 0.10, room.height() * 0.06), reach * 0.42, accent().gamma_multiply(warm * quieter));
-    glow(painter, room.right_bottom() - vec2(room.width() * 0.06, room.height() * 0.02), reach * 0.46, Color32::from_rgb(0x78, 0x8c, 0xbe).gamma_multiply(cool * quieter));
+    let day = is_day();
+    let key = BackdropKey {
+        width_px: room.width().max(0.0).round() as u32,
+        height_px: room.height().max(0.0).round() as u32,
+        is_day: day,
+        backdrop,
+    };
+    let origin = room.left_top().to_vec2();
+    let add_mesh = |mesh: &egui::Mesh| {
+        let mut copy = mesh.clone();
+        if origin != egui::Vec2::ZERO {
+            copy.translate(origin);
+        }
+        painter.add(egui::Shape::mesh(copy));
+    };
+
+    BACKDROP_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let cache = match slot.as_ref() {
+            Some(cached) if cached.key == key => cached,
+            _ => {
+                let (w, h) = (room.width().max(0.0), room.height().max(0.0));
+                let reach = w.max(h);
+                let stand_in = if backdrop == Backdrop::StandIn {
+                    vec![
+                        glow_mesh(pos2(w * 0.78, h * 0.18), reach * 0.55, Color32::from_rgb(0x2b, 0x9c, 0xa8)),
+                        glow_mesh(pos2(w * 0.18, h * 0.86), reach * 0.60, Color32::from_rgb(0x6c, 0x4a, 0xc4)),
+                        glow_mesh(pos2(w * 0.92, h * 0.92), reach * 0.40, Color32::from_rgb(0xd0, 0x86, 0x48)),
+                        glow_mesh(pos2(w * 0.40, h * 0.30), reach * 0.45, Color32::from_rgb(0x3a, 0x5c, 0xb0)),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let (warm, cool) = if day { (0.13, 0.12) } else { (0.20, 0.09) };
+                let quieter = if backdrop == Backdrop::Own { 1.0 } else { 0.5 };
+                let glows = [
+                    glow_mesh(pos2(w * 0.10, h * 0.06), reach * 0.42, accent().gamma_multiply(warm * quieter)),
+                    glow_mesh(pos2(w * 0.94, h * 0.98), reach * 0.46, Color32::from_rgb(0x78, 0x8c, 0xbe).gamma_multiply(cool * quieter)),
+                ];
+                *slot = Some(BackdropCache { key, stand_in, glows });
+                slot.as_ref().unwrap()
+            }
+        };
+
+        if backdrop == Backdrop::StandIn {
+            painter.rect_filled(room, CornerRadius::ZERO, Color32::from_rgb(0x1c, 0x2a, 0x4a));
+            for mesh in &cache.stand_in {
+                add_mesh(mesh);
+            }
+            let windows_veil = if day { Color32::from_rgba_unmultiplied(0xf3, 0xf3, 0xf3, 150) } else { Color32::from_rgba_unmultiplied(0x20, 0x20, 0x24, 150) };
+            painter.rect_filled(room, CornerRadius::ZERO, windows_veil);
+        }
+        painter.rect_filled(room, CornerRadius::ZERO, if backdrop == Backdrop::Own { background() } else { veil() });
+        for mesh in &cache.glows {
+            add_mesh(mesh);
+        }
+    });
 }
 
-fn paint_stand_in(painter: &egui::Painter, room: Rect) {
-    painter.rect_filled(room, CornerRadius::ZERO, Color32::from_rgb(0x1c, 0x2a, 0x4a));
-    let reach = room.width().max(room.height());
-    let at = |x: f32, y: f32| room.left_top() + vec2(room.width() * x, room.height() * y);
-    glow(painter, at(0.78, 0.18), reach * 0.55, Color32::from_rgb(0x2b, 0x9c, 0xa8));
-    glow(painter, at(0.18, 0.86), reach * 0.60, Color32::from_rgb(0x6c, 0x4a, 0xc4));
-    glow(painter, at(0.92, 0.92), reach * 0.40, Color32::from_rgb(0xd0, 0x86, 0x48));
-    glow(painter, at(0.40, 0.30), reach * 0.45, Color32::from_rgb(0x3a, 0x5c, 0xb0));
-    let windows_veil = if is_day() { Color32::from_rgba_unmultiplied(0xf3, 0xf3, 0xf3, 150) } else { Color32::from_rgba_unmultiplied(0x20, 0x20, 0x24, 150) };
-    painter.rect_filled(room, CornerRadius::ZERO, windows_veil);
-}
-
-fn glow(painter: &egui::Painter, middle: Pos2, reach: f32, color: Color32) {
+fn glow_mesh(middle: Pos2, reach: f32, color: Color32) -> egui::Mesh {
     const SPOKES: u32 = 48;
     const RINGS: u32 = 6;
     let mut mesh = egui::Mesh::default();
@@ -280,7 +341,7 @@ fn glow(painter: &egui::Painter, middle: Pos2, reach: f32, color: Color32) {
             mesh.add_triangle(inner + spoke, outer + next, inner + next);
         }
     }
-    painter.add(egui::Shape::mesh(mesh));
+    mesh
 }
 
 pub fn paint_glass(painter: &egui::Painter, rect: Rect, round: u8) {

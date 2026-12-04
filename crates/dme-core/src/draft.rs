@@ -220,6 +220,7 @@ struct Header {
 
 #[derive(Deserialize)]
 struct File {
+    format: u32,
     made: u64,
     #[serde(default)]
     source: String,
@@ -328,11 +329,18 @@ pub struct Reason {
 impl Numbers {
     pub fn parse(bytes: &[u8]) -> Result<Numbers> {
         let wrong = |detail: &str| Error::format(WHAT, detail);
-        let header: Header = serde_json::from_slice(bytes).map_err(|error| wrong(&error.to_string()))?;
-        if header.format != FORMAT {
+        let file: File = match serde_json::from_slice(bytes) {
+            Ok(file) => file,
+            Err(error) => {
+                if serde_json::from_slice::<Header>(bytes).is_ok_and(|header| header.format != FORMAT) {
+                    return Err(wrong("they are of a shape this version of the app does not read"));
+                }
+                return Err(wrong(&error.to_string()));
+            }
+        };
+        if file.format != FORMAT {
             return Err(wrong("they are of a shape this version of the app does not read"));
         }
-        let file: File = serde_json::from_slice(bytes).map_err(|error| wrong(&error.to_string()))?;
         let heroes = file.heroes.len();
         if heroes == 0 || heroes > 1000 {
             return Err(wrong("the list of heroes is not one"));
@@ -360,8 +368,16 @@ impl Numbers {
             }
         }
         let weekly = file.weekly.and_then(|weekly| serde_json::from_value::<Weekly>(weekly).ok()).map(|weekly| weekly.ranks).filter(|ranks| ranks.len() == Rank::ALL.len() && ranks.iter().flatten().all(|week| by_role(&week.played) && by_role(&week.won))).unwrap_or_default();
-        let places = file.heroes.iter().enumerate().map(|(place, hero)| (hero.clone(), place)).collect();
+        let places = file.heroes.iter().enumerate().map(|(place, hero)| (hero.to_ascii_lowercase(), place)).collect();
         Ok(Numbers { made: file.made, source: file.source, patch: file.patch, weeks: file.weeks, heroes: file.heroes, places, ranks: file.ranks, pairs: file.pairs, lanes: file.lanes, weekly })
+    }
+
+    fn place(&self, hero: &str) -> Option<usize> {
+        if hero.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.places.get(&hero.to_ascii_lowercase()).copied()
+        } else {
+            self.places.get(hero).copied()
+        }
     }
 
     pub fn has_weeks(&self) -> bool {
@@ -370,7 +386,7 @@ impl Numbers {
 
     pub fn trend(&self, rank: Rank, role: Role, hero: &str) -> Option<Trend> {
         let [newest, before] = self.weekly.get(rank.place())?;
-        let hero = *self.places.get(hero)?;
+        let hero = self.place(hero)?;
         let at = role.place();
         let week = |week: &Played| -> Option<(f64, f64)> {
             let (matches, wins) = (week.played[at][hero], week.won[at][hero]);
@@ -390,7 +406,7 @@ impl Numbers {
 
     pub fn to_ban(&self, rank: Rank, role: Option<Role>, mine: &[&str], left_out: &[&str]) -> Vec<Suggestion> {
         let (ranked, paired) = (&self.ranks[rank.place()], &self.pairs[rank.pair()]);
-        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.places.get(*hero).copied()).collect() };
+        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.place(hero)).collect() };
         let (mine, left_out) = (placed(mine), placed(left_out));
         let targets: Vec<(usize, f64)> = match (mine.is_empty(), role) {
             (false, _) => mine.iter().map(|&hero| (hero, 1.0)).collect(),
@@ -423,7 +439,7 @@ impl Numbers {
             return self.to_ban(rank, role, mine, left_out);
         }
         let (ranked, paired) = (&self.ranks[rank.place()], &self.pairs[rank.pair()]);
-        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.places.get(*hero).copied()).collect() };
+        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.place(hero)).collect() };
         let (mine, team, enemies, left_out) = (placed(mine), placed(team), placed(enemies), placed(left_out));
         let targets = if team.is_empty() { &mine } else { &team };
 
@@ -453,8 +469,8 @@ impl Numbers {
 
     pub fn suggest_popular(&self, rank: Rank, role: Role, picked: &[&str]) -> Vec<Suggestion> {
         let ranked = &self.ranks[rank.place()];
-        let picked: Vec<usize> = picked.iter().filter_map(|hero| self.places.get(*hero).copied()).collect();
-        let total_role_picks: u64 = ranked.played[role.place()].iter().sum();
+        let picked: Vec<usize> = picked.iter().filter_map(|hero| self.place(hero)).collect();
+        let total_role_picks: u64 = ranked.played[role.place()].iter().copied().fold(0u64, u64::saturating_add);
         let total_matches = (total_role_picks as f64 / 2.0).max(1.0);
         let mut suggestions: Vec<Suggestion> = (0..self.heroes.len())
             .filter(|hero| !picked.contains(hero))
@@ -472,11 +488,11 @@ impl Numbers {
     }
 
     pub fn knows(&self, hero: &str) -> bool {
-        self.places.contains_key(hero)
+        self.place(hero).is_some()
     }
 
     pub fn is_played_in(&self, rank: Rank, role: Role, hero: &str) -> bool {
-        self.places.get(hero).is_some_and(|&hero| self.ranks[rank.place()].record(hero, Some(role)).is_some())
+        self.place(hero).is_some_and(|hero| self.ranks[rank.place()].record(hero, Some(role)).is_some())
     }
 
     pub fn has_lanes(&self) -> bool {
@@ -489,7 +505,7 @@ impl Numbers {
 
     pub fn suggest(&self, rank: Rank, role: Option<Role>, team: &[&str], enemies: &[&str]) -> Vec<Suggestion> {
         let (ranked, paired) = (&self.ranks[rank.place()], &self.pairs[rank.pair()]);
-        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.places.get(*hero).copied()).collect() };
+        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.place(hero)).collect() };
         let (team, enemies) = (placed(team), placed(enemies));
 
         let mut suggestions: Vec<Suggestion> = (0..self.heroes.len())
@@ -514,15 +530,17 @@ impl Numbers {
         let Some(lanes) = self.lanes.get(rank.pair()) else { return Vec::new() };
         let ranked = &self.ranks[rank.place()];
         let at = role.place();
-        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.places.get(*hero).copied()).collect() };
+        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.place(hero)).collect() };
         let (partner, picked) = (placed(partner), placed(picked));
-        let opponents: Vec<(usize, f32)> = opponents.iter().filter_map(|(hero, enemy)| Some((*self.places.get(*hero)?, role.lane_weight(*enemy)))).collect();
+        let opponents: Vec<(usize, f32)> = opponents.iter().filter_map(|(hero, enemy)| Some((self.place(hero)?, role.lane_weight(*enemy)))).collect();
         let share = |hero: usize| -> Option<(f64, u64)> {
             let (met, won, drawn) = (lanes.played[at][hero], lanes.won[at][hero], lanes.drawn[at][hero]);
-            (met > 0 && won + drawn <= met).then(|| ((won as f64 + drawn as f64 / 2.0) / met as f64, met))
+            (met > 0 && won.checked_add(drawn).is_some_and(|total| total <= met)).then(|| ((won as f64 + drawn as f64 / 2.0) / met as f64, met))
         };
         let counted = (0..self.heroes.len()).filter(|hero| share(*hero).is_some());
-        let (all, won, drawn) = counted.fold((0, 0, 0), |(all, won, drawn), hero| (all + lanes.played[at][hero], won + lanes.won[at][hero], drawn + lanes.drawn[at][hero]));
+        let (all, won, drawn) = counted.fold((0u64, 0u64, 0u64), |(all, won, drawn), hero| {
+            (all.saturating_add(lanes.played[at][hero]), won.saturating_add(lanes.won[at][hero]), drawn.saturating_add(lanes.drawn[at][hero]))
+        });
         if all == 0 {
             return Vec::new();
         }
@@ -562,7 +580,7 @@ fn best_first(suggestions: &mut [Suggestion]) {
 impl Numbers {
     pub fn chance(&self, rank: Rank, team: &[(&str, Role)], enemies: &[(&str, Role)]) -> f32 {
         let (ranked, paired) = (&self.ranks[rank.place()], &self.pairs[rank.pair()]);
-        let placed = |heroes: &[(&str, Role)]| -> Vec<(usize, Role)> { heroes.iter().filter_map(|(hero, role)| Some((*self.places.get(*hero)?, *role))).collect() };
+        let placed = |heroes: &[(&str, Role)]| -> Vec<(usize, Role)> { heroes.iter().filter_map(|(hero, role)| Some((self.place(hero)?, *role))).collect() };
         let (team, enemies) = (placed(team), placed(enemies));
         let own = |side: &[(usize, Role)]| -> f64 { side.iter().map(|(hero, role)| ranked.edge(*hero, *role)).sum() };
         let beside = |side: &[(usize, Role)]| -> f64 {
@@ -577,7 +595,7 @@ impl Numbers {
 
 impl Played {
     fn edge(&self, hero: usize, role: Role) -> f64 {
-        let sum = |table: &[Vec<u64>]| -> u64 { table.iter().map(|row| row[hero]).sum() };
+        let sum = |table: &[Vec<u64>]| -> u64 { table.iter().map(|row| row[hero]).fold(0u64, u64::saturating_add) };
         let there = (self.played[role.place()][hero], self.won[role.place()][hero]);
         let (matches, wins) = if there.0 >= ENOUGH_IN_A_ROLE { there } else { (sum(&self.played), sum(&self.won)) };
         if matches == 0 || wins > matches {
@@ -587,7 +605,7 @@ impl Played {
     }
 
     fn record(&self, hero: usize, role: Option<Role>) -> Option<(u64, u64)> {
-        let sum = |table: &[Vec<u64>]| -> u64 { table.iter().map(|row| row[hero]).sum() };
+        let sum = |table: &[Vec<u64>]| -> u64 { table.iter().map(|row| row[hero]).fold(0u64, u64::saturating_add) };
         let all = sum(&self.played);
         let (matches, wins) = match role {
             Some(role) => (self.played[role.place()][hero], self.won[role.place()][hero]),
@@ -989,5 +1007,20 @@ mod tests {
         let against_axe_with_sven = numbers.to_ban_in_draft(Rank::Legend, None, &[], &[AXE], &[SVEN], &[]);
         assert_eq!(names(&against_axe_with_sven), [LINA, PUDGE]);
         assert!((against_axe_with_sven[0].points - 4.5).abs() < 0.01, "{}", against_axe_with_sven[0].points);
+    }
+
+    #[test]
+    fn hero_lookups_ignore_case_and_huge_counts_do_not_overflow() {
+        let numbers = read(&file()).unwrap();
+        assert!(numbers.knows("NPC_DOTA_HERO_AXE"));
+        assert!(numbers.is_played_in(Rank::Archon, Role::Offlane, "Npc_Dota_Hero_Axe"));
+        assert_eq!(numbers.suggest(Rank::Legend, None, &[], &["NPC_DOTA_HERO_AXE"]), numbers.suggest(Rank::Legend, None, &[], &[AXE]));
+
+        let mut huge = file();
+        huge["ranks"][0]["played"][0][0] = json!(u64::MAX);
+        huge["ranks"][0]["played"][1][0] = json!(u64::MAX);
+        let parsed = read(&huge).unwrap();
+        let _ = parsed.suggest_popular(Rank::Herald, Role::Carry, &[]);
+        let _ = parsed.chance(Rank::Herald, &[(AXE, Role::Carry)], &[(LINA, Role::Mid)]);
     }
 }

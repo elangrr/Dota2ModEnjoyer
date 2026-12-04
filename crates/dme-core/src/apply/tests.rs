@@ -1757,3 +1757,33 @@ fn without_picks_nothing_is_put_in_place() {
     assert!(result.placed.is_empty());
     assert_eq!(result.bytes, SAMPLE.as_bytes());
 }
+
+#[test]
+fn mixed_case_persona_slot_auto_activates_persona() {
+    let text = crate::items::tests::laid_out(PERSONA_TEXT, "\n");
+    let game = ItemsGame::parse(text.as_bytes()).unwrap();
+    let result = patch(&game, text.as_bytes(), &[Pick::hero(PUDGE, "HEAD_PERSONA_1", "21")]).unwrap();
+    let after = ItemsGame::parse(&result.bytes).unwrap();
+    assert_eq!(after.item("3").unwrap().model, Some("models/cute/fancy_hair.vmdl"));
+    assert!(result.bare.contains("9"), "unused hero slot is cleared when persona auto-activates");
+}
+
+#[test]
+fn duplicate_persona_slot_pick_is_refused() {
+    let text = crate::items::tests::laid_out(PERSONA_TEXT, "\n");
+    let game = ItemsGame::parse(text.as_bytes()).unwrap();
+    let err = patch(&game, text.as_bytes(), &[Pick::hero(PUDGE, "persona_selector", "20"), Pick::hero(PUDGE, "head_persona_1", "21"), Pick::hero(PUDGE, "HEAD_PERSONA_1", "21")]).unwrap_err();
+    assert!(matches!(err, Error::Refused(ref msg) if msg.contains("is picked more than once")), "{err:?}");
+}
+
+#[test]
+fn mismatched_persona_slot_is_refused_and_does_not_leak() {
+    let raw = PERSONA_TEXT.replace(
+        "\"21\"\n        {",
+        "\"14\"\n        {\n            \"name\"  \"Default Persona 2 Weapon\"\n            \"prefab\"  \"default_item\"\n            \"item_slot\"  \"weapon_persona_2\"\n            \"used_by_heroes\"  { \"npc_dota_hero_pudge\" \"1\" }\n        }\n        \"22\"\n        {\n            \"name\"  \"Persona 2 Hook\"\n            \"prefab\"  \"wearable\"\n            \"item_slot\"  \"weapon_persona_2\"\n            \"model_player\"  \"models/p2/hook.vmdl\"\n            \"used_by_heroes\"  { \"npc_dota_hero_pudge\" \"1\" }\n        }\n        \"21\"\n        {",
+    );
+    let text = crate::items::tests::laid_out(&raw, "\n");
+    let game = ItemsGame::parse(text.as_bytes()).unwrap();
+    let err = patch(&game, text.as_bytes(), &[Pick::hero(PUDGE, "persona_selector", "20"), Pick::hero(PUDGE, "weapon_persona_2", "22")]).unwrap_err();
+    assert!(matches!(err, Error::Refused(ref msg) if msg.contains("another persona")), "{err:?}");
+}

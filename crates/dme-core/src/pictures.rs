@@ -43,17 +43,8 @@ pub fn read_texture(file: &[u8]) -> Result<Texture<'_>> {
     };
 
     let head_len = u32_at(0)?;
-    let blocks_at = 8 + u32_at(8)?;
-    let block_count = u32_at(12)?;
-    let mut data_block = None;
-    for index in 0..block_count.min(64) {
-        let entry = blocks_at + 12 * index;
-        let name = file.get(entry..entry + 4).ok_or_else(cut_short)?;
-        if name == b"DATA" {
-            data_block = Some((entry + 4 + u32_at(entry + 4)?, u32_at(entry + 8)?));
-        }
-    }
-    let (at, len) = data_block.ok_or_else(|| Error::format(WHAT, "there is no DATA block"))?;
+    let data_block = crate::resource::find_block(file, b"DATA", WHAT)?.ok_or_else(|| Error::format(WHAT, "there is no DATA block"))?;
+    let (at, len) = (data_block.start, data_block.len);
     if len < 40 {
         return Err(Error::format(WHAT, "the DATA block is too short for a texture"));
     }
@@ -123,9 +114,16 @@ impl Picture {
         Picture { width, height, rgba }
     }
 
+    fn has_valid_buffer(&self) -> bool {
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            == Some(self.rgba.len())
+    }
+
     pub fn fit_within(self, width: u32, height: u32) -> Picture {
         let (width, height) = (width.max(1), height.max(1));
-        if (self.width <= width && self.height <= height) || self.width == 0 || self.height == 0 {
+        if (self.width <= width && self.height <= height) || self.width == 0 || self.height == 0 || !self.has_valid_buffer() {
             return self;
         }
         let (old_width, old_height) = (self.width as u64, self.height as u64);
@@ -173,6 +171,9 @@ impl Picture {
     }
 
     pub fn to_png(&self) -> Vec<u8> {
+        if self.width == 0 || self.height == 0 || !self.has_valid_buffer() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
@@ -491,6 +492,14 @@ pub(crate) mod tests {
         huge_png[20..24].copy_from_slice(&9000u32.to_be_bytes());
         let crc = crate::hash::crc32(&huge_png[12..29]);
         huge_png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(read_texture(&texture_file(1, 1, 16, &huge_png)).is_ok());
         assert!(decode(&texture_file(1, 1, 16, &huge_png)).is_err(), "PNG header claims too large a picture");
+    }
+
+    #[test]
+    fn mismatched_picture_buffer_does_not_panic() {
+        let bad = Picture { width: 4, height: 4, rgba: vec![0; 8] };
+        assert_eq!(bad.clone().fit_within(2, 2), bad);
+        assert!(bad.to_png().is_empty());
     }
 }

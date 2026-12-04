@@ -5,22 +5,23 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 use dme_core::apply::{EffectsFor, Pick};
-use dme_core::catalog::Catalog;
-use dme_core::engine::{Engine, Mended, ModState, Ready, Restored, Status};
+use dme_core::catalog::{self, Catalog};
+use dme_core::engine::{ApplyOptions, Engine, Mended, ModState, Ready, Restored, Status};
 use dme_core::launch::{self, LaunchOptions};
 use dme_core::loadout::same_picks;
-use dme_core::process;
 use dme_core::shop_builds::ShopBuilds;
 use dme_core::vpk::Archive;
+use dme_core::{effects, process, trees};
 use eframe::egui;
 
 use crate::crash;
+use crate::lang::{self, Language, T};
 
 const WATCH: Duration = Duration::from_millis(1500);
 const LOOK_AGAIN: u32 = 6;
 
 pub enum Job {
-    Load { language: String },
+    Load { ui_language: &'static Language, game_language: String, generation: u64 },
     Play {
         picks: Vec<Pick>,
         effects_for: EffectsFor,
@@ -38,7 +39,7 @@ pub enum Job {
 }
 
 pub enum Reply {
-    Loaded(Result<Loaded, Failure>),
+    Loaded(u64, Result<Loaded, Failure>),
     Game(GameState),
     Played(Result<Played, Failure>),
     Restored(Result<Restored, Failure>),
@@ -165,12 +166,12 @@ fn run(engine: &Engine, jobs: &Receiver<Job>, replies: &Sender<Reply>, ctx: &egu
 
     loop {
         match jobs.recv_timeout(WATCH) {
-            Ok(Job::Load { language }) => {
-                let outcome = guarded(engine, "reading the game's files", || load(engine, &language));
+            Ok(Job::Load { ui_language, game_language, generation }) => {
+                let outcome = guarded(engine, "reading the game's files", || load(engine, ui_language, &game_language));
                 if let Ok(loaded) = &outcome {
                     loaded_archive = (!loaded.build.is_empty()).then(|| (loaded.build.clone(), Arc::clone(&loaded.archive)));
                 }
-                let _ = replies.send(Reply::Loaded(outcome));
+                let _ = replies.send(Reply::Loaded(generation, outcome));
             }
             Ok(Job::Play { picks, effects_for, start, launch, shop_builds }) => {
                 let archive = cached_archive(engine, &loaded_archive);
@@ -191,7 +192,8 @@ fn run(engine: &Engine, jobs: &Receiver<Job>, replies: &Sender<Reply>, ctx: &egu
             Ok(Job::Mend { picks, effects_for, shop_builds }) => {
                 let doing = "putting the picks back in after a Dota update";
                 let archive = cached_archive(engine, &loaded_archive);
-                let mended = guarded(engine, doing, || engine.mend_with_options(&picks, &effects_for, archive, shop_builds.as_ref())).map(|mended| match mended {
+                let options = ApplyOptions { effects_for, archive, shop_builds: shop_builds.as_ref() };
+                let mended = guarded(engine, doing, || engine.mend_with(&picks, &options)).map(|mended| match mended {
                     Mended::Back(_) => Mend::Back,
                     Mended::Later => Mend::Later,
                     Mended::Normal { why, .. } => {
@@ -223,10 +225,73 @@ fn guarded<T>(engine: &Engine, doing: &str, work: impl FnOnce() -> dme_core::Res
     }
 }
 
-fn load(engine: &Engine, language: &str) -> dme_core::Result<Loaded> {
+struct CatalogWords(&'static Language);
+
+impl catalog::Words for CatalogWords {
+    fn persona(&self, slot: &str) -> String {
+        lang::fill_in(self.0, lang::text_in(self.0, T::PersonaSlot), &[("slot", &slot)])
+    }
+
+    fn effects_of(&self, ability: &str, persona: bool) -> String {
+        let key = if persona { T::PersonaAbilityEffectsOf } else { T::AbilityEffectsOf };
+        lang::fill_in(self.0, lang::text_in(self.0, key), &[("ability", &ability)])
+    }
+
+    fn level(&self, number: u32) -> String {
+        lang::fill_in(self.0, lang::text_in(self.0, T::LevelNumber), &[("number", &number)])
+    }
+
+    fn style(&self, number: u32) -> String {
+        lang::fill_in(self.0, lang::text_in(self.0, T::StyleNumber), &[("number", &number)])
+    }
+
+    fn no_emblem(&self) -> String {
+        lang::text_in(self.0, T::NoEmblem).to_string()
+    }
+
+    fn trees(&self) -> String {
+        lang::text_in(self.0, T::TreesSlot).to_string()
+    }
+
+    fn own_trees(&self) -> String {
+        lang::text_in(self.0, T::OwnTrees).to_string()
+    }
+
+    fn map_as_it_is(&self) -> String {
+        lang::text_in(self.0, T::MapAsItIs).to_string()
+    }
+
+    fn event_kind(&self, kind: &effects::Kind, game_name: Option<&str>) -> String {
+        let own = match kind.id {
+            "teleport" => Some(T::KindTeleport),
+            "attack" => Some(T::KindAttack),
+            "level_up" => Some(T::KindLevelUp),
+            "fountain" => Some(T::KindFountain),
+            "last_hit" => Some(T::KindLastHit),
+            "deny" => Some(T::KindDeny),
+            _ => None,
+        };
+        match (own, game_name) {
+            (Some(key), _) => lang::text_in(self.0, key).to_string(),
+            (None, Some(game)) if self.0.code != "en" => game.to_string(),
+            (None, _) => kind.name.to_string(),
+        }
+    }
+
+    fn tree_kind(&self, kind: &trees::Kind) -> String {
+        match kind.id {
+            "autumn" => lang::text_in(self.0, T::AutumnTrees).to_string(),
+            "winter" => lang::text_in(self.0, T::WinterTrees).to_string(),
+            "spring" => lang::text_in(self.0, T::SpringTrees).to_string(),
+            _ => kind.name.to_string(),
+        }
+    }
+}
+
+fn load(engine: &Engine, ui_language: &'static Language, game_language: &str) -> dme_core::Result<Loaded> {
     let build = engine.dota.version().map(|version| version.build).unwrap_or_default();
     let archive = Arc::new(Archive::open(&engine.dota.game_archive())?);
-    let catalog = Arc::new(Catalog::load_in(&archive, language, &crate::lang::words::CatalogWords)?);
+    let catalog = Arc::new(Catalog::load_cached(&engine.dota, &archive, game_language, &CatalogWords(ui_language), &engine.data_dir)?);
     Ok(Loaded { catalog, archive, build })
 }
 
@@ -245,7 +310,8 @@ fn play(
     shop_builds: Option<&ShopBuilds>,
     archive: Option<&Archive>,
 ) -> dme_core::Result<Played> {
-    let ready = engine.make_ready_with_options(picks, effects_for, archive, shop_builds)?;
+    let options = ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds };
+    let ready = engine.make_ready_with(picks, &options)?;
     let started = start && !process::is_dota_running();
     if started {
         launch::start_dota_with(launch)?;

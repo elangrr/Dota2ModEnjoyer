@@ -127,17 +127,24 @@ struct GameFiles {
     branch_is_valves: bool,
 }
 
+#[derive(Default)]
+pub struct ApplyOptions<'a> {
+    pub effects_for: EffectsFor,
+    pub archive: Option<&'a Archive>,
+    pub shop_builds: Option<&'a ShopBuilds>,
+}
+
 impl Engine {
     pub fn new(dota: DotaInstall) -> Engine {
         Engine { dota, data_dir: default_data_dir(), refuse_while_running: true }
     }
 
     pub fn make_ready(&self, picks: &[Pick], effects_for: &EffectsFor) -> Result<Ready> {
-        self.make_ready_with_archive(picks, effects_for, None)
+        self.make_ready_with(picks, &ApplyOptions { effects_for: effects_for.clone(), ..ApplyOptions::default() })
     }
 
     pub fn make_ready_with_archive(&self, picks: &[Pick], effects_for: &EffectsFor, archive: Option<&Archive>) -> Result<Ready> {
-        self.make_ready_with_options(picks, effects_for, archive, None)
+        self.make_ready_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds: None })
     }
 
     pub fn make_ready_with_options(
@@ -147,8 +154,12 @@ impl Engine {
         archive: Option<&Archive>,
         shop_builds: Option<&ShopBuilds>,
     ) -> Result<Ready> {
+        self.make_ready_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds })
+    }
+
+    pub fn make_ready_with(&self, picks: &[Pick], options: &ApplyOptions<'_>) -> Result<Ready> {
         let status = self.status()?;
-        let shop = shop_builds.filter(|sb| !sb.files.is_empty());
+        let shop = options.shop_builds.filter(|sb| !sb.files.is_empty());
         let wanted_tag = shop.map_or("", |sb| sb.tag.as_str());
         if picks.is_empty() && shop.is_none() {
             return match status.state {
@@ -159,20 +170,20 @@ impl Engine {
         if status.state == ModState::On
             && status.package_is_current
             && same_picks(&status.picks, picks)
-            && status.effects_for == *effects_for
+            && status.effects_for == options.effects_for
             && status.shop_builds_tag == wanted_tag
         {
             return Ok(Ready::Already);
         }
-        self.apply_for_with_options(picks, effects_for, archive, shop).map(Ready::Applied)
+        self.apply_with(picks, options).map(Ready::Applied)
     }
 
     pub fn mend(&self, picks: &[Pick], effects_for: &EffectsFor) -> Result<Mended> {
-        self.mend_with_archive(picks, effects_for, None)
+        self.mend_with(picks, &ApplyOptions { effects_for: effects_for.clone(), ..ApplyOptions::default() })
     }
 
     pub fn mend_with_archive(&self, picks: &[Pick], effects_for: &EffectsFor, archive: Option<&Archive>) -> Result<Mended> {
-        self.mend_with_options(picks, effects_for, archive, None)
+        self.mend_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds: None })
     }
 
     pub fn mend_with_options(
@@ -182,7 +193,11 @@ impl Engine {
         archive: Option<&Archive>,
         shop_builds: Option<&ShopBuilds>,
     ) -> Result<Mended> {
-        let shop = shop_builds.filter(|sb| !sb.files.is_empty());
+        self.mend_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds })
+    }
+
+    pub fn mend_with(&self, picks: &[Pick], options: &ApplyOptions<'_>) -> Result<Mended> {
+        let shop = options.shop_builds.filter(|sb| !sb.files.is_empty());
         if picks.is_empty() && shop.is_none() {
             return Err(Error::Refused("there are no picks to put back".to_string()));
         }
@@ -191,7 +206,7 @@ impl Engine {
         if !status.undone_by_an_update() || in_use || status.steam_busy {
             return Ok(Mended::Later);
         }
-        match self.apply_for_with_options(picks, effects_for, archive, shop) {
+        match self.apply_with(picks, options) {
             Ok(applied) => Ok(Mended::Back(applied)),
             Err(Error::DotaRunning | Error::SteamBusy) => Ok(Mended::Later),
             Err(why) => self.restore().map(|restored| Mended::Normal { why, restored }),
@@ -208,15 +223,15 @@ impl Engine {
     }
 
     pub fn apply(&self, picks: &[Pick]) -> Result<Applied> {
-        self.apply_for(picks, &EffectsFor::Every)
+        self.apply_with(picks, &ApplyOptions { effects_for: EffectsFor::Every, ..ApplyOptions::default() })
     }
 
     pub fn apply_for(&self, picks: &[Pick], effects_for: &EffectsFor) -> Result<Applied> {
-        self.apply_for_with_archive(picks, effects_for, None)
+        self.apply_with(picks, &ApplyOptions { effects_for: effects_for.clone(), ..ApplyOptions::default() })
     }
 
     pub fn apply_for_with_archive(&self, picks: &[Pick], effects_for: &EffectsFor, open_archive: Option<&Archive>) -> Result<Applied> {
-        self.apply_for_with_options(picks, effects_for, open_archive, None)
+        self.apply_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive: open_archive, shop_builds: None })
     }
 
     pub fn apply_for_with_options(
@@ -226,6 +241,13 @@ impl Engine {
         open_archive: Option<&Archive>,
         shop_builds: Option<&ShopBuilds>,
     ) -> Result<Applied> {
+        self.apply_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive: open_archive, shop_builds })
+    }
+
+    pub fn apply_with(&self, picks: &[Pick], options: &ApplyOptions<'_>) -> Result<Applied> {
+        let effects_for = &options.effects_for;
+        let open_archive = options.archive;
+        let shop_builds = options.shop_builds;
         self.check_not_running()?;
         self.check_not_busy()?;
 
@@ -246,7 +268,7 @@ impl Engine {
             let vanilla = archive
                 .read(ITEMS_GAME)?
                 .ok_or_else(|| Error::format("the game's archive", format!("{ITEMS_GAME} is missing")))?;
-            let game = ItemsGame::parse(&vanilla)?;
+            let game = ItemsGame::parse_fast(&vanilla)?;
             let is_a_file = |pick: &Pick| trees::is_pick(pick) || map_effect::is_pick(pick);
             let for_items: Vec<Pick> = picks.iter().filter(|pick| !is_a_file(pick)).cloned().collect();
             let needs_hero_files = for_items.iter().any(|pick| {
@@ -256,10 +278,10 @@ impl Engine {
             });
             let hero_files = needs_hero_files.then(|| HeroFiles::read(archive));
             let live = |hero: &str, slot: &str| hero_files.as_ref().is_none_or(|files| files.has_slot(hero, slot));
-            let mut patched = apply::patch_for(&game, &vanilla, &for_items, &live, effects_for)?;
+            let mut prepared = apply::prepare_for(&game, &vanilla, &for_items, &live, effects_for)?;
 
-            let mut missing = missing_files(&self.dota, archive, &patched.changes);
-            let moved = moved_files(archive, &patched.changes)?;
+            let mut missing = missing_files(&self.dota, archive, &prepared.changes);
+            let moved = moved_files(archive, &prepared.changes)?;
             let is_there = |file: &String| moved.iter().any(|(path, _)| *path == format!("{}_c", resource::normal(file)));
             missing.models.retain(|file| !is_there(file));
             missing.others.retain(|file| !is_there(file));
@@ -267,36 +289,35 @@ impl Engine {
                 return Err(Error::MissingModels(missing.models));
             }
             let compiled = |model: &str| format!("{}_c", resource::normal(model));
-            let moved_data = |path: &str| moved.iter().find(|(known, _)| known == path).map(|(_, data)| data.clone());
-            let exists = |model: &str| archive.contains(&compiled(model)) || moved_data(&compiled(model)).is_some();
-            apply::place_models(&game, &mut patched, &exists)?;
+            let moved_bytes = |path: &str| moved.iter().find(|(known, _)| known == path).map(|(_, data)| data.as_slice());
+            let exists = |model: &str| {
+                let path = compiled(model);
+                archive.contains(&path) || moved_bytes(&path).is_some()
+            };
             let hero_cell: std::cell::OnceCell<HeroFiles> = std::cell::OnceCell::new();
             if let Some(files) = hero_files {
                 let _ = hero_cell.set(files);
             }
             let unit_cell: std::cell::OnceCell<UnitFiles> = std::cell::OnceCell::new();
-            let bodies_placed = bodies::place_all(
+            let bodies_placed = prepared.place_models_and_bodies(
                 &game,
-                &mut patched,
                 &|hero| hero_cell.get_or_init(|| HeroFiles::read(archive)).model(hero).map(str::to_string),
                 &|unit| unit_cell.get_or_init(|| UnitFiles::read(archive)).model(unit).map(str::to_string),
                 &exists,
             )?;
-            let after = ItemsGame::parse_fast(&patched.bytes)?;
+            let (patched, swaps) = prepared.finish(&game, &vanilla, true)?;
             let open = crate::vpk::OpenFiles::default();
             let mut placed_files: Vec<NewFile> = Vec::with_capacity(patched.placed.len() + bodies_placed.len());
             for placed in patched.placed.iter().chain(&bodies_placed) {
                 let from = compiled(&placed.model);
                 let data = match archive.read_keeping_open(&from, &open)? {
                     Some(data) => data,
-                    None => moved_data(&from).ok_or_else(|| Error::format("the game's archive", format!("{from} is missing")))?,
+                    None => moved_bytes(&from).map(<[u8]>::to_vec).ok_or_else(|| Error::format("the game's archive", format!("{from} is missing")))?,
                 };
                 placed_files.push((compiled(&placed.at), data));
             }
             bodies::break_reference_cycles(&mut placed_files, &mut |path| archive.read_keeping_open(path, &open))?;
-            let swaps = sounds::swaps(&game, &after);
-            drop(after);
-            let sound_files = if swaps.is_empty() { Vec::new() } else { sounds::Sounds::read_for_swaps(archive, &swaps)?.files_for(&swaps)?.files };
+            let sound_files = if swaps.is_empty() { Vec::new() } else { sounds::Sounds::read_for_swaps(archive, &swaps)?.into_files_for(&swaps)?.files };
             let mut emblem_files: Vec<NewFile> = Vec::new();
             for change in patched.changes.iter().filter(|change| change.hero.is_none() && change.slot == effects::EMBLEM_SLOT) {
                 for path in change.files.iter().map(|file| compiled(file)) {
@@ -346,7 +367,7 @@ impl Engine {
             pack_files.push(PackFile { path: ITEMS_GAME, data: bytes });
         }
         pack_files.extend(own_files.iter().map(|(path, data)| PackFile { path, data }));
-        vpk::validate(&pack_files)?;
+        let prepared_vpk = vpk::prepare(&pack_files)?;
 
         let files = self.read_game_files()?;
         if !files.branch_is_valves {
@@ -364,7 +385,7 @@ impl Engine {
         self.forget_applied()?;
         fsutil::create_dir_all(&self.dota.mod_dir())?;
         self.write_loose_shop_builds(shop)?;
-        let package_len = vpk::write_package(&self.dota.mod_package(), &pack_files)?;
+        let package_len = vpk::write_prepared(&self.dota.mod_package(), &prepared_vpk)?;
         fsutil::write_atomic(&self.dota.signatures(), new_signatures.as_bytes())?;
         fsutil::write_atomic(&self.dota.gameinfo_branch(), new_branch.as_bytes())?;
         self.save(&Saved {
@@ -381,17 +402,35 @@ impl Engine {
 
     fn write_loose_shop_builds(&self, shop: Option<&ShopBuilds>) -> Result<()> {
         let dir = self.dota.mod_itembuilds_dir();
-        fsutil::remove_dir_all_if_exists(&dir)?;
-        let Some(shop) = shop else { return Ok(()) };
-        fsutil::create_dir_all(&dir)?;
+        let staging = dir.with_file_name("itembuilds.dme-new");
+        let backup = dir.with_file_name("itembuilds.dme-old");
+        fsutil::remove_dir_all_if_exists(&staging)?;
+        fsutil::remove_dir_all_if_exists(&backup)?;
+        let Some(shop) = shop else {
+            fsutil::remove_dir_all_if_exists(&dir)?;
+            return Ok(());
+        };
+        fsutil::create_dir_all(&staging)?;
         for (rel_path, data) in &shop.files {
             if let Some(name) = rel_path.strip_prefix("itembuilds/")
                 && !name.is_empty()
                 && !name.contains(['/', '\\'])
             {
-                fsutil::write_atomic(&dir.join(name), data)?;
+                let path = staging.join(name);
+                std::fs::write(&path, data).map_err(|source| Error::io("writing", &path, source))?;
             }
         }
+        let had_old = dir.exists();
+        if had_old {
+            std::fs::rename(&dir, &backup).map_err(|source| Error::io("renaming", &dir, source))?;
+        }
+        if let Err(source) = std::fs::rename(&staging, &dir) {
+            if had_old {
+                let _ = std::fs::rename(&backup, &dir);
+            }
+            return Err(Error::io("renaming", &dir, source));
+        }
+        let _ = fsutil::remove_dir_all_if_exists(&backup);
         Ok(())
     }
 

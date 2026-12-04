@@ -2,7 +2,7 @@ use dme_core::apply::Pick;
 use dme_core::share::{self, LONGEST_NAME};
 use eframe::egui::{self, CornerRadius, RichText};
 
-use super::{App, Banner, TITLE, VERSION, primary};
+use super::{App, Banner, ShareCached, ShareState, ShareTaken, Sheet, TITLE, VERSION, primary};
 use crate::lang::{self, T};
 use crate::report;
 use crate::status::Tone;
@@ -39,16 +39,41 @@ const HELP: [(T, T); 18] = [
 const UPDATES_HELP: (T, T) = (T::HelpUpdates, T::HelpUpdatesText);
 
 impl App {
-    pub(super) fn help(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_sheet(&mut self, ctx: &egui::Context) {
+        match self.sheet.take() {
+            Some(Sheet::Help) => {
+                if !self.help(ctx) {
+                    self.sheet = Some(Sheet::Help);
+                }
+            }
+            Some(Sheet::Support) => {
+                if !self.support_sheet(ctx) {
+                    self.sheet = Some(Sheet::Support);
+                }
+            }
+            Some(Sheet::Settings { mut pool, mut to_pool }) => {
+                if !self.settings_sheet(ctx, &mut pool, &mut to_pool) {
+                    self.sheet = Some(Sheet::Settings { pool, to_pool });
+                }
+            }
+            Some(Sheet::Share(mut state)) => {
+                if !self.share_sheet(ctx, &mut state) {
+                    self.sheet = Some(Sheet::Share(state));
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn help(&mut self, ctx: &egui::Context) -> bool {
         let room = (ctx.content_rect().height() - 200.0).max(120.0);
         let updates = self.updater.is_some().then_some(UPDATES_HELP);
         let version = match self.updater.as_ref().and_then(Updater::trial_source) {
             Some(source) => tr!(VersionTrying, version = VERSION, source),
             None => tr!(VersionIs, version = VERSION),
         };
-        let shown = egui::Modal::new(egui::Id::unique("help")).frame(sheet()).show(ctx, |ui| {
-            ui.set_width(540.0);
-            ui.label(theme::title(tr!(GoodToKnow), 22.0));
+        let mut open_report = false;
+        let (_, closed) = modal_sheet(ctx, "help", 540.0, tr!(GoodToKnow), tr!(Close), true, |ui| {
             ui.add_space(8.0);
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
@@ -62,24 +87,22 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(dim(version.as_str()).small());
                     if ui.small_button(tr!(ReportProblem)).on_hover_text(tr!(ReportHint)).clicked() {
-                        self.open_page(&report::address("", None));
+                        open_report = true;
                     }
                 });
             });
             ui.add_space(6.0);
-            ui.vertical_centered(|ui| ui.add(primary(tr!(Close))).clicked()).inner
         });
-        if shown.inner || shown.should_close() {
-            self.help_open = false;
+        if open_report {
+            self.open_page(&report::address("", None));
         }
+        closed
     }
 
-    pub(super) fn support_sheet(&mut self, ctx: &egui::Context) {
+    fn support_sheet(&mut self, ctx: &egui::Context) -> bool {
         let room = (ctx.content_rect().height() - 200.0).max(160.0);
         let mut said = None;
-        let shown = egui::Modal::new(egui::Id::unique("support")).frame(sheet()).show(ctx, |ui| {
-            ui.set_width(500.0);
-            ui.label(theme::title(tr!(SupportTitle), 22.0));
+        let (_, closed) = modal_sheet(ctx, "support", 500.0, tr!(SupportTitle), tr!(Close), true, |ui| {
             ui.add_space(6.0);
             ui.label(dim(tr!(SupportWhy, app = TITLE)));
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -119,51 +142,40 @@ impl App {
                 }
             });
             ui.add_space(10.0);
-            ui.vertical_centered(|ui| ui.add(primary(tr!(Close))).clicked()).inner
         });
         if let Some(said) = said {
             self.banner = Some(Banner::new(Tone::Plain, said));
         }
-        if shown.inner || shown.should_close() {
-            self.support_open = false;
-        }
+        closed
     }
 
-    pub(super) fn settings_sheet(&mut self, ctx: &egui::Context) {
+    fn settings_sheet(&mut self, ctx: &egui::Context, pool_state: &mut views::settings::PoolState, to_pool: &mut bool) -> bool {
         let looks = self.updater.is_some();
         let mut auto_update = self.settings.auto_update;
-        let mut low_end = self.settings.low_end;
-        let mut shop_builds = self.settings.shop_builds;
-        let mut launch_map_dota = self.settings.launch_map_dota;
-        let mut launch_novid = self.settings.launch_novid;
-        let mut launch_high = self.settings.launch_high;
-        let mut no_glass = self.settings.no_glass;
-        let mut effects_for = None;
         let room = (ctx.content_rect().height() - 200.0).max(160.0);
         let dota = self.engine.as_ref().map(|engine| engine.dota.root().display().to_string());
         let kept = self.data_dir.display().to_string();
         let catalog = self.catalog.clone();
         let current = self.loadout.effects_for().clone();
         let offered = self.offered_languages();
-        let mut language = None;
-        let mut pool = None;
-        let to_pool = std::mem::take(&mut self.to_pool);
-        let shown = egui::Modal::new(egui::Id::unique("settings")).frame(sheet()).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.label(theme::title(tr!(SettingsTitle), 22.0));
+        let scroll_to_pool = std::mem::take(to_pool);
+        let (mut language, mut pool, mut effects_for) = (None, None, None);
+        let mut settings_changed = false;
+
+        let (_, closed) = modal_sheet(ctx, "settings", 560.0, tr!(SettingsTitle), tr!(Close), true, |ui| {
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
                 views::settings::heading(ui, tr!(Language));
                 language = views::settings::language(ui, &offered);
                 ui.label(dim(tr!(LanguageNote)).small());
 
-                if to_pool {
+                if scroll_to_pool {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
                 views::settings::heading(ui, tr!(PoolHeading));
                 ui.label(dim(tr!(PoolNote)));
                 ui.add_space(4.0);
-                pool = views::settings::hero_pool(ui, catalog.as_deref(), &mut self.pictures, &self.settings.draft_heroes, &mut self.pool);
+                pool = views::settings::hero_pool(ui, catalog.as_deref(), &mut self.pictures, &self.settings.draft_heroes, pool_state);
 
                 views::settings::heading(ui, tr!(EffectsHeading));
                 ui.label(dim(tr!(WhichHeroes)));
@@ -171,24 +183,18 @@ impl App {
                 ui.label(dim(tr!(EffectsForNote)).small());
 
                 views::settings::heading(ui, tr!(PlayHeading));
-                ui.checkbox(&mut shop_builds, RichText::new(tr!(ShopBuilds)).strong());
-                ui.label(dim(tr!(ShopBuildsHint)).small());
+                settings_changed |= checkbox_row(ui, &mut self.settings.shop_builds, tr!(ShopBuilds), tr!(ShopBuildsHint));
                 ui.add_space(6.0);
-                ui.checkbox(&mut launch_map_dota, RichText::new(tr!(LaunchMapDota)).strong());
-                ui.label(dim(tr!(LaunchMapDotaHint)).small());
+                settings_changed |= checkbox_row(ui, &mut self.settings.launch_map_dota, tr!(LaunchMapDota), tr!(LaunchMapDotaHint));
                 ui.add_space(4.0);
-                ui.checkbox(&mut launch_novid, RichText::new(tr!(LaunchNovid)).strong());
-                ui.label(dim(tr!(LaunchNovidHint)).small());
+                settings_changed |= checkbox_row(ui, &mut self.settings.launch_novid, tr!(LaunchNovid), tr!(LaunchNovidHint));
                 ui.add_space(4.0);
-                ui.checkbox(&mut launch_high, RichText::new(tr!(LaunchHigh)).strong());
-                ui.label(dim(tr!(LaunchHighHint)).small());
+                settings_changed |= checkbox_row(ui, &mut self.settings.launch_high, tr!(LaunchHigh), tr!(LaunchHighHint));
                 ui.add_space(6.0);
-                ui.checkbox(&mut low_end, RichText::new(tr!(LowEnd)).strong());
-                ui.label(dim(tr!(LowEndHint)).small());
+                settings_changed |= checkbox_row(ui, &mut self.settings.low_end, tr!(LowEnd), tr!(LowEndHint));
 
                 views::settings::heading(ui, tr!(WindowHeading));
-                ui.checkbox(&mut no_glass, RichText::new(tr!(PlainWindow)).strong());
-                ui.label(dim(tr!(PlainWindowHint)).small());
+                settings_changed |= checkbox_row(ui, &mut self.settings.no_glass, tr!(PlainWindow), tr!(PlainWindowHint));
 
                 views::settings::heading(ui, tr!(UpdatesHeading));
                 ui.add_enabled(looks, egui::Checkbox::new(&mut auto_update, RichText::new(tr!(AutoUpdate)).strong()));
@@ -204,59 +210,41 @@ impl App {
                 ui.label(dim(tr!(AboutText, app = TITLE, version = VERSION)).small());
             });
             ui.add_space(10.0);
-            ui.vertical_centered(|ui| ui.add(primary(tr!(Close))).clicked()).inner
         });
+
         if let Some(language) = language {
             self.use_language(ctx, language);
         }
         if let Some(pool) = pool {
             self.settings.draft_heroes = pool;
-            self.save_settings();
+            settings_changed = true;
         }
         if let Some(effects_for) = effects_for {
             self.loadout.set_effects_for(effects_for);
             self.saved.set_effects_for(self.loadout.effects_for().clone());
             self.save_picks();
         }
-        if low_end != self.settings.low_end
-            || shop_builds != self.settings.shop_builds
-            || launch_map_dota != self.settings.launch_map_dota
-            || launch_novid != self.settings.launch_novid
-            || launch_high != self.settings.launch_high
-        {
-            self.settings.low_end = low_end;
-            self.settings.shop_builds = shop_builds;
-            self.settings.launch_map_dota = launch_map_dota;
-            self.settings.launch_novid = launch_novid;
-            self.settings.launch_high = launch_high;
-            self.save_settings();
-        }
-        if no_glass != self.settings.no_glass {
-            self.settings.no_glass = no_glass;
-            self.save_settings();
-        }
         if auto_update != self.settings.auto_update {
             self.settings.auto_update = auto_update;
-            self.save_settings();
+            settings_changed = true;
             if auto_update && self.updater.as_ref().is_some_and(|updater| updater.offer().is_some()) {
                 self.update(ctx);
             }
         }
-        let escaped = self.pool.choosing.is_some() && ctx.input(|input| input.key_pressed(egui::Key::Escape));
-        if escaped {
-            self.pool.close();
-        } else if shown.inner || shown.should_close() {
-            self.settings_open = false;
-            self.pool = Default::default();
+        if settings_changed {
+            self.save_settings();
         }
+        if pool_state.choosing.is_some() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            pool_state.close();
+            return false;
+        }
+        closed
     }
 
     pub(super) fn whats_new_sheet(&mut self, ctx: &egui::Context) {
         let Some(news) = self.whats_new.clone() else { return };
         let room = (ctx.content_rect().height() - 220.0).max(140.0);
-        let shown = egui::Modal::new(egui::Id::unique("whats new")).frame(sheet()).show(ctx, |ui| {
-            ui.set_width(500.0);
-            ui.label(theme::title(tr!(UpdatedTo, version = VERSION), 22.0));
+        let (_, closed) = modal_sheet(ctx, "whats new", 500.0, &tr!(UpdatedTo, version = VERSION), tr!(GotIt), true, |ui| {
             ui.add_space(4.0);
             ui.label(dim(tr!(WhatsNew)));
             ui.add_space(10.0);
@@ -278,83 +266,80 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            ui.vertical_centered(|ui| ui.add(primary(tr!(GotIt))).clicked()).inner
         });
-        if shown.inner || shown.should_close() {
+        if closed {
             self.whats_new = None;
             self.settings.seen_version = Some(VERSION.to_string());
             self.save_settings();
         }
     }
 
-    pub(super) fn share_sheet(&mut self, ctx: &egui::Context) {
-        let Some(catalog) = self.catalog.clone() else { return };
-        let read = (!self.share_text.trim().is_empty()).then(|| share::read(&self.share_text));
-        let taken = read.as_ref().and_then(|read| read.as_ref().ok()).map(|shared| {
-            let settled: Vec<Pick> = shared.picks.iter().filter_map(|pick| catalog.settled(pick)).collect();
-            let left_out = shared.picks.len() - settled.len();
-            (shared.name.clone(), settled, left_out)
-        });
+    fn share_sheet(&mut self, ctx: &egui::Context, state: &mut ShareState) -> bool {
+        let Some(catalog) = self.catalog.clone() else { return true };
+        if state.text.trim().is_empty() {
+            state.cached = None;
+        } else if state.cached.as_ref().is_none_or(|cached| cached.text != state.text) {
+            let result = share::read(&state.text).map(|shared| {
+                let settled: Vec<Pick> = shared.picks.iter().filter_map(|pick| catalog.settled(pick)).collect();
+                let left_out = shared.picks.len() - settled.len();
+                ShareTaken { name: shared.name, picks: settled, left_out }
+            });
+            state.cached = Some(ShareCached { text: state.text.clone(), result });
+        }
         let (mut use_them, mut keep) = (false, false);
-        let shown = egui::Modal::new(egui::Id::unique("share")).frame(sheet()).show(ctx, |ui| {
-            ui.set_width(520.0);
-            ui.label(theme::title(tr!(UseCodeTitle), 22.0));
+        let (_, closed) = modal_sheet(ctx, "share", 520.0, tr!(UseCodeTitle), tr!(Close), true, |ui| {
             ui.add_space(4.0);
             ui.label(dim(tr!(PasteCode, prefix = share::PREFIX)));
             ui.add_space(8.0);
             let hint = format!("{}…", share::PREFIX);
-            let typed = ui.add(egui::TextEdit::multiline(&mut self.share_text).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY));
-            if self.share_text.is_empty() && !typed.has_focus() {
+            let typed = ui.add(egui::TextEdit::multiline(&mut state.text).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY));
+            if std::mem::take(&mut state.just_opened) {
                 typed.request_focus();
             }
             ui.add_space(8.0);
-            match (&read, &taken) {
-                (Some(Err(why)), _) => {
+            match state.cached.as_ref().map(|c| &c.result) {
+                Some(Err(why)) => {
                     ui.label(RichText::new(lang::words::not_a_code(*why)).color(theme::warn()));
                 }
-                (_, Some((name, picks, left_out))) => {
-                    if let Some(name) = name {
+                Some(Ok(taken)) => {
+                    if let Some(name) = &taken.name {
                         ui.label(RichText::new(format!("\"{name}\"")).strong());
                     }
-                    ui.label(code_in_words(picks, *left_out, |hero| catalog.hero(hero).map(|hero| hero.name.clone())));
-                    if !picks.is_empty() {
+                    ui.label(code_in_words(&taken.picks, taken.left_out, |hero| catalog.hero(hero).map(|hero| hero.name.clone())));
+                    if !taken.picks.is_empty() {
                         ui.add_space(8.0);
                         use_them = ui.add(primary(tr!(UseThese))).on_hover_text(tr!(UseTheseHint)).clicked();
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            let hint = name.clone().unwrap_or_else(|| tr!(PresetNameHint).to_string());
-                            let typed = ui.add(egui::TextEdit::singleline(&mut self.share_name).hint_text(hint).char_limit(LONGEST_NAME).desired_width(220.0));
+                            let hint = taken.name.clone().unwrap_or_else(|| tr!(PresetNameHint).to_string());
+                            let typed = ui.add(egui::TextEdit::singleline(&mut state.name).hint_text(hint).char_limit(LONGEST_NAME).desired_width(220.0));
                             let entered = typed.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                            let named = !self.share_name.trim().is_empty() || name.is_some();
+                            let named = !state.name.trim().is_empty() || taken.name.is_some();
                             let button = ui.add_enabled(named, egui::Button::new(tr!(SaveAsPreset)));
                             keep = named && (entered || button.on_hover_text(tr!(KeepCodeHint)).clicked());
                         });
                     }
                 }
-                _ => {}
+                None => {}
             }
             ui.add_space(10.0);
-            ui.vertical_centered(|ui| ui.add(primary(tr!(Close))).clicked()).inner
         });
-        if let Some((name, picks, left_out)) = taken.filter(|_| use_them || keep) {
+        if (use_them || keep)
+            && let Some(Ok(taken)) = state.cached.as_ref().map(|c| &c.result).cloned()
+        {
             if use_them {
-                self.take_in(&catalog, &picks, left_out);
+                self.take_in(&catalog, &taken.picks, taken.left_out);
             } else {
-                let typed = self.share_name.trim().to_string();
-                self.keep_code(if typed.is_empty() { name.as_deref().unwrap_or_default() } else { &typed }, &picks);
+                let typed = state.name.trim().to_string();
+                self.keep_code(if typed.is_empty() { taken.name.as_deref().unwrap_or_default() } else { &typed }, &taken.picks);
             }
-            self.share_text.clear();
-            self.share_name.clear();
-            self.share_open = false;
-        } else if shown.inner || shown.should_close() {
-            self.share_open = false;
+            return true;
         }
+        closed
     }
 
     pub(super) fn tour(&mut self, ctx: &egui::Context) {
-        let shown = egui::Modal::new(egui::Id::unique("tour")).frame(sheet()).show(ctx, |ui| {
-            ui.set_width(480.0);
-            ui.label(theme::title(tr!(HowItWorks), 22.0));
+        let (_, closed) = modal_sheet(ctx, "tour", 480.0, tr!(HowItWorks), tr!(GotIt), true, |ui| {
             ui.add_space(8.0);
             for (heading, sentence) in TOUR {
                 ui.label(RichText::new(lang::t(heading)).strong().color(theme::accent_text()));
@@ -362,32 +347,55 @@ impl App {
                 ui.add_space(8.0);
             }
             ui.add_space(4.0);
-            ui.vertical_centered(|ui| ui.add(primary(tr!(GotIt))).clicked()).inner
         });
-        if shown.inner || shown.should_close() {
+        if closed {
             self.settings.tour_seen = true;
             self.save_settings();
         }
     }
 
     pub(super) fn notice(&mut self, ctx: &egui::Context) {
-        let mut accepted = false;
-        egui::Modal::new(egui::Id::unique("notice")).frame(sheet()).show(ctx, |ui| {
-            ui.set_width(480.0);
-            ui.label(theme::title(tr!(BeforeYouStart), 22.0));
+        let (_, accepted) = modal_sheet(ctx, "notice", 480.0, tr!(BeforeYouStart), tr!(IUnderstand), false, |ui| {
             ui.add_space(8.0);
             for paragraph in NOTICE {
                 ui.label(lang::t(paragraph));
                 ui.add_space(6.0);
             }
             ui.add_space(6.0);
-            ui.vertical_centered(|ui| accepted = ui.add(primary(tr!(IUnderstand))).clicked());
         });
         if accepted {
             self.settings.notice_accepted = true;
             self.save_settings();
         }
     }
+}
+
+fn modal_sheet<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    title: &str,
+    button: &str,
+    dismissible: bool,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, bool) {
+    let shown = egui::Modal::new(egui::Id::unique(id)).frame(sheet()).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.label(theme::title(title, 22.0));
+        let out = body(ui);
+        let clicked = ui.vertical_centered(|ui| ui.add(primary(button)).clicked()).inner;
+        (out, clicked)
+    });
+    let should_close = dismissible && shown.should_close();
+    let (out, clicked) = shown.inner;
+    (out, clicked || should_close)
+}
+
+fn checkbox_row(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: &str) -> bool {
+    let before = *value;
+    ui.checkbox(value, RichText::new(label).strong());
+    ui.label(dim(hint).small());
+    *value != before
 }
 
 fn coin_words(coin: &str) -> String {
@@ -460,5 +468,23 @@ mod tests {
         assert_eq!(code_in_words(&picks[..2], 1, name_of), "It has 2 picks: Axe (1) and the world (1). One more item in it is not in your game, and is left out.");
         assert_eq!(code_in_words(&[], 3, name_of), "Nothing in this code is in your game.");
         assert_eq!(code_in_words(&[], 0, name_of), "This code has no picks.");
+    }
+
+    #[test]
+    fn opening_share_sheet_starts_fresh_with_focus_requested_once() {
+        let mut sheet = Some(Sheet::share());
+        if let Some(Sheet::Share(state)) = &mut sheet {
+            assert!(state.just_opened);
+            assert!(state.text.is_empty() && state.name.is_empty() && state.cached.is_none());
+            state.text = "DME1:test".to_string();
+            assert!(std::mem::take(&mut state.just_opened));
+            assert!(!state.just_opened);
+        } else {
+            panic!("expected Share sheet");
+        }
+        sheet = Some(Sheet::Help);
+        assert!(matches!(sheet, Some(Sheet::Help)));
+        sheet = None;
+        assert!(sheet.is_none());
     }
 }

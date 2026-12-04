@@ -262,7 +262,7 @@ fn find_block_end(src: &[u8], mut pos: usize, end: usize) -> Option<usize> {
     let mut depth = 1usize;
     while pos < end {
         let i = pos + memchr3(b'"', b'{', b'}', &src[pos..end])?;
-        if let Some(comment) = find_comment(&src[pos..i]) {
+        if let Some(comment) = find_comment(src, pos, i) {
             let line = pos + comment;
             pos = line + memchr(b'\n', &src[line..end])? + 1;
             continue;
@@ -285,12 +285,16 @@ fn find_block_end(src: &[u8], mut pos: usize, end: usize) -> Option<usize> {
     None
 }
 
-fn find_comment(region: &[u8]) -> Option<usize> {
+fn find_comment(src: &[u8], start: usize, end: usize) -> Option<usize> {
+    let region = &src[start..end];
     let mut from = 0;
     while let Some(i) = memchr(b'/', &region[from..]) {
         let at = from + i;
         if region.get(at + 1) == Some(&b'/') {
-            return Some(at);
+            let abs = start + at;
+            if abs == 0 || matches!(src[abs - 1], 0..=b' ' | b'{' | b'}' | b'"') {
+                return Some(at);
+            }
         }
         from = at + 1;
     }
@@ -396,5 +400,14 @@ mod tests {
         assert_eq!(unescape(b"C:\\\\Program Files\\\\Steam"), "C:\\Program Files\\Steam");
         assert_eq!(unescape(b"say \\\"hi\\\"\\n"), "say \"hi\"\n");
         assert_eq!(unescape(b"plain"), "plain");
+    }
+
+    #[test]
+    fn slashes_inside_bare_tokens_do_not_hide_closing_braces() {
+        let src = b"\"root\" { \"a\" { url http://example.com/path } \"b\" \"ok\" }";
+        validate(src, "test").unwrap();
+        let root = Block::document(src).block("root").unwrap();
+        assert_eq!(root.block("a").unwrap().str("url").unwrap(), b"http://example.com/path");
+        assert_eq!(root.str("b").unwrap(), b"ok");
     }
 }

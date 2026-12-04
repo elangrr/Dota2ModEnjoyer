@@ -167,6 +167,7 @@ fn main() -> Result<()> {
 }
 
 struct GameData {
+    archive: Archive,
     items_game: Vec<u8>,
     names: Names,
     heroes: HeroFiles,
@@ -178,7 +179,9 @@ impl GameData {
         let items_game = archive
             .read(ITEMS_GAME)?
             .with_context(|| format!("{ITEMS_GAME} is not in the game's archive"))?;
-        Ok(GameData { items_game, names: catalog::read_names(&archive, "english"), heroes: HeroFiles::read(&archive) })
+        let names = catalog::read_names(&archive, "english");
+        let heroes = HeroFiles::read(&archive);
+        Ok(GameData { archive, items_game, names, heroes })
     }
 
     fn ability_name(&self, hero: &str, slot: &str) -> Option<&str> {
@@ -567,7 +570,7 @@ fn apply(engine: &Engine, wanted: &[String]) -> Result<()> {
     let mut saved = Loadout::from_picks(picks.clone());
     let picks = saved.picks().to_vec();
     let effects_for = engine.loadout().effects_for().clone();
-    let applied = engine.apply_for(&picks, &effects_for)?;
+    let applied = engine.apply_for_with_archive(&picks, &effects_for, Some(&data.archive))?;
     saved.set_effects_for(effects_for);
     saved.save(&engine.loadout_file())?;
 

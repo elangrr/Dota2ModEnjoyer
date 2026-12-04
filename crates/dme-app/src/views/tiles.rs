@@ -70,6 +70,7 @@ pub struct Detail<'a> {
     pub rarity: Option<(&'a str, Color32)>,
     pub looks: Vec<(&'a str, Option<&'a str>)>,
     pub facts: Vec<String>,
+    pub warning: Option<String>,
 }
 
 const LARGER: f32 = 2.0;
@@ -79,6 +80,37 @@ pub fn tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>) -
     if look.name_over {
         return card(ui, pictures, look, tile);
     }
+    let (response, name_cut_short) = draw_tile(ui, pictures, look, tile, false);
+    if let Some(detail) = tile.detail {
+        return response.on_hover_ui(|ui| larger_look(ui, pictures, look, tile, detail));
+    }
+    match (tile.warning, name_cut_short) {
+        (Some(warning), true) => response.on_hover_text(format!("{}\n\n{warning}", tile.name)),
+        (Some(warning), false) => response.on_hover_text(warning),
+        (None, true) => response.on_hover_text(tile.name),
+        (None, false) => response,
+    }
+}
+
+pub fn tile_with<'a>(
+    ui: &mut Ui,
+    pictures: &mut Pictures,
+    look: Look,
+    tile: &Tile<'a>,
+    has_warning: bool,
+    detail: impl FnOnce() -> Detail<'a>,
+) -> Response {
+    if look.name_over {
+        return card(ui, pictures, look, tile);
+    }
+    let (response, _) = draw_tile(ui, pictures, look, tile, has_warning);
+    response.on_hover_ui(|ui| {
+        let detail = detail();
+        larger_look(ui, pictures, look, tile, &detail);
+    })
+}
+
+fn draw_tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>, has_warning: bool) -> (Response, bool) {
     let (rect, response) = ui.allocate_exact_size(look.size(), Sense::click());
     let mut name_cut_short = false;
     if ui.is_rect_visible(rect) {
@@ -96,7 +128,7 @@ pub fn tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>) -
         if let Some(color) = tile.band {
             rarity_band(&painter, well, color, 5);
         }
-        if tile.warning.is_some() {
+        if has_warning || tile.warning.is_some() {
             warning_mark(&painter, pos2(well.left() + 13.0, well.top() + 13.0));
         }
         if let Some(color) = tile.mark {
@@ -130,16 +162,7 @@ pub fn tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>) -
             painter.rect_stroke(rect, CornerRadius::same(theme::ROUND), Stroke::new(2.0, theme::accent()), StrokeKind::Inside);
         }
     }
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    if let Some(detail) = tile.detail {
-        return response.on_hover_ui(|ui| larger_look(ui, pictures, look, tile, detail));
-    }
-    match (tile.warning, name_cut_short) {
-        (Some(warning), true) => response.on_hover_text(format!("{}\n\n{warning}", tile.name)),
-        (Some(warning), false) => response.on_hover_text(warning),
-        (None, true) => response.on_hover_text(tile.name),
-        (None, false) => response,
-    }
+    (response.on_hover_cursor(CursorIcon::PointingHand), name_cut_short)
 }
 
 pub fn fill_with(painter: &egui::Painter, pictures: &mut Pictures, picture: Option<&str>, room: Rect, round: u8, closer: f32) {
@@ -236,7 +259,7 @@ fn larger_look(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>
             }
         });
     }
-    if let Some(warning) = tile.warning {
+    if let Some(warning) = detail.warning.as_deref().or(tile.warning) {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(warning).size(theme::SMALL).color(theme::warn()));
     }

@@ -233,24 +233,10 @@ pub fn hero_pool(ui: &mut Ui, catalog: Option<&Catalog>, pictures: &mut Pictures
     }
     let wanted = state.search.trim().to_lowercase();
     let found: Vec<&Hero> = super::heroes::found(catalog.all_heroes(), &wanted).into_iter().filter(|hero| !pool.contains(&hero.id)).collect();
-    let mut chosen = None;
-    if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-        chosen = found.first().map(|hero| hero.id.clone());
-    }
     if found.is_empty() {
         ui.label(dim(tr!(NoHeroNamed)).small());
     }
-    egui::ScrollArea::vertical().id_salt("pool heroes").max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-            for hero in &found {
-                if super::draft::chip(ui, pictures, hero.picture.as_deref(), &hero.name, false).on_hover_text(tr!(PoolPutHint)).clicked() {
-                    chosen = Some(hero.id.clone());
-                }
-            }
-        });
-    });
-    if let Some(hero) = chosen {
+    if let Some(hero) = super::widgets::hero_search_chips(ui, "pool heroes", 170.0, pictures, &found, tr!(PoolPutHint)) {
         changed = Some(state.put(pool, place, &hero));
     }
     changed

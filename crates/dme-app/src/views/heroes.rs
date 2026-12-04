@@ -139,7 +139,6 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pi
         heading(ui, tr!(ItemsAndSets));
         tiles::flow(ui, found.hits.len(), FOUND_LOOK, |ui, index, look| {
             let hit = &found.hits[index];
-            let detail = Detail { rarity: rarity::named(&catalog.rarities, hit.rarity), looks: Vec::new(), facts: vec![hit.place.clone()] };
             let tile = Tile {
                 picture: hit.picture.as_deref(),
                 name: &hit.name,
@@ -148,11 +147,17 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pi
                 band: rarity::color(&catalog.rarities, hit.rarity),
                 picked: false,
                 faint: false,
-                warning: hit.warning.as_deref(),
-                detail: Some(&detail),
+                warning: None,
+                detail: None,
                 mark: None,
             };
-            if tiles::tile(ui, pictures, look, &tile).clicked() {
+            let response = tiles::tile_with(ui, pictures, look, &tile, hit.warning.is_some(), || Detail {
+                rarity: rarity::named(&catalog.rarities, hit.rarity),
+                looks: Vec::new(),
+                facts: vec![hit.place.clone()],
+                warning: hit.warning.clone(),
+            });
+            if response.clicked() {
                 clicked = Some(open_hit(hit));
             }
         });

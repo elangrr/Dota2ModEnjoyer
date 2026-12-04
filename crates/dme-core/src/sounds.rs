@@ -80,42 +80,40 @@ impl Sounds {
         if swaps.is_empty() {
             return Ok(Sounds { files: Vec::new(), events: HashMap::new() });
         }
-        let paths = archive.paths_in_dir(FOLDER, Some("vsndevts_c"));
         let mut wanted_tokens: Vec<String> = Vec::new();
-        let mut all_prefixed = true;
         for swap in swaps {
-            if let Some(rest) = swap.from.get(5..).filter(|_| swap.from.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("hero_")))
-                && let Some(token) = rest.split('.').next().filter(|t| !t.is_empty())
-            {
-                let token = token.to_ascii_lowercase();
-                if !wanted_tokens.contains(&token) {
-                    wanted_tokens.push(token);
+            let trimmed = swap
+                .from
+                .get(5..)
+                .filter(|_| swap.from.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("hero_")))
+                .unwrap_or(&swap.from);
+            if let Some(token) = trimmed.split('.').next().filter(|t| !t.is_empty()) {
+                let norm = normalize_hero_token(token);
+                if !norm.is_empty() && !wanted_tokens.contains(&norm) {
+                    wanted_tokens.push(norm);
                 }
-            } else {
-                all_prefixed = false;
-                break;
             }
         }
-        if !all_prefixed {
-            return Sounds::read(archive);
+        if wanted_tokens.is_empty() {
+            return Ok(Sounds { files: Vec::new(), events: HashMap::new() });
         }
 
-        let matches_token = |path: &str| {
-            let file = path.rsplit('/').next().unwrap_or(path);
-            let stem = file.strip_suffix(".vsndevts_c").unwrap_or(file);
-            let hero_part = stem.strip_prefix("game_sounds_").unwrap_or(stem);
-            wanted_tokens.iter().any(|tok| hero_part.eq_ignore_ascii_case(tok))
-        };
-        let (priority, rest): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| matches_token(p));
-        let open = crate::vpk::OpenFiles::default();
-        let mut files = read_sound_files(archive, &open, &priority)?;
-        let sounds = Sounds::from_files(files);
-        let all_resolved = swaps.iter().all(|s| sounds.event(&s.from).is_some() && sounds.event(&s.to).is_some());
-        if all_resolved || rest.is_empty() {
-            return Ok(sounds);
+        let paths = archive.paths_in_dir(FOLDER, Some("vsndevts_c"));
+        let selected: Vec<String> = paths
+            .into_iter()
+            .filter(|path| {
+                let file = path.rsplit('/').next().unwrap_or(path);
+                let stem = file.strip_suffix(".vsndevts_c").unwrap_or(file);
+                let hero_part = stem.strip_prefix("game_sounds_").unwrap_or(stem);
+                let norm = normalize_hero_token(hero_part);
+                wanted_tokens.iter().any(|tok| tok == &norm)
+            })
+            .collect();
+        if selected.is_empty() {
+            return Ok(Sounds { files: Vec::new(), events: HashMap::new() });
         }
-        files = sounds.files;
-        files.extend(read_sound_files(archive, &open, &rest)?);
+        let open = crate::vpk::OpenFiles::default();
+        let files = read_sound_files(archive, &open, &selected)?;
         Ok(Sounds::from_files(files))
     }
 
@@ -169,7 +167,7 @@ impl Sounds {
         false
     }
 
-    pub fn files_for(&self, swaps: &[Swap]) -> Result<Made> {
+    fn plan_edits(&self, swaps: &[Swap]) -> (Made, PlannedEdits) {
         let mut made = Made::default();
         let mut edits: Vec<(usize, Vec<(usize, Value)>)> = Vec::new();
         for swap in swaps {
@@ -200,6 +198,11 @@ impl Sounds {
             }
             made.done.push(swap.clone());
         }
+        (made, edits)
+    }
+
+    pub fn files_for(&self, swaps: &[Swap]) -> Result<Made> {
+        let (mut made, edits) = self.plan_edits(swaps);
         for (file, places) in edits {
             let sound_file = &self.files[file];
             let mut values = sound_file.values.clone();
@@ -211,6 +214,26 @@ impl Sounds {
         }
         Ok(made)
     }
+
+    pub fn into_files_for(mut self, swaps: &[Swap]) -> Result<Made> {
+        let (mut made, edits) = self.plan_edits(swaps);
+        for (file, places) in edits {
+            let sound_file = &mut self.files[file];
+            let mut values = std::mem::take(&mut sound_file.values);
+            for (place, value) in places {
+                values[place].1 = value;
+            }
+            let bytes = Compiled::parse(&sound_file.bytes)?.with_values(&Value::Object(values))?;
+            made.files.push((std::mem::take(&mut sound_file.path), bytes));
+        }
+        Ok(made)
+    }
+}
+
+type PlannedEdits = Vec<(usize, Vec<(usize, Value)>)>;
+
+fn normalize_hero_token(token: &str) -> String {
+    token.bytes().filter(|&b| b != b'_').map(|b| b.to_ascii_lowercase() as char).collect()
 }
 
 fn read_sound_files(archive: &Archive, open: &crate::vpk::OpenFiles, paths: &[String]) -> Result<Vec<SoundFile>> {

@@ -286,3 +286,68 @@ fn break_reference_cycles_redirects_direct_and_indirect_kv3_v5_and_v3_models() {
         assert_eq!(doc.root.get("m_refAnimIncludeModels"), Some(&Value::String(Some(creep_alias.clone()))));
     }
 }
+
+#[test]
+fn break_reference_cycles_breaks_two_hop_indirect_cycle_through_vanilla_copy() {
+    use crate::kv3::{self, Value};
+
+    let target_a = "models/heroes/tiny/tiny_01/tiny_01.vmdl";
+    let target_b = "models/heroes/tiny/tiny_02/tiny_02.vmdl";
+    let mut template = vec![5, b'3', b'V', b'K'];
+    template.resize(20 + 25 * 4, 0);
+
+    let vmdl_pointing_to = |ref_path: &str| {
+        let data = kv3::write(
+            &Value::Object(vec![("m_refAnimIncludeModels".to_string(), Value::String(Some(ref_path.to_string())))]),
+            &template,
+        )
+        .unwrap();
+        fake_vmdl(&[ref_path], &data)
+    };
+
+    let cosmetic_a = vmdl_pointing_to(target_b);
+    let cosmetic_b = fake_vmdl(&[], &template);
+    let vanilla_a = fake_vmdl(&[], &template);
+    let vanilla_b = vmdl_pointing_to(target_a);
+
+    let mut placed_files = vec![(format!("{target_a}_c"), cosmetic_a), (format!("{target_b}_c"), cosmetic_b)];
+    let redirected = break_reference_cycles(&mut placed_files, &mut |path| {
+        if path == format!("{target_a}_c") {
+            Ok(Some(vanilla_a.clone()))
+        } else if path == format!("{target_b}_c") {
+            Ok(Some(vanilla_b.clone()))
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap();
+
+    assert_eq!(redirected, 2, "both cosmetic A and vanilla copy B must be redirected");
+    let alias_a = alias_path(target_a).unwrap();
+    let alias_b = alias_path(target_b).unwrap();
+
+    assert_eq!(resource::references(&placed_files[0].1).unwrap(), vec![alias_b.clone()]);
+    let copy_b = placed_files.iter().find(|(p, _)| p == &format!("{alias_b}_c")).map(|(_, d)| d).unwrap();
+    assert_eq!(resource::references(copy_b).unwrap(), vec![alias_a.clone()]);
+    let copy_b_val = kv3::Compiled::parse(copy_b).unwrap().values().unwrap();
+    assert_eq!(copy_b_val.get("m_refAnimIncludeModels"), Some(&Value::String(Some(alias_a.clone()))));
+    assert!(placed_files.iter().any(|(p, _)| p == &format!("{alias_a}_c")));
+}
+
+#[test]
+fn place_all_strips_missing_modifier_even_when_target_already_claimed() {
+    let before = "\"items_game\"\n{\n\"player_loadout_slots\" { \"0\" \"ward\" }\n\"prefabs\" { \"ward\" { \"item_slot\" \"ward\" \"baseitem\" \"1\" } }\n\"items\"\n{\n\"596\"\n{\n\"name\" \"Default Ward\"\n\"prefab\" \"ward\"\n\"visuals\" {}\n}\n}\n}\n";
+    let after = "\"items_game\"\n{\n\"player_loadout_slots\" { \"0\" \"ward\" }\n\"prefabs\" { \"ward\" { \"item_slot\" \"ward\" \"baseitem\" \"1\" } }\n\"items\"\n{\n\"596\"\n{\n\"name\" \"Default Ward\"\n\"prefab\" \"ward\"\n\"visuals\"\n{\n\"asset_modifier0\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_observer_wards\" \"modifier\" \"models/items/wards/obs_a.vmdl\" }\n\"asset_modifier1\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_sentry_wards\" \"modifier\" \"models/items/wards/missing_sentry.vmdl\" }\n}\n}\n}\n}\n";
+    let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
+    let mut patched = Patched { bytes: after.as_bytes().to_vec(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let unit_model = |unit: &str| match unit {
+        "npc_dota_observer_wards" | "npc_dota_sentry_wards" => Some("models/props_gameplay/default_ward.vmdl".to_string()),
+        _ => None,
+    };
+    let placed = place_all(&before_game, &mut patched, &hero_model, &unit_model, &|m| !m.contains("missing")).unwrap();
+    assert_eq!(placed.len(), 1);
+    let rewritten = ItemsGame::parse(&patched.bytes).unwrap();
+    let ward_mods = rewritten.item("596").unwrap().visuals_of_type("entity_model", true);
+    assert_eq!(ward_mods.len(), 1, "missing modifier must be stripped instead of masked by claimed target");
+    assert_eq!(ward_mods[0].str("asset").unwrap(), b"npc_dota_observer_wards");
+}

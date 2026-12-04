@@ -17,7 +17,8 @@ buy, such as the Bottle that nearly every pro mid buys. And from OpenDota's pro 
 newest patch alone: which neutral items, trinkets and enhancements, pros take in each tier.
 
     python publish/make_numbers.py <folder to write the two files in>
-    python publish/make_numbers.py --check        # tries the sums below on made-up numbers
+    python publish/make_numbers.py --verify <folder>  # checks draft.json and builds.json in a folder
+    python publish/make_numbers.py --check            # tries the sums below on made-up numbers
 
 The numbers are STRATZ's (https://stratz.com), asked for through its API with a token that a
 Steam login there gives. The token is read from the environment variable STRATZ_TOKEN or, where
@@ -39,10 +40,13 @@ then made for that many heroes only.
 
 import collections
 import datetime
+import email.utils
+import http.client
 import json
 import math
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -192,6 +196,62 @@ def token():
         sys.exit("No STRATZ token: set STRATZ_TOKEN, or put the token in " + path)
 
 
+# HTTP status codes considered transient and safe to retry with backoff.
+def is_transient_http(code):
+    return code in (500, 502, 503, 504) or 520 <= code <= 529
+
+
+def retry_after_seconds(value, default=20.0, now=None):
+    """Parses an HTTP Retry-After header (numeric seconds or RFC 9110 HTTP-date) into a
+    bounded wait duration in seconds, falling back to `default` when missing or invalid."""
+    if value is None:
+        return default
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return default
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        now_dt = datetime.datetime.fromtimestamp(now if now is not None else time.time(), tz=datetime.timezone.utc)
+        seconds = (when - now_dt).total_seconds()
+    if not math.isfinite(seconds):
+        return default
+    return max(1.0, min(300.0, seconds))
+
+
+def fetch_json(url, timeout, what, tries=3):
+    """Fetches JSON from `url` with retries and exponential backoff on transient HTTP,
+    network, or JSON errors. Returns None and prints a short note on failure."""
+    headers = {"User-Agent": "make-numbers/1.0"}
+    last_error = None
+    for attempt in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as answer:
+                return json.load(answer)
+        except urllib.error.HTTPError as error:
+            last_error = f"{error.code} {error.reason}"
+            if (error.code == 429 or is_transient_http(error.code)) and attempt + 1 < tries:
+                wait = retry_after_seconds(error.headers.get("Retry-After"), default=5.0 * (2 ** attempt)) if error.code == 429 else 5.0 * (2 ** attempt)
+                time.sleep(wait)
+                continue
+            break
+        except (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ConnectionResetError, json.JSONDecodeError, ValueError) as error:
+            last_error = error
+            if attempt + 1 < tries:
+                time.sleep(5.0 * (2 ** attempt))
+                continue
+            break
+    print(f"  {what} could not be asked ({last_error})")
+    return None
+
+
 class Asker:
     """Asks STRATZ, and counts the questions."""
 
@@ -212,14 +272,17 @@ class Asker:
                 with urllib.request.urlopen(urllib.request.Request(API, data=body, headers=headers), timeout=120) as answer:
                     said = json.load(answer)
             except urllib.error.HTTPError as error:
-                # Too many questions at once: wait for as long as STRATZ says, and ask again.
+                # Too many questions at once or transient server error: wait and ask again.
                 if error.code == 429 and attempt < 3:
-                    time.sleep(float(error.headers.get("Retry-After") or 20))
+                    time.sleep(retry_after_seconds(error.headers.get("Retry-After"), default=20.0))
+                    continue
+                if is_transient_http(error.code) and attempt < 3:
+                    time.sleep(5.0 * (2 ** attempt))
                     continue
                 sys.exit(f"STRATZ answered {error.code} {error.reason}")
-            except (urllib.error.URLError, TimeoutError) as error:
+            except (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ConnectionResetError, json.JSONDecodeError) as error:
                 if attempt < 3:
-                    time.sleep(5)
+                    time.sleep(5.0 * (2 ** attempt))
                     continue
                 sys.exit(f"STRATZ could not be reached: {error}")
             if said.get("errors"):
@@ -240,12 +303,8 @@ class Asker:
 def opendota_patches():
     """OpenDota's list of patches with their start timestamps, used when STRATZ's
     `constants.gameVersions` lags behind a new patch (such as 7.42)."""
-    try:
-        asked = urllib.request.Request(OPENDOTA_PATCHES, headers={"User-Agent": "make-numbers/1.0"})
-        with urllib.request.urlopen(asked, timeout=30) as answer:
-            said = json.load(answer)
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
-        print(f"  OpenDota patch list could not be asked ({error}): using STRATZ patches alone")
+    said = fetch_json(OPENDOTA_PATCHES, timeout=30, what="OpenDota patch list")
+    if said is None:
         return []
     out = []
     for entry in said if isinstance(said, list) else []:
@@ -471,6 +530,46 @@ def pros_since(patch_began, now):
     return min(patch_began, now - PRO_LEAST_DAYS * 24 * 3600)
 
 
+class NameTable:
+    """An append-only list of names with O(1) index lookup."""
+
+    def __init__(self):
+        self.names = []
+        self._index = {}
+
+    def place(self, name):
+        idx = self._index.get(name)
+        if idx is None:
+            idx = len(self.names)
+            self.names.append(name)
+            self._index[name] = idx
+        return idx
+
+    def get(self, name):
+        return self._index.get(name)
+
+
+def roled_players_cte(extra_select, from_where, extra_cols):
+    """Shared OpenDota SQL CTEs that rank all 10 players in each match by lane_role and
+    minute-10 last hits before assigning roles 0..4 (Carry, Mid, Offlane, Soft/Hard Support)."""
+    return f"""
+        players AS (
+            SELECT pm.match_id, pm.player_slot, pm.player_slot < 128 AS radiant, pm.lane_role, pm.hero_id,
+                COALESCE(pm.lh_t[11], 0) AS lh10, {extra_select}
+            {from_where}
+        ), placed AS (
+            SELECT *, row_number() OVER (PARTITION BY match_id, radiant, lane_role ORDER BY lh10 DESC, player_slot) AS place
+            FROM players
+        ), roled AS (
+            SELECT match_id, player_slot, hero_id, {extra_cols},
+                CASE WHEN lane_role = 1 AND place = 1 THEN 0 WHEN lane_role = 2 AND place = 1 THEN 1
+                    WHEN lane_role = 3 AND place = 1 THEN 2 WHEN lane_role = 3 AND place = 2 THEN 3
+                    WHEN lane_role = 1 AND place = 2 THEN 4 END AS role
+            FROM placed
+        )
+    """
+
+
 def pro_builds(began, now):
     """What the pros who played each hero in each role bought, in the pro matches since
     `began`: for each hero, by its number, and role, how many pros played it so, and the items
@@ -483,23 +582,13 @@ def pro_builds(began, now):
     hits at minute 10 is taken for the carry and the other for the hard support; of the two in
     the off lane, the one with more for the offlaner and the other for the soft support; and
     the one in mid with the most for the mid. A third player in a lane is left out."""
-    sql = """
-        WITH players AS (
-            SELECT pm.match_id, pm.player_slot, pm.player_slot < 128 AS radiant, pm.lane_role, pm.hero_id,
-                pm.purchase_log, COALESCE(pm.lh_t[11], 0) AS lh10
-            FROM player_matches pm JOIN matches m USING (match_id)
-            WHERE m.start_time >= %(began)d AND m.start_time < %(now)d AND pm.lane_role IN (1, 2, 3)
-                AND pm.purchase_log IS NOT NULL
-        ), placed AS (
-            SELECT *, row_number() OVER (PARTITION BY match_id, radiant, lane_role ORDER BY lh10 DESC, player_slot) AS place
-            FROM players
-        ), roled AS (
-            SELECT match_id, player_slot, hero_id, purchase_log,
-                CASE WHEN lane_role = 1 AND place = 1 THEN 0 WHEN lane_role = 2 AND place = 1 THEN 1
-                    WHEN lane_role = 3 AND place = 1 THEN 2 WHEN lane_role = 3 AND place = 2 THEN 3
-                    WHEN lane_role = 1 AND place = 2 THEN 4 END AS role
-            FROM placed
-        ), counted AS (
+    cte = roled_players_cte(
+        "pm.purchase_log",
+        f"FROM player_matches pm JOIN matches m USING (match_id) WHERE m.start_time >= {began} AND m.start_time < {now} AND pm.lane_role IN (1, 2, 3) AND pm.purchase_log IS NOT NULL",
+        "purchase_log",
+    )
+    sql = f"""
+        WITH {cte}, counted AS (
             SELECT hero_id, role, count(*) AS players FROM roled WHERE role IS NOT NULL GROUP BY 1, 2
         ), firsts AS (
             SELECT r.hero_id, r.role, r.match_id, r.player_slot, p->>'key' AS item, min((p->>'time')::int) AS time
@@ -510,18 +599,13 @@ def pro_builds(began, now):
         SELECT f.hero_id, f.role, c.players, f.item, count(*) AS bought, round(avg(f.time)) AS time,
             (SELECT count(DISTINCT match_id) FROM players) AS matches
         FROM firsts f JOIN counted c USING (hero_id, role)
-        WHERE c.players >= %(least)d
+        WHERE c.players >= {LEAST_PROS}
         GROUP BY f.hero_id, f.role, c.players, f.item
-        HAVING count(*) >= %(share)f * c.players
+        HAVING count(*) >= {PRO_SHARE:f} * c.players
         ORDER BY f.hero_id, f.role, bought DESC
-    """ % {"began": began, "now": now, "least": LEAST_PROS, "share": PRO_SHARE}
-    try:
-        # OpenDota turns away Python's own name for itself, and takes a plain one.
-        asked = urllib.request.Request(PRO_API + urllib.parse.quote(" ".join(sql.split())), headers={"User-Agent": "make-numbers/1.0"})
-        with urllib.request.urlopen(asked, timeout=180) as answer:
-            said = json.load(answer)
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
-        print(f"  OpenDota could not be asked ({error}): the file has nothing of what pros buy")
+    """
+    said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota pro builds")
+    if said is None:
         return 0, {}
     if said.get("err") or not isinstance(said.get("rows"), list):
         print(f"  OpenDota did not like the question ({said.get('err')}): the file has nothing of what pros buy")
@@ -552,54 +636,42 @@ def neutral_rows(now):
     enhancement. One without a trinket kept the one before and took only a new enhancement.
     What comes after the fourth is made again at tier 4, and is not counted. The roles are told
     apart as for what pros buy (`pro_builds`)."""
-    sql = """
+    since = now - NEUTRAL_MOST_DAYS * 24 * 3600
+    cte = roled_players_cte(
+        "pm.neutral_item_history AS history",
+        "FROM player_matches pm JOIN games USING (match_id) WHERE pm.neutral_item_history IS NOT NULL",
+        "history",
+    )
+    sql = f"""
         WITH newest AS (
             SELECT mp.patch FROM match_patch mp
-            WHERE mp.match_id = (SELECT match_id FROM matches WHERE start_time < %(now)d ORDER BY start_time DESC LIMIT 1)
+            WHERE mp.match_id = (SELECT match_id FROM matches WHERE start_time < {now} ORDER BY start_time DESC LIMIT 1)
         ), games AS (
             SELECT m.match_id FROM matches m JOIN match_patch mp USING (match_id) JOIN newest n ON mp.patch = n.patch
-            WHERE m.start_time >= %(since)d AND m.start_time < %(now)d
-        ), players AS (
-            SELECT pm.match_id, pm.player_slot, pm.player_slot < 128 AS radiant, pm.lane_role, pm.hero_id,
-                pm.neutral_item_history AS history, COALESCE(pm.lh_t[11], 0) AS lh10
-            FROM player_matches pm JOIN games USING (match_id)
-            WHERE pm.neutral_item_history IS NOT NULL
-        ), placed AS (
-            SELECT *, row_number() OVER (PARTITION BY match_id, radiant, lane_role ORDER BY lh10 DESC, player_slot) AS place
-            FROM players
-        ), roled AS (
-            SELECT hero_id, history,
-                CASE WHEN lane_role = 1 AND place = 1 THEN 0 WHEN lane_role = 2 AND place = 1 THEN 1
-                    WHEN lane_role = 3 AND place = 1 THEN 2 WHEN lane_role = 3 AND place = 2 THEN 3
-                    WHEN lane_role = 1 AND place = 2 THEN 4 END AS role
-            FROM placed
-        ), made AS (
+            WHERE m.start_time >= {since} AND m.start_time < {now}
+        ), {cte}, made AS (
             SELECT r.hero_id, r.role, h.tier, COALESCE(h.made->>'item_neutral', '') AS trinket,
                 COALESCE(h.made->>'item_neutral_enhancement', '') AS enhancement,
                 CASE WHEN (h.made->>'time') ~ '^[0-9]+$' THEN (h.made->>'time')::int END AS made_time
             FROM roled r, unnest(r.history) WITH ORDINALITY AS h(made, tier)
-            WHERE h.tier <= %(tiers)d
+            WHERE h.tier <= {NEUTRAL_TIERS}
         )
         SELECT 'm' AS kind, 0 AS hero_id, 0 AS role, 0 AS tier, (SELECT patch FROM newest) AS name, count(*) AS count FROM games
         UNION ALL
         SELECT 'a', 0, 0, tier, '', COALESCE(round(avg(made_time) / 60.0)::int, 0)
         FROM made WHERE made_time IS NOT NULL GROUP BY tier
         UNION ALL
-        SELECT 'p', hero_id, CASE WHEN GROUPING(role) = 1 THEN %(any)d ELSE role END, 0, '', count(*)
+        SELECT 'p', hero_id, CASE WHEN GROUPING(role) = 1 THEN {ANY_ROLE} ELSE role END, 0, '', count(*)
         FROM roled GROUP BY GROUPING SETS ((hero_id, role), (hero_id)) HAVING GROUPING(role) = 1 OR role IS NOT NULL
         UNION ALL
-        SELECT 't', hero_id, CASE WHEN GROUPING(role) = 1 THEN %(any)d ELSE role END, tier, trinket, count(*)
+        SELECT 't', hero_id, CASE WHEN GROUPING(role) = 1 THEN {ANY_ROLE} ELSE role END, tier, trinket, count(*)
         FROM made GROUP BY GROUPING SETS ((hero_id, role, tier, trinket), (hero_id, tier, trinket)) HAVING GROUPING(role) = 1 OR role IS NOT NULL
         UNION ALL
-        SELECT 'e', hero_id, CASE WHEN GROUPING(role) = 1 THEN %(any)d ELSE role END, tier, enhancement, count(*)
+        SELECT 'e', hero_id, CASE WHEN GROUPING(role) = 1 THEN {ANY_ROLE} ELSE role END, tier, enhancement, count(*)
         FROM made WHERE enhancement <> '' GROUP BY GROUPING SETS ((hero_id, role, tier, enhancement), (hero_id, tier, enhancement)) HAVING GROUPING(role) = 1 OR role IS NOT NULL
-    """ % {"now": now, "since": now - NEUTRAL_MOST_DAYS * 24 * 3600, "tiers": NEUTRAL_TIERS, "any": ANY_ROLE}
-    try:
-        asked = urllib.request.Request(PRO_API + urllib.parse.quote(" ".join(sql.split())), headers={"User-Agent": "make-numbers/1.0"})
-        with urllib.request.urlopen(asked, timeout=180) as answer:
-            said = json.load(answer)
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
-        print(f"  OpenDota could not be asked ({error}): the file has no neutral items")
+    """
+    said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota neutral items")
+    if said is None:
         return []
     if said.get("err") or not isinstance(said.get("rows"), list):
         print(f"  OpenDota did not like the question ({said.get('err')}): the file has no neutral items")
@@ -635,7 +707,7 @@ def neutrals_of(rows):
                 reached[(hero, role, tier)] += count
             name = "item_" + OPENDOTA_NEUTRALS.get(name, name)
             taken.setdefault((hero, role, tier), {"kept": 0, "t": collections.Counter(), "e": collections.Counter()})[kind][name] += count
-    names, heroes = [], {}
+    names, heroes = NameTable(), {}
     for hero in sorted({hero for hero, _ in players}):
         roles = [role for role in range(ANY_ROLE) if players.get((hero, role), 0) >= LEAST_NEUTRAL_PROS]
         # The hero in any role, for the roles too few pros played it in for their own.
@@ -652,22 +724,36 @@ def neutrals_of(rows):
 
                 def most(entries, at_most):
                     enough = [(name, count) for name, count in entries.items() if count >= least and count >= NEUTRAL_SHARE * got]
-                    return [[place_of(names, name), count] for name, count in sorted(enough, key=lambda entry: (-entry[1], entry[0]))[:at_most]]
+                    return [[names.place(name), count] for name, count in sorted(enough, key=lambda entry: (-entry[1], entry[0]))[:at_most]]
 
                 tiers.append([tier, got, of_tier["kept"], most(of_tier["t"], MOST_TRINKETS), most(of_tier["e"], MOST_ENHANCEMENTS)])
             if tiers:
                 heroes.setdefault(hero, []).append([role, players[(hero, role)], tiers])
-    out = {"source": "OpenDota", "patch": patch, "matches": matches, "names": names, "heroes": heroes}
+    out = {"source": "OpenDota", "patch": patch, "matches": matches, "names": names.names, "heroes": heroes}
     if any(minutes):
         out["minutes"] = minutes
     return out
 
 
+def scale_pro_talents(total_games, raw_talents, build_matches):
+    """Scales pro talent counts `(m, w)` out of `total_games` to match `build_matches`,
+    so `Build::share` and win-rate display accurately reflect the pro pick% and win%."""
+    if total_games <= 0 or build_matches <= 0:
+        return []
+    scaled = []
+    for name, m, w in raw_talents:
+        scaled_m = min(build_matches, max(0, round(m * build_matches / total_games)))
+        scaled_w = min(scaled_m, max(0, round(w * build_matches / total_games)))
+        if scaled_m > 0:
+            scaled.append([name, scaled_m, scaled_w])
+    return scaled
+
+
 def pro_skills_from_rows(rows, ability_names):
-    """Computes pro skill orders and talent pick/win counts per (hero, role) and per (hero, ANY_ROLE)
-    from OpenDota rows: each row has hero_id, role (or None), win (bool), and upgrades (list of
-    ability IDs). Used to fill in heroes whose skill orders or talents STRATZ lacks (such as Kez
-    and Largo)."""
+    """Computes pro skill orders and `(total_games, talents)` per (hero, role) and per
+    (hero, ANY_ROLE) from OpenDota rows: each row has hero_id, role (or None), win (bool),
+    and upgrades (list of ability IDs). Used to fill in heroes whose skill orders or talents
+    STRATZ lacks (such as Kez and Largo)."""
     orders_by = collections.defaultdict(list)
     talents_by = collections.defaultdict(lambda: collections.defaultdict(lambda: [0, 0]))
     for row in rows:
@@ -695,51 +781,44 @@ def pro_skills_from_rows(rows, ability_names):
                 orders[key] = (len(lists), order)
     talents = {}
     for key, counts in talents_by.items():
-        if len(orders_by[key]) >= LEAST_PRO_SKILLS:
+        total_games = len(orders_by[key])
+        if total_games >= LEAST_PRO_SKILLS:
             taken = sorted(([name, m, w] for name, (m, w) in counts.items() if m > 0), key=lambda entry: (-entry[1], entry[0]))
             if taken:
-                talents[key] = taken
+                talents[key] = (total_games, taken)
     return orders, talents
+
+
+def pro_skills_sql(now, hero_ids):
+    """SQL query for pro skill orders and talents: ranks all 10 players in each match
+    before filtering `hero_id IN (...)` so supports are not misclassified as cores."""
+    id_list = ",".join(str(int(h)) for h in sorted(set(hero_ids)))
+    since = now - PRO_SKILLS_DAYS * 24 * 3600
+    cte = roled_players_cte(
+        "(pm.player_slot < 128) = m.radiant_win AS win, pm.ability_upgrades_arr AS upgrades",
+        f"FROM player_matches pm JOIN matches m USING (match_id) WHERE m.start_time >= {since} AND m.start_time < {now}",
+        "win, upgrades",
+    )
+    return f"""
+        WITH {cte}
+        SELECT hero_id, win, upgrades, role
+        FROM roled
+        WHERE hero_id IN ({id_list}) AND upgrades IS NOT NULL
+    """
 
 
 def pro_skills_and_talents(now, hero_ids):
     """Fetches pro skill orders and talent counts from OpenDota for `hero_ids` (heroes whose
     skill orders or talents STRATZ lacks, such as Kez and Largo). Returns ({(hero, role): (n, [names])},
-    {(hero, role): [[talent_name, matches, wins]]}). Fails soft to empty dicts."""
+    {(hero, role): (total_games, [[talent_name, matches, wins]])}). Fails soft to empty dicts."""
     if not hero_ids:
         return {}, {}
-    try:
-        req = urllib.request.Request(OPENDOTA_ABILITY_IDS, headers={"User-Agent": "make-numbers/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as answer:
-            ability_names = json.load(answer)
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
-        print(f"  OpenDota ability map could not be fetched ({error}): no pro skill fallback")
+    ability_names = fetch_json(OPENDOTA_ABILITY_IDS, timeout=60, what="OpenDota ability map")
+    if not isinstance(ability_names, dict):
         return {}, {}
-    id_list = ",".join(str(int(h)) for h in sorted(set(hero_ids)))
-    sql = """
-        WITH players AS (
-            SELECT pm.match_id, pm.player_slot, pm.player_slot < 128 AS radiant, pm.lane_role, pm.hero_id,
-                (pm.player_slot < 128) = m.radiant_win AS win,
-                pm.ability_upgrades_arr AS upgrades, COALESCE(pm.lh_t[11], 0) AS lh10
-            FROM player_matches pm JOIN matches m USING (match_id)
-            WHERE m.start_time >= %(since)d AND m.start_time < %(now)d
-                AND pm.hero_id IN (%(heroes)s) AND pm.ability_upgrades_arr IS NOT NULL
-        ), placed AS (
-            SELECT *, row_number() OVER (PARTITION BY match_id, radiant, lane_role ORDER BY lh10 DESC, player_slot) AS place
-            FROM players
-        )
-        SELECT hero_id, win, upgrades,
-            CASE WHEN lane_role = 1 AND place = 1 THEN 0 WHEN lane_role = 2 AND place = 1 THEN 1
-                WHEN lane_role = 3 AND place = 1 THEN 2 WHEN lane_role = 3 AND place = 2 THEN 3
-                WHEN lane_role = 1 AND place = 2 THEN 4 END AS role
-        FROM placed
-    """ % {"since": now - PRO_SKILLS_DAYS * 24 * 3600, "now": now, "heroes": id_list}
-    try:
-        asked = urllib.request.Request(PRO_API + urllib.parse.quote(" ".join(sql.split())), headers={"User-Agent": "make-numbers/1.0"})
-        with urllib.request.urlopen(asked, timeout=180) as answer:
-            said = json.load(answer)
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
-        print(f"  OpenDota pro skills could not be asked ({error}): no pro skill fallback")
+    sql = pro_skills_sql(now, hero_ids)
+    said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota pro skills")
+    if said is None:
         return {}, {}
     if said.get("err") or not isinstance(said.get("rows"), list):
         print(f"  OpenDota did not like the pro skills question ({said.get('err')})")
@@ -835,18 +914,14 @@ def make_builds(asker, now, numbers, heroes, few, patch):
     # The items and skills the builds name, each once, by the names the game's files know them
     # by. A build names them by their place in these lists. What STRATZ has no name for is
     # left out of the builds.
-    items, skills = [], []
+    items, skills = NameTable(), NameTable()
 
-    def place_in(names, known, number):
+    def place_in(table, known, number):
         name = known.get(number)
-        if name is None:
-            return None
-        if name not in names:
-            names.append(name)
-        return names.index(name)
+        return None if name is None else table.place(name)
 
-    def named(entries, names, known):
-        placed = [[place_in(names, known, entry[0])] + entry[1:] for entry in entries]
+    def named(entries, table, known):
+        placed = [[place_in(table, known, entry[0])] + entry[1:] for entry in entries]
         return [entry for entry in placed if entry[0] is not None]
 
     for builds in of_hero.values():
@@ -894,26 +969,32 @@ def make_builds(asker, now, numbers, heroes, few, patch):
                     got = pro_orders.get((hero, role)) or pro_orders.get((hero, ANY_ROLE))
                     if got:
                         count_pro, seq = got
-                        orders.setdefault(hero, []).append([role, count_pro, [place_of(skills, name) for name in seq]])
+                        orders.setdefault(hero, []).append([role, count_pro, [skills.place(name) for name in seq]])
                         added_orders += 1
             for made in builds:
                 if not made["talents"]:
                     got = pro_talents.get((hero, made["role"])) or pro_talents.get((hero, ANY_ROLE))
                     if got:
-                        made["talents"] = [[place_of(skills, name), m, w] for name, m, w in got]
-                        added_talents += 1
+                        total_games, raw_talents = got
+                        scaled = scale_pro_talents(total_games, raw_talents, made["matches"])
+                        if scaled:
+                            made["talents"] = [[skills.place(name), m, w] for name, m, w in scaled]
+                            added_talents += 1
         if added_orders or added_talents:
             print(f"  pro skill/talent fallback: {added_orders} skill orders, {added_talents} builds with talents")
+    hero_names = {hero: numbers["heroes"][i] for i, hero in enumerate(heroes)}
     # Only what some build has among its items is said to be bought against a hero.
-    in_a_build = set(items)
     against = {}
     for enemy, bought in bought_against(samples).items():
-        said = [[items.index(item_names[item]), round(times * 100)] for item, times in bought if item_names.get(item) in in_a_build][:MOST_AGAINST]
-        if said and enemy in heroes:
-            against[numbers["heroes"][heroes.index(enemy)]] = said
-
-    def name_of(hero):
-        return numbers["heroes"][heroes.index(hero)]
+        said = []
+        for item, times in bought:
+            idx = items.get(item_names.get(item))
+            if idx is not None:
+                said.append([idx, round(times * 100)])
+                if len(said) == MOST_AGAINST:
+                    break
+        if said and enemy in hero_names:
+            against[hero_names[enemy]] = said
 
     # What pros buy in each role, of the items STRATZ counts: a Town Portal Scroll that
     # everybody buys is not to be told.
@@ -921,14 +1002,14 @@ def make_builds(asker, now, numbers, heroes, few, patch):
     countable = {item_names[item] for item in counted_items if item in item_names}
     pro_heroes = {}
     for (hero, role), (players, bought) in sorted(pros.items()):
-        said = [[place_of(items, name), count, minute] for name, count, minute in bought if name in countable]
+        said = [[items.place(name), count, minute] for name, count, minute in bought if name in countable]
         if said and hero in of_hero:
-            pro_heroes.setdefault(name_of(hero), []).append([role, players, said])
+            pro_heroes.setdefault(hero_names[hero], []).append([role, players, said])
     print(f"  what pros buy: {sum(len(roles) for roles in pro_heroes.values())} roles of {len(pro_heroes)} heroes, from {pro_matches:,} pro matches")
 
     # The neutral items pros take, of the newest patch alone, for the heroes the file knows.
     neutrals = neutrals_of(neutral_rows(now))
-    neutrals["heroes"] = {name_of(hero): of_it for hero, of_it in neutrals["heroes"].items() if hero in heroes}
+    neutrals["heroes"] = {hero_names[hero]: of_it for hero, of_it in neutrals["heroes"].items() if hero in hero_names}
     print(f"  neutral items: {sum(len(roles) for roles in neutrals['heroes'].values())} roles of {len(neutrals['heroes'])} heroes, from {neutrals['matches']:,} pro matches of {neutrals['patch'] or 'no patch'}")
 
     return {
@@ -939,10 +1020,10 @@ def make_builds(asker, now, numbers, heroes, few, patch):
         # numbers add up.
         "patch": patch["name"],
         "sampled": sampled,
-        "items": items,
-        "skills": skills,
-        "heroes": {name_of(hero): builds for hero, builds in of_hero.items()},
-        "orders": {name_of(hero): of_it for hero, of_it in orders.items()},
+        "items": items.names,
+        "skills": skills.names,
+        "heroes": {hero_names[hero]: builds for hero, builds in of_hero.items()},
+        "orders": {hero_names[hero]: of_it for hero, of_it in orders.items()},
         "against": against,
         "pros": {"source": "OpenDota", "matches": pro_matches, "heroes": pro_heroes},
         # A key the apps of 0.4.3 and before do not know, and pass over: the file stays of format 2.
@@ -973,11 +1054,69 @@ def hollow(builds):
     return "; ".join(missing) or None
 
 
-def place_of(names, name):
-    """The place of a name in a list of names, which gets it where it does not have it."""
-    if name not in names:
-        names.append(name)
-    return names.index(name)
+def verify_folder(folder):
+    """Checks `draft.json` (and `builds.json`, if present) in `folder` against the exact
+    size limits, schema, and non-hollow floors the app expects. Raises ValueError on failure."""
+    draft_path = os.path.join(folder, "draft.json")
+    if not os.path.isfile(draft_path):
+        raise ValueError(f"missing {draft_path}")
+    draft_size = os.path.getsize(draft_path)
+    if draft_size <= 0 or draft_size > LIMITS["draft.json"]:
+        raise ValueError(f"draft.json has {draft_size} bytes; the app takes up to {LIMITS['draft.json']}")
+    with open(draft_path, encoding="utf-8") as file:
+        numbers = json.load(file)
+    heroes = len(numbers["heroes"])
+    if numbers.get("format") != 1:
+        raise ValueError("draft.json has unexpected format")
+    if not (LEAST_HEROES <= heroes <= 1000):
+        raise ValueError(f"draft.json has {heroes} heroes")
+    if len(numbers["ranks"]) != 8 or len(numbers["pairs"]) != 4:
+        raise ValueError("draft.json does not have 8 ranks and 4 pairs")
+    for rank in numbers["ranks"]:
+        for table in (rank["played"], rank["won"]):
+            if len(table) != 5 or not all(len(row) == heroes for row in table):
+                raise ValueError("draft.json rank table does not fit heroes")
+    for pair in numbers["pairs"]:
+        for table in (pair["against"], pair["with"]):
+            if len(table) != heroes or not all(len(row) == heroes for row in table):
+                raise ValueError("draft.json pair table does not fit heroes")
+    lanes = numbers.get("lanes", [])
+    if len(lanes) not in (0, 4):
+        raise ValueError("draft.json lanes must have 0 or 4 pairs")
+    for pair in lanes:
+        for table in (pair["played"], pair["won"], pair["drawn"]):
+            if len(table) != 5 or not all(len(row) == heroes for row in table):
+                raise ValueError("draft.json lane table does not fit heroes")
+        for tables_by_role in (pair["against"], pair["with"]):
+            if len(tables_by_role) != 5 or not all(len(t) == heroes and all(len(row) == heroes for row in t) for t in tables_by_role):
+                raise ValueError("draft.json lane matchup table does not fit heroes")
+
+    builds_path = os.path.join(folder, "builds.json")
+    if os.path.isfile(builds_path):
+        builds_size = os.path.getsize(builds_path)
+        if builds_size <= 0 or builds_size > LIMITS["builds.json"]:
+            raise ValueError(f"builds.json has {builds_size} bytes; the app takes up to {LIMITS['builds.json']}")
+        with open(builds_path, encoding="utf-8") as file:
+            builds = json.load(file)
+        if builds.get("format") != 2:
+            raise ValueError("builds.json has unexpected format")
+        items, skills = builds.get("items"), builds.get("skills")
+        if not isinstance(items, list) or not isinstance(skills, list):
+            raise ValueError("builds.json items or skills is not a list")
+        if len(builds.get("heroes", {})) < LEAST_HEROES:
+            raise ValueError("builds.json has too few heroes")
+        for of_hero in builds["heroes"].values():
+            for entry_build in of_hero:
+                if not (0 <= entry_build["role"] < 5 and 0 <= entry_build["pair"] < 4):
+                    raise ValueError("builds.json has an out-of-range role or pair")
+                for key, count in (("start", 3), ("items", 3), ("talents", 2)):
+                    table = skills if key == "talents" else items
+                    for entry in entry_build.get(key, []):
+                        if len(entry) != count + 1 or not (0 <= entry[0] < len(table)):
+                            raise ValueError(f"builds.json has an invalid {key} entry")
+        lacks = hollow(builds)
+        if lacks:
+            raise ValueError(f"builds.json is hollow ({lacks})")
 
 
 def make(asker, now):
@@ -1339,32 +1478,86 @@ def check():
     empty = neutrals_of([])
     assert empty["heroes"] == {} and empty["matches"] == 0 and empty["names"] == [] and "minutes" not in empty, "nothing asked, nothing said"
 
-    # Pro skill order and talent fallback (such as Kez and Largo).
+    # Pro skill order and talent fallback (such as Kez and Largo), including proportional scaling.
     ab = {"1": "kez_echo_slash", "2": "kez_kazurai_katana", "3": "special_bonus_unique_kez_1", "4": "special_bonus_attributes"}
-    pro_rows = [{"hero_id": 145, "role": 0, "win": i % 2 == 0, "upgrades": [1, 2, 1, 3, 4]} for i in range(10)]
+    pro_rows = [{"hero_id": 145, "role": 0, "win": i % 2 == 0, "upgrades": [1, 2, 1, 3, 4] if i < 8 else [1, 2, 1, 4]} for i in range(10)]
     pro_ord, pro_tal = pro_skills_from_rows(pro_rows, ab)
     assert pro_ord[(145, 0)] == (10, ["kez_echo_slash", "kez_kazurai_katana", "kez_echo_slash", "special_bonus_unique_kez_1"])
-    assert pro_tal[(145, 0)] == [["special_bonus_unique_kez_1", 10, 5]], "attributes excluded, wins counted"
+    assert pro_tal[(145, 0)] == (10, [["special_bonus_unique_kez_1", 8, 4]]), "attributes excluded, total_games returned, wins counted"
     assert pro_ord[(145, ANY_ROLE)][0] == 10
+    scaled = scale_pro_talents(*pro_tal[(145, 0)], 10000)
+    assert scaled == [["special_bonus_unique_kez_1", 8000, 4000]], "8/10 pro rate scales to 80% of 10,000 ranked matches"
+    assert scale_pro_talents(0, [["t", 1, 1]], 100) == []
+
+    # Pro skills SQL filters hero_id AFTER roled CTE so supports keep their true role.
+    sql = pro_skills_sql(1_700_000_000, [145, 146])
+    assert sql.index("FROM roled") < sql.index("hero_id IN (145,146)"), "filter must come after role assignment"
+
+    # Retry-After parsing: numeric seconds, RFC 9110 HTTP-date, and invalid fallback.
+    assert retry_after_seconds("30") == 30.0
+    assert retry_after_seconds("0") == 1.0
+    assert retry_after_seconds("999") == 300.0
+    assert retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT", now=1445412450.0) == 30.0
+    assert retry_after_seconds("not-a-date", default=20.0) == 20.0
+    assert retry_after_seconds(None, default=15.0) == 15.0
+
+    # --verify checks valid and rejects hollow/broken folders.
+    with tempfile.TemporaryDirectory() as tmp:
+        n_heroes = LEAST_HEROES
+        zero_roles = [[0] * n_heroes for _ in range(5)]
+        zero_mat = [[0] * n_heroes for _ in range(n_heroes)]
+        draft = {
+            "format": 1, "made": 1, "heroes": [f"h{i}" for i in range(n_heroes)],
+            "ranks": [{"played": zero_roles, "won": zero_roles} for _ in range(8)],
+            "pairs": [{"against": zero_mat, "with": zero_mat} for _ in range(4)],
+        }
+        write(tmp, "draft.json", draft)
+        verify_folder(tmp)
+        full_builds = {"format": 2, "made": 1, "items": ["a", "b"], "skills": ["s0", "s1", "s2"], **builds_of()}
+        write(tmp, "builds.json", full_builds)
+        verify_folder(tmp)
+        bad_builds = {"format": 2, "made": 1, "items": ["a", "b"], "skills": ["s0", "s1", "s2"], **builds_of(talents=False)}
+        write(tmp, "builds.json", bad_builds)
+        try:
+            verify_folder(tmp)
+            raise AssertionError("hollow builds must fail verify_folder")
+        except ValueError as err:
+            assert "hollow" in str(err)
+
     print("The sums are right.")
 
 
 def write(folder, name, what):
-    """Writes one of the two files, and says how large it is."""
+    """Writes one of the two files atomically, and says how large it is."""
     text = json.dumps(what, separators=(",", ":")) + "\n"
-    if len(text.encode("utf-8")) > LIMITS[name]:
-        sys.exit(f"{name} would have {len(text):,} bytes, more than the app takes: nothing was written")
+    encoded = text.encode("utf-8")
+    if len(encoded) > LIMITS[name]:
+        sys.exit(f"{name} would have {len(encoded):,} bytes, more than the app takes: nothing was written")
     path = os.path.join(folder, name)
-    with open(path, "w", encoding="utf-8", newline="\n") as file:
-        file.write(text)
-    return f"{path}: {len(text):,} bytes"
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as file:
+            file.write(encoded)
+        os.replace(tmp, path)
+    except OSError:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    return f"{path}: {len(encoded):,} bytes"
 
 
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--check":
+        return check()
+    if len(sys.argv) == 3 and sys.argv[1] == "--verify":
+        try:
+            verify_folder(sys.argv[2])
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            sys.exit(f"Verification failed: {error}")
+        print(f"Verified: {sys.argv[2]}")
+        return
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    if sys.argv[1] == "--check":
-        return check()
     folder = sys.argv[1]
     os.makedirs(folder, exist_ok=True)
     asker = Asker(token())

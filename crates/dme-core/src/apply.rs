@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -252,10 +252,32 @@ pub fn patch_with<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], l
     patch_for(game, vanilla, picks, live, &EffectsFor::Every)
 }
 
+pub struct Prepared {
+    edits: Vec<ItemEdit>,
+    pub changes: Vec<Change>,
+    pub placed: Vec<Placed>,
+    bare: HashSet<String>,
+    expected: Vec<Expected>,
+    places: Vec<(String, &'static str)>,
+}
+
+struct ItemEdit {
+    id: String,
+    range: Range<usize>,
+    content: Vec<u8>,
+}
+
 pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], live: &dyn Fn(&str, &str) -> bool, effects_for: &EffectsFor) -> Result<Patched> {
+    let prepared = prepare_for(game, vanilla, picks, live, effects_for)?;
+    let (patched, _) = prepared.finish(game, vanilla, false)?;
+    Ok(patched)
+}
+
+pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], live: &dyn Fn(&str, &str) -> bool, effects_for: &EffectsFor) -> Result<Prepared> {
     let reaches = |hero: &str| effects_for.reaches(hero, picks);
     let reaches_all = |default: &Item<'_>| default.heroes.iter().all(|hero| reaches(hero));
     let mut plans: Vec<Plan<'_, 'a>> = Vec::new();
+    let mut plan_index: HashMap<&'a str, usize> = HashMap::new();
     let mut effects_taken = HashSet::new();
     let mut for_all: Vec<ForAll<'_, 'a>> = Vec::new();
     let mut emblem: Option<Emblem<'_, 'a>> = None;
@@ -273,6 +295,12 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
         if let Some(persona) = persona_of_hero(hero) {
             if persona.takes(pick) {
                 continue;
+            }
+            if let Some(other_number) = items::persona_number_of(&pick.slot)
+                && other_number != persona.number
+            {
+                let name = persona.item.name.unwrap_or(persona.item.id);
+                return Err(Error::Refused(format!("{place} is for another persona, while the hero has {name}")));
             }
             if persona_takes_the_place_of(&pick.slot) {
                 let name = persona.item.name.unwrap_or(persona.item.id);
@@ -332,7 +360,7 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
             }
         };
         let twice = || Error::Refused(format!("{place} is picked more than once"));
-        let plan = plan_for(&mut plans, default, hero);
+        let plan = plan_for(&mut plans, &mut plan_index, default, hero);
         match effects {
             Some((hero, slot)) => {
                 if !effects_taken.insert((hero.to_ascii_lowercase(), pick.slot.to_ascii_lowercase())) {
@@ -361,7 +389,7 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
         }
     }
     for persona in &personas {
-        let base = plan_for(&mut plans, persona.base, Some(&persona.hero));
+        let base = plan_for(&mut plans, &mut plan_index, persona.base, Some(&persona.hero));
         base.look = Some(Look { index: persona.index, slot: persona.base_slot.to_string(), item: persona.item, style: persona.style, effect: None, reported: persona.reported });
         base.persona_base = true;
         let mut mirrored = persona.base_slot == HERO_BASE;
@@ -394,7 +422,7 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
                 .collect()
         };
         for part in &persona.parts {
-            let plan = plan_for(&mut plans, part.default, Some(&persona.hero));
+            let plan = plan_for(&mut plans, &mut plan_index, part.default, Some(&persona.hero));
             match &part.worn {
                 Some(worn) => {
                     let effect = match worn.effect {
@@ -413,23 +441,23 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
             }
         }
         if !mirrored && !mirror_blocks.is_empty() && let Some(first) = persona.parts.first() {
-            plan_for(&mut plans, first.default, Some(&persona.hero)).persona_visuals.extend(mirror_blocks);
+            plan_for(&mut plans, &mut plan_index, first.default, Some(&persona.hero)).persona_visuals.extend(mirror_blocks);
         }
     }
 
     if !for_all.is_empty() {
         for (hero, default) in game.hero_default_items().into_iter().filter(|(_, default)| reaches_all(default)) {
-            plan_for(&mut plans, default, Some(hero));
+            plan_for(&mut plans, &mut plan_index, default, Some(hero));
         }
     }
     for_all.sort_by(|one, other| one.slot.cmp(&other.slot));
     if emblem.is_some() {
         for carrier in emblem_carriers(game, picks, live).into_iter().filter(|carrier| reaches(carrier.hero)) {
-            plan_for(&mut plans, carrier.default, Some(carrier.hero)).emblem = true;
+            plan_for(&mut plans, &mut plan_index, carrier.default, Some(carrier.hero)).emblem = true;
         }
     }
 
-    let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
+    let mut edits: Vec<ItemEdit> = Vec::new();
     let mut changes: Vec<(usize, Change)> = Vec::new();
     let mut expected = Vec::new();
     let mut bare = HashSet::new();
@@ -520,7 +548,7 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
             blocks,
             sockets,
         });
-        edits.push((default.block.start()..default.block.end(), content));
+        edits.push(ItemEdit { id: default.id.to_string(), range: default.block.start()..default.block.end(), content });
     }
     let for_every_hero = |slot: &str, item: &Item<'_>, style: u32, texts: Vec<Vec<u8>>| Change {
         hero: None,
@@ -543,9 +571,275 @@ pub fn patch_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], li
     changes.sort_by_key(|(index, _)| *index);
     let changes: Vec<Change> = changes.into_iter().map(|(_, change)| change).collect();
 
-    let bytes = splice(vanilla, edits)?;
-    check(game, &bytes, &expected)?;
-    Ok(Patched { bytes, changes, placed: Vec::new(), bare })
+    Ok(Prepared { edits, changes, placed: Vec::new(), bare, expected, places: Vec::new() })
+}
+
+impl Prepared {
+    pub fn place_models_and_bodies(
+        &mut self,
+        before: &ItemsGame<'_>,
+        hero_model: &dyn Fn(&str) -> Option<String>,
+        unit_model: &dyn Fn(&str) -> Option<String>,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<Placed>> {
+        let shared = shared_models(before);
+        let rewritten_by_id: HashMap<String, usize> = self.edits.iter().enumerate().map(|(i, edit)| (edit.id.clone(), i)).collect();
+
+        let mut model_swaps: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for own in before.items().iter().filter(|item| item.is_default() && !item.heroes.is_empty()) {
+            let block = match rewritten_by_id.get(own.id) {
+                Some(&idx) => Block::document(&self.edits[idx].content),
+                None => own.block,
+            };
+            let Some(visuals) = block.block("visuals") else { continue };
+            let mut swaps = Vec::new();
+            for pair in visuals.pairs() {
+                let Some(b) = pair.value.as_block() else { continue };
+                if b.str("type").is_some_and(|t| t.eq_ignore_ascii_case(b"model"))
+                    && b.str("style").and_then(parse_number).is_none_or(|s| s == 0)
+                {
+                    swaps.push(b);
+                }
+            }
+            if swaps.is_empty() {
+                continue;
+            }
+            for &hero in &own.heroes {
+                let map = model_swaps.entry(hero.to_ascii_lowercase()).or_default();
+                for b in &swaps {
+                    let (Some(asset), Some(modifier)) = (b.str("asset").and_then(as_text), b.str("modifier").and_then(as_text)) else {
+                        continue;
+                    };
+                    let asset = resource::normal(asset);
+                    let modifier = modifier.trim();
+                    if asset.ends_with(".vmdl") && !modifier.is_empty() {
+                        map.entry(asset).or_insert_with(|| modifier.to_string());
+                    }
+                }
+            }
+        }
+
+        struct ItemPatch {
+            idx: usize,
+            edits: Vec<(Range<usize>, Vec<u8>)>,
+            reverted_model: Option<String>,
+            stripped_vis: bool,
+        }
+        let mut placed: Vec<Placed> = Vec::new();
+        let mut places: Vec<(String, &'static str)> = Vec::new();
+        let mut placed_set: HashSet<String> = HashSet::new();
+        let mut item_patches: Vec<ItemPatch> = Vec::new();
+
+        for own in before.items().iter().filter(|item| item.is_default() && !item.heroes.is_empty()) {
+            let edit_idx = rewritten_by_id.get(own.id).copied();
+            let (src, rewritten_block) = match edit_idx {
+                Some(idx) => (self.edits[idx].content.as_slice(), Block::document(&self.edits[idx].content)),
+                None => (before.src_slice(own.block), own.block),
+            };
+            let hero_key = own.heroes.first().map(|hero| hero.to_ascii_lowercase());
+            let hero_map = hero_key.as_deref().and_then(|hero| model_swaps.get(hero));
+            let resolve_swap = |initial: &str| -> String {
+                let mut current = initial.to_string();
+                if let Some(map) = hero_map {
+                    for _ in 0..4 {
+                        let norm = resource::normal(&current);
+                        let Some(next) = map.get(&norm) else { break };
+                        if resource::normal(next) == norm || !exists(next) {
+                            break;
+                        }
+                        current = next.clone();
+                    }
+                }
+                current
+            };
+
+            let mut local_edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
+            let mut reverted_model: Option<String> = None;
+
+            for &key in MODEL_KEYS {
+                let Some(at) = own.block.str(key).and_then(as_text) else { continue };
+                let at_path = resource::normal(at);
+                if shared.contains(&at_path) {
+                    continue;
+                }
+                match rewritten_block.str(key).and_then(as_text) {
+                    Some(written) => {
+                        let resolved = resolve_swap(written);
+                        let resolved_path = resource::normal(&resolved);
+                        if at_path == resolved_path || !exists(&resolved) {
+                            continue;
+                        }
+                        if !placed_set.insert(at_path.clone()) {
+                            return Err(Error::Refused(format!("two picks would put their models where the game looks for {at}")));
+                        }
+                        if edit_idx.is_some()
+                            && resource::normal(written) != at_path
+                            && let Some(pair) = rewritten_block.pairs().find(|pair| is(pair.key, key))
+                        {
+                            local_edits.push((pair.start..pair.end, string_pair(key, at.as_bytes())));
+                            places.push((own.id.to_string(), key));
+                            if key == "model_player" {
+                                reverted_model = Some(at.to_string());
+                            }
+                        }
+                        placed.push(Placed { at: at.to_string(), model: resolved });
+                    }
+                    None => {
+                        if self.bare.contains(own.id) && exists(EMPTY_MODEL) && !placed_set.contains(&at_path) {
+                            placed_set.insert(at_path);
+                            placed.push(Placed { at: at.to_string(), model: EMPTY_MODEL.to_string() });
+                        }
+                    }
+                }
+            }
+
+            let Some(idx) = edit_idx else { continue };
+            let own_vis = own.block.block("visuals").map(|b| before.src_slice(b));
+            let new_vis = rewritten_block.block("visuals").map(|b| &src[b.start()..b.end()]);
+            let mut stripped_vis = false;
+            if own_vis != new_vis {
+                let own_aw: Vec<&str> = additional_wearables(own);
+                let mut aw_used = 0usize;
+                if let Some(vis_pair) = rewritten_block.pairs().find(|pair| is(pair.key, "visuals"))
+                    && let Some(vis_block) = vis_pair.value.as_block()
+                {
+                    let mut new_parts: Vec<Cow<'_, [u8]>> = Vec::new();
+                    let mut vis_changed = false;
+                    for pair in vis_block.pairs() {
+                        let Some(block) = pair.value.as_block() else {
+                            new_parts.push(Cow::Borrowed(&src[pair.start..pair.end]));
+                            continue;
+                        };
+                        let kind = block.str("type").map(<[u8]>::to_ascii_lowercase);
+                        if kind.as_deref() == Some(b"model")
+                            && block.str("asset").and_then(as_text).is_some_and(|a| resource::normal(a).ends_with(".vmdl"))
+                        {
+                            vis_changed = true;
+                            stripped_vis = true;
+                            continue;
+                        }
+                        if kind.as_deref() == Some(b"additional_wearable") {
+                            let style_zero = block.str("style").and_then(parse_number).is_none_or(|s| s == 0);
+                            if !style_zero {
+                                vis_changed = true;
+                                stripped_vis = true;
+                                continue;
+                            }
+                            let Some(model_aw) = block.str("asset").and_then(as_text) else {
+                                vis_changed = true;
+                                stripped_vis = true;
+                                continue;
+                            };
+                            if let Some(&at_aw) = own_aw.get(aw_used) {
+                                aw_used += 1;
+                                let at_path = resource::normal(at_aw);
+                                let model_path = resource::normal(model_aw);
+                                if at_path == model_path {
+                                    new_parts.push(Cow::Borrowed(&src[pair.start..pair.end]));
+                                } else if !shared.contains(&at_path) && exists(model_aw) && placed_set.insert(at_path) {
+                                    placed.push(Placed { at: at_aw.to_string(), model: model_aw.to_string() });
+                                    new_parts.push(Cow::Owned(replace_key(src, &pair, block, "asset", at_aw.as_bytes())));
+                                    vis_changed = true;
+                                } else {
+                                    vis_changed = true;
+                                    stripped_vis = true;
+                                }
+                            } else {
+                                vis_changed = true;
+                                stripped_vis = true;
+                            }
+                            continue;
+                        }
+                        new_parts.push(Cow::Borrowed(&src[pair.start..pair.end]));
+                    }
+                    if vis_changed {
+                        local_edits.push((vis_pair.start..vis_pair.end, rewrite_pair(src, &vis_pair, vis_block, &new_parts)));
+                    }
+                }
+                for &at_aw in own_aw.iter().skip(aw_used) {
+                    let at_path = resource::normal(at_aw);
+                    if !shared.contains(&at_path) && exists(EMPTY_MODEL) && placed_set.insert(at_path) {
+                        placed.push(Placed { at: at_aw.to_string(), model: EMPTY_MODEL.to_string() });
+                    }
+                }
+            }
+            if !local_edits.is_empty() {
+                item_patches.push(ItemPatch { idx, edits: local_edits, reverted_model, stripped_vis });
+            }
+        }
+
+        for patch in item_patches {
+            self.edits[patch.idx].content = splice(&self.edits[patch.idx].content, patch.edits)?;
+            if let Some(model) = patch.reverted_model {
+                self.expected[patch.idx].model = Some(model);
+            }
+            if patch.stripped_vis {
+                self.expected[patch.idx].blocks = None;
+                self.expected[patch.idx].marked.clear();
+            }
+        }
+        self.placed = placed;
+        self.places = places;
+
+        let mut claimed: HashMap<String, String> = self
+            .placed
+            .iter()
+            .map(|entry| (resource::normal(&entry.at), resource::normal(&entry.model)))
+            .collect();
+        let mut bodies_placed: Vec<Placed> = Vec::new();
+        let mut body_patches: Vec<(usize, Range<usize>, Vec<u8>)> = Vec::new();
+        for own in before.items().iter().filter(|item| item.is_default() || before.is_base(item)) {
+            let Some(&idx) = rewritten_by_id.get(own.id) else { continue };
+            let src = self.edits[idx].content.as_slice();
+            let rewritten_block = Block::document(src);
+            let own_vis = own.block.block("visuals").map(|b| before.src_slice(b));
+            let new_vis = rewritten_block.block("visuals").map(|b| &src[b.start()..b.end()]);
+            if own_vis == new_vis {
+                continue;
+            }
+            let Some(vis_pair) = rewritten_block.pairs().find(|pair| is(pair.key, "visuals")) else {
+                continue;
+            };
+            let Some(vis_block) = vis_pair.value.as_block() else { continue };
+            let is_world_courier = own.heroes.is_empty() && before.world_slot(own).as_deref() == Some("courier");
+            if let Some(updated) = crate::bodies::rewrite_visuals(
+                src,
+                own,
+                &vis_pair,
+                vis_block,
+                is_world_courier,
+                &mut claimed,
+                &mut bodies_placed,
+                hero_model,
+                unit_model,
+                exists,
+            ) {
+                body_patches.push((idx, vis_pair.start..vis_pair.end, updated));
+            }
+        }
+        for (idx, range, updated) in body_patches {
+            self.edits[idx].content = splice(&self.edits[idx].content, vec![(range, updated)])?;
+            self.expected[idx].blocks = None;
+            self.expected[idx].marked.clear();
+        }
+        Ok(bodies_placed)
+    }
+
+    pub fn finish(self, before: &ItemsGame<'_>, vanilla: &[u8], collect_sounds: bool) -> Result<(Patched, Vec<crate::sounds::Swap>)> {
+        let raw_edits: Vec<(Range<usize>, Vec<u8>)> = self.edits.into_iter().map(|e| (e.range, e.content)).collect();
+        let bytes = splice(vanilla, raw_edits)?;
+        let after = ItemsGame::parse_fast(&bytes)?;
+        check_parsed(before, &after, &self.expected)?;
+        let wrong = |detail: String| Error::format("the edited item database", detail);
+        for (id, key) in &self.places {
+            let expected = before.item(id).and_then(|item| item.block.str(key));
+            if after.item(id).and_then(|item| item.block.str(key)) != expected {
+                return Err(wrong(format!("item {id} does not name its default model after placement")));
+            }
+        }
+        let swaps = if collect_sounds { crate::sounds::swaps(before, &after) } else { Vec::new() };
+        Ok((Patched { bytes, changes: self.changes, placed: self.placed, bare: self.bare }, swaps))
+    }
 }
 
 pub fn place_models(before: &ItemsGame<'_>, patched: &mut Patched, exists: &dyn Fn(&str) -> bool) -> Result<()> {
@@ -771,14 +1065,12 @@ struct Plan<'g, 'a> {
     persona_visuals: Vec<Pair<'a>>,
 }
 
-fn plan_for<'p, 'g, 'a>(plans: &'p mut Vec<Plan<'g, 'a>>, default: &'g Item<'a>, hero: Option<&str>) -> &'p mut Plan<'g, 'a> {
-    let at = match plans.iter().position(|plan| plan.default.id == default.id) {
-        Some(at) => at,
-        None => {
-            plans.push(Plan { default, hero: hero.map(str::to_string), look: None, effects: Vec::new(), emblem: false, bare: false, persona_base: false, persona_visuals: Vec::new() });
-            plans.len() - 1
-        }
-    };
+fn plan_for<'p, 'g, 'a>(plans: &'p mut Vec<Plan<'g, 'a>>, index: &mut HashMap<&'a str, usize>, default: &'g Item<'a>, hero: Option<&str>) -> &'p mut Plan<'g, 'a> {
+    let at = *index.entry(default.id).or_insert_with(|| {
+        let at = plans.len();
+        plans.push(Plan { default, hero: hero.map(str::to_string), look: None, effects: Vec::new(), emblem: false, bare: false, persona_base: false, persona_visuals: Vec::new() });
+        at
+    });
     &mut plans[at]
 }
 
@@ -843,6 +1135,7 @@ struct Persona<'g, 'a> {
     hero: String,
     item: &'g Item<'a>,
     style: u32,
+    number: u32,
     reported: bool,
     base: &'g Item<'a>,
     base_slot: &'static str,
@@ -897,8 +1190,7 @@ fn personas<'g, 'a>(game: &'g ItemsGame<'a>, picks: &[Pick], live: &dyn Fn(&str,
         if active.iter().any(|(_, known, ..)| known.eq_ignore_ascii_case(hero)) {
             continue;
         }
-        let suffix = items::persona_of(&pick.slot);
-        let Some(number) = suffix.strip_prefix("_persona_").and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Some(number) = items::persona_number_of(&pick.slot) else { continue };
         let has_normal_conflict = picks.iter().any(|other| {
             other.hero.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(hero)) && persona_takes_the_place_of(&other.slot)
         });
@@ -927,7 +1219,11 @@ fn personas<'g, 'a>(game: &'g ItemsGame<'a>, picks: &[Pick], live: &dyn Fn(&str,
             if !live(&hero, slot) {
                 continue;
             }
-            let picked = picks.iter().enumerate().find(|(_, other)| other.hero.as_deref().is_some_and(|owner| owner.eq_ignore_ascii_case(&hero)) && other.slot.eq_ignore_ascii_case(slot));
+            let mut matching = picks.iter().enumerate().filter(|(_, other)| other.hero.as_deref().is_some_and(|owner| owner.eq_ignore_ascii_case(&hero)) && other.slot.eq_ignore_ascii_case(slot));
+            let picked = matching.next();
+            if let Some((_, duplicate)) = matching.next() {
+                return Err(Error::Refused(format!("{} is picked more than once", duplicate.place())));
+            }
             let worn = match picked {
                 Some((at, other)) => {
                     let part = game.item(&other.item).filter(|part| game.fits(part, Some(&hero), slot));
@@ -965,7 +1261,7 @@ fn personas<'g, 'a>(game: &'g ItemsGame<'a>, picks: &[Pick], live: &dyn Fn(&str,
         }
         let mut mapped: Vec<PersonaSlot<'g, 'a>> = worn_by_hero.iter().zip(placed).map(|((slot, default), worn)| PersonaSlot { slot, default, worn }).collect();
         mapped.extend(direct_parts);
-        found.push(Persona { index, hero, item, style, reported, base, base_slot, parts: mapped });
+        found.push(Persona { index, hero, item, style, number, reported, base, base_slot, parts: mapped });
     }
     Ok(found)
 }
@@ -1512,9 +1808,8 @@ struct Expected {
     sockets: Option<usize>,
 }
 
-fn check(before: &ItemsGame<'_>, bytes: &[u8], expected: &[Expected]) -> Result<()> {
+fn check_parsed(before: &ItemsGame<'_>, after: &ItemsGame<'_>, expected: &[Expected]) -> Result<()> {
     let wrong = |detail: String| Error::format("the edited item database", detail);
-    let after = ItemsGame::parse_fast(bytes)?;
     if after.items().len() != before.items().len() || after.raw_sets_len() != before.raw_sets_len() {
         return Err(wrong("the number of items or sets changed".to_string()));
     }

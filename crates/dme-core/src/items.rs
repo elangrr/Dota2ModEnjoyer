@@ -24,6 +24,8 @@ pub struct ItemsGame<'a> {
     raw_sets_len: usize,
     world_slots: Vec<&'a str>,
     hero_defaults: HashMap<(String, String), usize>,
+    hero_slots_index: HashMap<String, Vec<(String, usize)>>,
+    heroes_list: Vec<&'a str>,
     world_defaults: HashMap<String, usize>,
     rarities: Vec<RarityDef<'a>>,
     attached: Vec<AttachedEffect<'a>>,
@@ -238,12 +240,17 @@ pub fn persona_of(slot: &str) -> &str {
     }
 }
 
+pub fn persona_number_of(slot: &str) -> Option<u32> {
+    let suffix = persona_of(slot);
+    suffix.get("_persona_".len()..)?.parse().ok()
+}
+
 impl<'a> ItemsGame<'a> {
     pub fn parse(src: &'a [u8]) -> Result<ItemsGame<'a>> {
         ItemsGame::parse_inner(src, true)
     }
 
-    pub(crate) fn parse_fast(src: &'a [u8]) -> Result<ItemsGame<'a>> {
+    pub fn parse_fast(src: &'a [u8]) -> Result<ItemsGame<'a>> {
         ItemsGame::parse_inner(src, false)
     }
 
@@ -265,7 +272,7 @@ impl<'a> ItemsGame<'a> {
                 rarities = Some(block);
             } else if full && section.key.eq_ignore_ascii_case(b"colors") {
                 colors = Some(block);
-            } else if full && section.key.eq_ignore_ascii_case(ATTACHED_EFFECTS.as_bytes()) {
+            } else if section.key.eq_ignore_ascii_case(ATTACHED_EFFECTS.as_bytes()) {
                 attached.extend(block.pairs().filter_map(read_attached_effect));
             } else if section.key.eq_ignore_ascii_case(b"items") {
                 items.extend(block.pairs().filter_map(read_item));
@@ -304,6 +311,8 @@ impl<'a> ItemsGame<'a> {
             raw_sets_len,
             world_slots,
             hero_defaults: HashMap::new(),
+            hero_slots_index: HashMap::new(),
+            heroes_list: Vec::new(),
             world_defaults: HashMap::new(),
             rarities: if full { rarities.map(|rarities| read_rarities(rarities, colors)).unwrap_or_default() } else { Vec::new() },
             attached,
@@ -314,7 +323,7 @@ impl<'a> ItemsGame<'a> {
             sets_by_key: HashMap::new(),
             sets_by_hero: HashMap::new(),
         };
-        (game.hero_defaults, game.world_defaults) = game.find_defaults();
+        (game.hero_defaults, game.hero_slots_index, game.heroes_list, game.world_defaults) = game.find_defaults();
         if full {
             game.add_bundle_sets();
             game.build_indexes();
@@ -490,16 +499,28 @@ impl<'a> ItemsGame<'a> {
         self.value(item, "item_rarity")
     }
 
-    fn find_defaults(&self) -> (HashMap<(String, String), usize>, HashMap<String, usize>) {
+    #[allow(clippy::type_complexity)]
+    fn find_defaults(&self) -> (HashMap<(String, String), usize>, HashMap<String, Vec<(String, usize)>>, Vec<&'a str>, HashMap<String, usize>) {
         let mut hero_defaults = HashMap::new();
+        let mut hero_slots_index: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        let mut heroes_list: Vec<&'a str> = Vec::new();
         let mut world_defaults: HashMap<String, usize> = HashMap::new();
         for (index, item) in self.items.iter().enumerate() {
             if !item.heroes.is_empty() {
-                if item.is_default()
-                    && let Some(slot) = self.slot(item)
-                {
-                    for hero in &item.heroes {
-                        hero_defaults.entry((hero.to_ascii_lowercase(), slot.clone())).or_insert(index);
+                if item.is_default() {
+                    for &hero in &item.heroes {
+                        if hero.starts_with(HERO_PREFIX) {
+                            heroes_list.push(hero);
+                        }
+                    }
+                    if let Some(slot) = self.slot(item) {
+                        for hero in &item.heroes {
+                            let lower = hero.to_ascii_lowercase();
+                            if let std::collections::hash_map::Entry::Vacant(entry) = hero_defaults.entry((lower.clone(), slot.clone())) {
+                                entry.insert(index);
+                                hero_slots_index.entry(lower).or_default().push((slot.clone(), index));
+                            }
+                        }
                     }
                 }
             } else if self.is_base(item)
@@ -511,7 +532,12 @@ impl<'a> ItemsGame<'a> {
                 }
             }
         }
-        (hero_defaults, world_defaults)
+        for slots in hero_slots_index.values_mut() {
+            slots.sort_by_key(|&(_, index)| index);
+        }
+        heroes_list.sort_unstable();
+        heroes_list.dedup();
+        (hero_defaults, hero_slots_index, heroes_list, world_defaults)
     }
 
     pub fn items(&self) -> &[Item<'a>] {
@@ -687,15 +713,11 @@ impl<'a> ItemsGame<'a> {
     }
 
     pub fn hero_slots(&self, hero: &str) -> Vec<(&str, &Item<'a>)> {
-        let hero = hero.to_ascii_lowercase();
-        let mut slots: Vec<(&str, usize)> = self
-            .hero_defaults
-            .iter()
-            .filter(|((owner, _), _)| *owner == hero)
-            .map(|((_, slot), &index)| (slot.as_str(), index))
-            .collect();
-        slots.sort_by_key(|&(_, index)| index);
-        slots.into_iter().map(|(slot, index)| (slot, &self.items[index])).collect()
+        let key = hero.to_ascii_lowercase();
+        self.hero_slots_index
+            .get(&key)
+            .map(|slots| slots.iter().map(|(slot, index)| (slot.as_str(), &self.items[*index])).collect())
+            .unwrap_or_default()
     }
 
     pub fn hero_default_items(&self) -> Vec<(&str, &Item<'a>)> {
@@ -706,6 +728,9 @@ impl<'a> ItemsGame<'a> {
     }
 
     pub fn items_to_pick(&self) -> HashMap<(String, String), usize> {
+        if self.indexed {
+            return self.hero_items.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+        }
         let mut found = HashMap::new();
         for item in self.items.iter().filter(|item| !item.heroes.is_empty() && !item.is_default()) {
             let Some(slot) = self.slot(item) else { continue };
@@ -742,16 +767,7 @@ impl<'a> ItemsGame<'a> {
     }
 
     pub fn heroes(&self) -> Vec<&'a str> {
-        let mut heroes: Vec<&str> = self
-            .items
-            .iter()
-            .filter(|i| i.is_default())
-            .flat_map(|i| i.heroes.iter().copied())
-            .filter(|h| h.starts_with(HERO_PREFIX))
-            .collect();
-        heroes.sort_unstable();
-        heroes.dedup();
-        heroes
+        self.heroes_list.clone()
     }
 }
 

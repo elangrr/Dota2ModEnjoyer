@@ -47,6 +47,7 @@ languages! {
     ru,
 }
 
+#[allow(dead_code, reason = "worker::CatalogWords replaces words::CatalogWords with explicit language")]
 pub mod words;
 
 pub use en::T;
@@ -135,24 +136,45 @@ pub fn fill(text: &str, values: &[(&str, &dyn Display)]) -> String {
     fill_in(current(), text, values)
 }
 
+struct StackBuf {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let take = s.len().min(self.bytes.len() - self.len);
+        self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
 pub fn fill_in(language: &Language, text: &str, values: &[(&str, &dyn Display)]) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(text.len() + 16);
     let mut rest = text;
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let Some(close) = rest[open..].find('}').map(|close| open + close) else { break };
         let inside = &rest[open + 1..close];
-        let mut parts = inside.split('|');
-        let name = parts.next().unwrap_or_default();
-        let forms: Vec<&str> = parts.collect();
-        match values.iter().find(|(known, _)| *known == name) {
-            Some((_, value)) if forms.is_empty() => out.push_str(&value.to_string()),
-            Some((_, value)) => {
-                let number = value.to_string().parse::<f64>().unwrap_or(0.0);
-                let form = (language.plural)(number).min(forms.len() - 1);
-                out.push_str(forms[form]);
+        let (name, forms) = match inside.split_once('|') {
+            Some((name, forms)) => (name, Some(forms)),
+            None => (inside, None),
+        };
+        match (values.iter().find(|(known, _)| *known == name), forms) {
+            (Some((_, value)), None) => {
+                let _ = write!(out, "{value}");
             }
-            None => out.push_str(&rest[open..=close]),
+            (Some((_, value)), Some(forms)) => {
+                let mut buf = StackBuf { bytes: [0; 64], len: 0 };
+                let _ = write!(buf, "{value}");
+                let number = std::str::from_utf8(&buf.bytes[..buf.len]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let index = (language.plural)(number);
+                let chosen = forms.split('|').nth(index).or_else(|| forms.rsplit('|').next()).unwrap_or_default();
+                out.push_str(chosen);
+            }
+            (None, _) => out.push_str(&rest[open..=close]),
         }
         rest = &rest[close + 1..];
     }

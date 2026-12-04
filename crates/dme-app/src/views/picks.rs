@@ -3,7 +3,7 @@ use dme_core::catalog::Catalog;
 use dme_core::loadout::Loadout;
 use eframe::egui::{self, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use super::loadout::{ROW_HEIGHT, Row, RowLook, gaps_note, in_words, row};
+use super::loadout::{ROW_HEIGHT, Row, RowLook, clear_cross, gaps_note, in_words, row};
 use super::{Open, dim, rarity, title_bar};
 use crate::pictures::Pictures;
 use crate::presets::{LONGEST_NAME, Preset};
@@ -39,7 +39,7 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &mut Loadout, pictures: &mu
         answer.changed = true;
         return answer;
     }
-    preset_bar(ui, presets, name, loadout, &mut answer);
+    preset_bar(ui, catalog, presets, name, loadout, &mut answer);
 
     if loadout.is_empty() {
         ui.add_space(ui.available_height() * 0.2);
@@ -118,12 +118,13 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &mut Loadout, pictures: &mu
     answer
 }
 
-fn preset_bar(ui: &mut Ui, presets: &[Preset], name: &mut String, loadout: &Loadout, answer: &mut Answer) {
+fn preset_bar(ui: &mut Ui, catalog: &Catalog, presets: &[Preset], name: &mut String, loadout: &Loadout, answer: &mut Answer) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         ui.label(dim(tr!(Presets)));
         for (place, preset) in presets.iter().enumerate() {
-            let worn = !loadout.is_empty() && dme_core::loadout::same_picks(loadout.picks(), &preset.picks);
+            let settled: Vec<Pick> = preset.picks.iter().filter_map(|pick| catalog.settled(pick)).collect();
+            let worn = !loadout.is_empty() && !settled.is_empty() && dme_core::loadout::same_picks(loadout.picks(), &settled);
             let said = preset_chip(ui, &preset.name, preset.picks.len(), worn);
             if said.used && !worn {
                 answer.use_preset = Some(place);
@@ -162,11 +163,12 @@ fn preset_chip(ui: &mut Ui, name: &str, picks: usize, worn: bool) -> ChipAnswer 
     let text = ui.painter().layout_no_wrap(format!("{name}  ·  {picks}"), FontId::proportional(13.5), theme::text());
     let (rect, response) = ui.allocate_exact_size(vec2(text.size().x + 22.0 + CROSS, 28.0), Sense::click());
     let cross = egui::Rect::from_center_size(pos2(rect.right() - CROSS / 2.0 - 3.0, rect.center().y), vec2(20.0, 20.0));
-    let on_cross = ui.interact(cross, response.id.with("forget"), Sense::click());
+    let cross_id = response.id.with("forget");
+    let on_cross_hover = ui.rect_contains_pointer(cross);
     if ui.is_rect_visible(rect) {
         let (fill, line, ink) = if worn {
             (theme::card_picked(), theme::accent(), theme::text())
-        } else if response.hovered() || on_cross.hovered() {
+        } else if response.hovered() || on_cross_hover {
             (theme::card_hover(), theme::line(), theme::text())
         } else {
             (theme::card(), theme::line(), theme::text_dim())
@@ -176,16 +178,9 @@ fn preset_chip(ui: &mut Ui, name: &str, picks: usize, worn: bool) -> ChipAnswer 
         painter.rect_filled(rect, round, fill);
         painter.rect_stroke(rect, round, Stroke::new(1.0, line), StrokeKind::Inside);
         painter.galley_with_override_text_color(pos2(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, ink);
-        if on_cross.hovered() {
-            painter.circle_filled(cross.center(), 10.0, theme::line());
-        }
-        let stroke = Stroke::new(1.4, if on_cross.hovered() { theme::text() } else { Color32::from_gray(120) });
-        let (center, arm) = (cross.center(), 3.5);
-        painter.line_segment([center + vec2(-arm, -arm), center + vec2(arm, arm)], stroke);
-        painter.line_segment([center + vec2(-arm, arm), center + vec2(arm, -arm)], stroke);
     }
+    let on_cross = clear_cross(ui, cross, cross_id, 3.5, 1.4, Color32::from_gray(120), tr!(ForgetPresetHint));
     let mut forgotten = on_cross.clicked();
-    on_cross.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr!(ForgetPresetHint));
     let used = response.clicked() && !forgotten;
     let hint = if worn { tr!(PresetWorn) } else { tr!(PresetPick) };
     let mut shared = false;

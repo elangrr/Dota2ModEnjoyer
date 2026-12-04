@@ -2,6 +2,16 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 0.6.3
+
+- Made the app open faster with a local catalog cache, smoothed out scrolling and frame times on Draft and Builds, sped up Play, and enabled gzip compression for faster data downloads.
+- Added a refresh button beside the STRATZ and OpenDota credit on Draft and Builds so you can pull fresh numbers right away without waiting 24 hours.
+- Fixed Captain's Mode bugs when the draft is full, when switching First Pick mid-draft, and when switching between All Pick and Captain's Mode.
+- Fixed Builds cutting off Tier 3 and Tier 4 neutral items and situational items in narrow windows.
+- Fixed share codes rejecting picks that include seasonal trees, and fixed preset and persona syncing when applying presets or share codes.
+- Fixed Kez and Largo talent pick rates and support role numbers on the next weekly data update.
+- Made mod package writing safer against interrupted writes and fixed rare modal keyboard, focus, picture reload, and window sizing bugs.
+
 ## 0.6.2
 
 - Fixed Tiny sets, custom lane creeps, Roshan, and Techies mines freezing in matches. Press Play once after updating to rebuild your picks.

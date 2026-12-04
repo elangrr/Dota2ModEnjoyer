@@ -10,14 +10,13 @@ use eframe::egui;
 
 use crate::Options;
 use crate::crash;
+use crate::http;
 use crate::worker::Failure;
 
 const TRIAL_SOURCE: Option<&str> = option_env!("DME_UPDATE_TRIAL");
 
 const ASK_EVERY: Duration = Duration::from_secs(5 * 60);
 const TRIAL_ASK_EVERY: Duration = if cfg!(test) { Duration::from_millis(40) } else { Duration::from_secs(10) };
-const TRIAL_STEPS: u64 = 20;
-const TRIAL_STEP: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(250) };
 
 fn built_in_trial() -> Option<&'static str> {
     TRIAL_SOURCE.map(str::trim).filter(|source| !source.is_empty())
@@ -119,7 +118,7 @@ impl Updater {
         let (outbox, ctx) = (self.outbox.clone(), ctx.clone());
         let every = if trial { TRIAL_ASK_EVERY } else { ASK_EVERY };
         let wanted = Arc::downgrade(&self.alive);
-        spawn("update check", move || {
+        http::spawn("update check", move || {
             let mut offered: Option<String> = None;
             let mut first = true;
             while wanted.upgrade().is_some() {
@@ -150,7 +149,7 @@ impl Updater {
         self.progress = None;
         let (trial, version) = (self.trial, self.version.clone());
         let (outbox, ctx) = (self.outbox.clone(), ctx.clone());
-        spawn("update", move || {
+        http::spawn("update", move || {
             let mut hundredths = Hundredths { all: manifest.size, told: None };
             let mut come = |bytes: u64| {
                 if let Some(news) = hundredths.news(bytes) {
@@ -159,7 +158,7 @@ impl Updater {
                 }
             };
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let file = fetch_counting(&manifest.url, update::RELEASE_LIMIT, trial, Some(&mut come)).map_err(|error| (error, None))?;
+                let file = http::fetch_counting(&manifest.url, update::RELEASE_LIMIT, trial, Some(&mut come)).map_err(|error| (error, None))?;
                 manifest.check_file(&file).map_err(|error| (error.to_string(), None))?;
                 let app = std::env::current_exe().map_err(|error| (format!("the app could not tell where its own file is: {error}"), None))?;
                 update::install(&app, &file).map_err(|error| (error.to_string(), installing_in_plain_words(&error)))
@@ -198,7 +197,7 @@ impl Hundredths {
 }
 
 fn look(source: &str, trial: bool, version: &str) -> News {
-    let found = fetch(source, update::MANIFEST_LIMIT, trial).and_then(|bytes| {
+    let found = http::fetch(source, update::MANIFEST_LIMIT, trial).and_then(|bytes| {
         let manifest = Manifest::parse(&bytes).map_err(|error| error.to_string())?;
         let key = if trial { "" } else { update::PUBLIC_KEY };
         manifest.check_signature(key).map_err(|error| error.to_string())?;
@@ -253,7 +252,7 @@ pub fn clean_up() {
     if update::clean_up(&app) {
         return;
     }
-    spawn("update cleanup", move || {
+    http::spawn("update cleanup", move || {
         for _ in 0..TRIES {
             std::thread::sleep(PAUSE);
             if update::clear_replaced(&app) {
@@ -261,10 +260,6 @@ pub fn clean_up() {
             }
         }
     });
-}
-
-pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().name(name.to_string()).spawn(work).expect("a thread can be started");
 }
 
 fn installing_in_plain_words(error: &dme_core::Error) -> Option<&'static str> {
@@ -288,144 +283,6 @@ fn failure(version: &str, address: &str, error: &str) -> Failure {
     }
 }
 
-pub(crate) fn fetch(address: &str, limit: usize, testing: bool) -> Result<Vec<u8>, String> {
-    fetch_counting(address, limit, testing, None)
-}
-
-fn fetch_counting(address: &str, limit: usize, testing: bool, mut come: Option<&mut dyn FnMut(u64)>) -> Result<Vec<u8>, String> {
-    if !update::may_fetch(address, testing) {
-        return Err(format!("{address} is not an https address"));
-    }
-    if update::is_at(address, "https://") || update::is_at(address, "http://") {
-        return http::get(address, limit, &mut |bytes| {
-            if let Some(come) = come.as_mut() {
-                come(bytes);
-            }
-        });
-    }
-    let file = std::fs::read(PathBuf::from(address)).map_err(|error| format!("{address} could not be read: {error}"))?;
-    if file.len() > limit {
-        return Err(too_large(limit));
-    }
-    if let Some(come) = come {
-        for step in 1..=TRIAL_STEPS {
-            std::thread::sleep(TRIAL_STEP);
-            come(file.len() as u64 * step / TRIAL_STEPS);
-        }
-    }
-    Ok(file)
-}
-
-fn too_large(limit: usize) -> String {
-    format!("what came is larger than the {limit} bytes it could be at most")
-}
-
-#[cfg(windows)]
-mod http {
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::Networking::WinHttp::{
-        URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    };
-
-    const PATIENCE: i32 = 20_000;
-
-    struct Handle(*mut c_void);
-
-    impl Handle {
-        fn of(handle: *mut c_void, what: &str) -> Result<Handle, String> {
-            if handle.is_null() { Err(failed(what)) } else { Ok(Handle(handle)) }
-        }
-    }
-
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            unsafe { WinHttpCloseHandle(self.0) };
-        }
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain([0]).collect()
-    }
-
-    fn failed(what: &str) -> String {
-        format!("{what} did not work (Windows error {})", unsafe { GetLastError() })
-    }
-
-    pub fn get(address: &str, limit: usize, come: &mut dyn FnMut(u64)) -> Result<Vec<u8>, String> {
-        let address_wide = wide(address);
-        let (mut host, mut path, mut query) = ([0u16; 256], [0u16; 2048], [0u16; 2048]);
-        let mut parts: URL_COMPONENTS = unsafe { std::mem::zeroed() };
-        parts.dwStructSize = size_of::<URL_COMPONENTS>() as u32;
-        (parts.lpszHostName, parts.dwHostNameLength) = (host.as_mut_ptr(), host.len() as u32);
-        (parts.lpszUrlPath, parts.dwUrlPathLength) = (path.as_mut_ptr(), path.len() as u32);
-        (parts.lpszExtraInfo, parts.dwExtraInfoLength) = (query.as_mut_ptr(), query.len() as u32);
-        if unsafe { WinHttpCrackUrl(address_wide.as_ptr(), 0, 0, &mut parts) } == 0 {
-            return Err(failed("reading the address"));
-        }
-        let mut object: Vec<u16> = path.iter().copied().take_while(|&unit| unit != 0).chain(query.iter().copied().take_while(|&unit| unit != 0)).collect();
-        object.push(0);
-        let secure = if parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS { WINHTTP_FLAG_SECURE } else { 0 };
-
-        let agent = wide(concat!("Dota2ModEnjoyer/", env!("CARGO_PKG_VERSION")));
-        unsafe {
-            let session = Handle::of(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0), "getting ready to reach the internet")?;
-            WinHttpSetTimeouts(session.0, PATIENCE, PATIENCE, PATIENCE, PATIENCE);
-            let connection = Handle::of(WinHttpConnect(session.0, host.as_ptr(), parts.nPort, 0), "reaching the server")?;
-            let request = Handle::of(WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), object.as_ptr(), null(), null(), null(), secure), "asking the server")?;
-            if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0 {
-                return Err(failed("reaching the server"));
-            }
-            if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
-                return Err(failed("waiting for the server's answer"));
-            }
-            let (mut status, mut size) = (0u32, size_of::<u32>() as u32);
-            let level = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
-            if WinHttpQueryHeaders(request.0, level, null(), (&raw mut status).cast(), &mut size, null_mut()) == 0 {
-                return Err(failed("reading the server's answer"));
-            }
-            if status != 200 {
-                return Err(format!("the server answered {status} where 200 says that all is well"));
-            }
-            let mut body = Vec::new();
-            loop {
-                let mut coming = 0u32;
-                if WinHttpQueryDataAvailable(request.0, &mut coming) == 0 {
-                    return Err(failed("receiving"));
-                }
-                if coming == 0 {
-                    return Ok(body);
-                }
-                let have = body.len();
-                if have + coming as usize > limit {
-                    return Err(super::too_large(limit));
-                }
-                body.resize(have + coming as usize, 0);
-                let mut got = 0u32;
-                if WinHttpReadData(request.0, body[have..].as_mut_ptr().cast(), coming, &mut got) == 0 {
-                    return Err(failed("receiving"));
-                }
-                body.truncate(have + got as usize);
-                if got == 0 {
-                    return Ok(body);
-                }
-                come(body.len() as u64);
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-mod http {
-    pub fn get(_address: &str, _limit: usize, _come: &mut dyn FnMut(u64)) -> Result<Vec<u8>, String> {
-        Err("this app fetches its updates on Windows only".to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,20 +297,6 @@ mod tests {
         assert!(installing_in_plain_words(&io("write", 112)).is_some_and(|said| said.contains("disk is full")));
         assert_eq!(installing_in_plain_words(&io("write", 3)), None, "said as it is");
         assert_eq!(installing_in_plain_words(&dme_core::Error::Refused("no".to_string())), None);
-    }
-
-    #[test]
-    fn a_test_may_fetch_from_a_file_and_a_player_may_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("update.json");
-        std::fs::write(&file, b"twelve bytes").unwrap();
-        let address = file.to_string_lossy().into_owned();
-        assert_eq!(fetch(&address, 64, true).unwrap(), b"twelve bytes");
-        assert_eq!(fetch(&address, 12, true).unwrap().len(), 12);
-        assert!(fetch(&address, 11, true).unwrap_err().contains("larger"), "more than was asked for is refused");
-        assert!(fetch(&address, 64, false).unwrap_err().contains("not an https address"));
-        assert!(fetch("http://127.0.0.1:1/update.json", 64, false).unwrap_err().contains("not an https address"), "nothing is asked of the network");
-        assert!(fetch(&dir.path().join("missing.json").to_string_lossy(), 64, true).is_err());
     }
 
     #[test]
@@ -540,11 +383,11 @@ mod tests {
         std::fs::write(&file, vec![7u8; 1000]).unwrap();
         let address = file.to_string_lossy().into_owned();
         let mut told = Vec::new();
-        let fetched = fetch_counting(&address, 4096, true, Some(&mut |bytes| told.push(bytes))).unwrap();
+        let fetched = http::fetch_counting(&address, 4096, true, Some(&mut |bytes| told.push(bytes))).unwrap();
         assert_eq!(fetched.len(), 1000);
-        assert_eq!(told.len() as u64, TRIAL_STEPS);
+        assert_eq!(told.len() as u64, http::TRIAL_STEPS);
         assert!(told.windows(2).all(|pair| pair[0] < pair[1]) && told.last() == Some(&1000), "{told:?}");
-        assert_eq!(fetch(&address, 4096, true).unwrap(), fetched);
+        assert_eq!(http::fetch(&address, 4096, true).unwrap(), fetched);
 
         let mut hundredths = Hundredths { all: 1000, told: None };
         let progress = |news: Option<News>| match news {

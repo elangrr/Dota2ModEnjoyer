@@ -99,7 +99,9 @@ fn pick_of(line: &str) -> Option<Pick> {
         Some(_) => return None,
         None => (what, 0),
     };
-    if !number(item) {
+    let tree_key = |text: &str| !text.is_empty() && text.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'));
+    let valid_item = if owner.is_empty() && slot == crate::trees::SLOT { tree_key(item) } else { number(item) };
+    if !valid_item {
         return None;
     }
     let pick = match owner {
@@ -152,6 +154,8 @@ mod tests {
             Pick::world("courier", "10003").styled(1).with_effect(Some(15)),
             Pick::world("fx_teleport", "17482").styled(2),
             Pick::world("emblem", "12996"),
+            Pick::world("trees", "autumn"),
+            Pick::world("map_effect", "18945"),
         ]
     }
 

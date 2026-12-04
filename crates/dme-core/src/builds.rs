@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::heroes::HERO_FILES;
 use crate::kv::{self, Block, Value};
 use crate::names::Names;
-use crate::vpk::Archive;
+use crate::vpk::{Archive, OpenFiles};
 
 pub const BUILDS_FILE: &str = "builds.json";
 
@@ -179,6 +179,7 @@ struct Header {
 
 #[derive(Deserialize)]
 struct File {
+    format: u32,
     made: u64,
     #[serde(default)]
     source: String,
@@ -282,11 +283,18 @@ pub struct Builds {
 impl Builds {
     pub fn parse(bytes: &[u8]) -> Result<Builds> {
         let wrong = |detail: &str| Error::format(WHAT, detail);
-        let header: Header = serde_json::from_slice(bytes).map_err(|error| wrong(&error.to_string()))?;
-        if header.format != FORMAT {
+        let file: File = match serde_json::from_slice(bytes) {
+            Ok(file) => file,
+            Err(error) => {
+                if serde_json::from_slice::<Header>(bytes).is_ok_and(|header| header.format != FORMAT) {
+                    return Err(wrong("they are of a shape this version of the app does not read"));
+                }
+                return Err(wrong(&error.to_string()));
+            }
+        };
+        if file.format != FORMAT {
             return Err(wrong("they are of a shape this version of the app does not read"));
         }
-        let file: File = serde_json::from_slice(bytes).map_err(|error| wrong(&error.to_string()))?;
         let named = |names: &[String], entry: &[u64], numbers: usize| -> Result<String> {
             let name = (entry.len() == numbers + 1).then(|| names.get(entry[0] as usize)).flatten();
             name.cloned().ok_or_else(|| wrong("a build names something its lists do not have"))
@@ -534,13 +542,13 @@ impl GameTexts {
     }
 
     pub fn read_in(archive: &Archive, language: &str) -> GameTexts {
-        let file = |path: &str| archive.read(path).ok().flatten().unwrap_or_default();
+        let open = OpenFiles::default();
+        let file = |path: &str| archive.read_keeping_open(path, &open).ok().flatten().unwrap_or_default();
         let mut names = Names::parse(&file(&crate::catalog::names_file("abilities", language)));
         if language != "english" {
-            names.extend(Names::parse(&file(&crate::catalog::names_file("abilities", "english"))));
+            names.parse_into(&file(&crate::catalog::names_file("abilities", "english")));
         }
-        let mut paths: Vec<String> = archive.entries().iter().map(|entry| archive.path_of(entry)).filter(|path| path.to_ascii_lowercase().starts_with(HERO_FILES)).collect();
-        paths.sort();
+        let paths = archive.paths_in_dir(HERO_FILES, None);
         let heroes: Vec<Vec<u8>> = paths.iter().map(|path| file(path)).collect();
         GameTexts { neutral_tiers: neutral_tiers(&file(NEUTRALS_FILE)), ..GameTexts::from_files(names, &heroes, &file(ITEMS_FILE), &file(SKILLS_FILE)) }
     }
@@ -665,11 +673,15 @@ struct TalentValues {
 
 impl TalentValues {
     fn take_in(&mut self, block: Block<'_>, name: &str, owner: Option<&str>) {
+        const PREFIX: &[u8] = b"special_bonus";
         for pair in block.pairs() {
-            let key = String::from_utf8_lossy(pair.key).to_ascii_lowercase();
-            let is_talent = key.starts_with("special_bonus");
+            let is_talent = pair.key.len() >= PREFIX.len() && pair.key[..PREFIX.len()].eq_ignore_ascii_case(PREFIX);
             match pair.value {
                 Value::Str(value) => {
+                    if !is_talent && owner.is_none() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(pair.key).to_ascii_lowercase();
                     let value = String::from_utf8_lossy(value).trim().to_string();
                     if is_talent {
                         self.by_talent.entry(key).or_default().push((name.to_string(), value));
@@ -678,7 +690,10 @@ impl TalentValues {
                         self.by_talent.entry(owner.to_string()).or_default().push((named, value));
                     }
                 }
-                Value::Block(inner) => self.take_in(inner, &key, if is_talent { Some(&key) } else { owner }),
+                Value::Block(inner) => {
+                    let key = String::from_utf8_lossy(pair.key).to_ascii_lowercase();
+                    self.take_in(inner, &key, if is_talent { Some(&key) } else { owner });
+                }
             }
         }
     }

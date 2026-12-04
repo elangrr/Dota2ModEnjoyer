@@ -10,26 +10,63 @@ const INTERFACE_PICTURES: &str = "panorama/images/";
 
 const WHAT: &str = "a compiled file of the game's";
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockInfo {
+    pub name: [u8; 4],
+    pub entry: usize,
+    pub start: usize,
+    pub len: usize,
+}
+
+impl BlockInfo {
+    pub fn end(self) -> Option<usize> {
+        self.start.checked_add(self.len)
+    }
+}
+
+fn read_u32(file: &[u8], at: usize, what: &str) -> Result<usize> {
+    let end = at.checked_add(4).ok_or_else(|| Error::format(what, "the file is cut short"))?;
+    file.get(at..end)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .ok_or_else(|| Error::format(what, "the file is cut short"))
+}
+
+pub(crate) fn block_table(file: &[u8], what: &str) -> Result<Vec<BlockInfo>> {
+    let cut_short = || Error::format(what, "the file is cut short");
+    let blocks_at = 8usize.checked_add(read_u32(file, 8, what)?).ok_or_else(cut_short)?;
+    let block_count = read_u32(file, 12, what)?.min(64);
+    let table_bytes = block_count.checked_mul(12).ok_or_else(cut_short)?;
+    let table_end = blocks_at.checked_add(table_bytes).ok_or_else(cut_short)?;
+    if table_end > file.len() {
+        return Err(cut_short());
+    }
+    let mut blocks = Vec::with_capacity(block_count);
+    for index in 0..block_count {
+        let entry = blocks_at + 12 * index;
+        let name: [u8; 4] = file[entry..entry + 4].try_into().map_err(|_| cut_short())?;
+        let rel = read_u32(file, entry + 4, what)?;
+        let len = read_u32(file, entry + 8, what)?;
+        let start = entry.checked_add(4).and_then(|a| a.checked_add(rel)).ok_or_else(cut_short)?;
+        let _ = start.checked_add(len).ok_or_else(cut_short)?;
+        blocks.push(BlockInfo { name, entry, start, len });
+    }
+    Ok(blocks)
+}
+
+pub(crate) fn find_block(file: &[u8], tag: &[u8; 4], what: &str) -> Result<Option<BlockInfo>> {
+    Ok(block_table(file, what)?.into_iter().rfind(|b| &b.name == tag))
+}
+
 pub fn references(file: &[u8]) -> Result<Vec<String>> {
     let cut_short = || Error::format(WHAT, "the file is cut short");
-    let u32_at = |at: usize| file.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(cut_short);
-
-    let blocks_at = 8 + u32_at(8)?;
-    let block_count = u32_at(12)?;
-    let mut list = None;
-    for index in 0..block_count.min(64) {
-        let entry = blocks_at + 12 * index;
-        if file.get(entry..entry + 4).ok_or_else(cut_short)? == b"RERL" {
-            list = Some(entry + 4 + u32_at(entry + 4)?);
-        }
-    }
-    let Some(list) = list else { return Ok(Vec::new()) };
-    let entries = list + u32_at(list)?;
-    let count = u32_at(list + 4)?;
+    let Some(rerl) = find_block(file, b"RERL", WHAT)? else { return Ok(Vec::new()) };
+    let list = rerl.start;
+    let entries = list.checked_add(read_u32(file, list, WHAT)?).ok_or_else(cut_short)?;
+    let count = read_u32(file, list.checked_add(4).ok_or_else(cut_short)?, WHAT)?;
     let mut found = Vec::new();
     for index in 0..count.min(100_000) {
-        let at = entries + 16 * index + 8;
-        let path_at = at + u32_at(at)?;
+        let at = index.checked_mul(16).and_then(|off| entries.checked_add(off)).and_then(|e| e.checked_add(8)).ok_or_else(cut_short)?;
+        let path_at = at.checked_add(read_u32(file, at, WHAT)?).ok_or_else(cut_short)?;
         let rest = file.get(path_at..).ok_or_else(cut_short)?;
         let path = &rest[..rest.iter().position(|&byte| byte == 0).ok_or_else(cut_short)?];
         found.push(String::from_utf8_lossy(path).into_owned());
@@ -94,24 +131,15 @@ pub fn redirect_references(file: &[u8], map: &HashMap<String, String>) -> Result
         return Ok(None);
     }
     let cut_short = || Error::format(WHAT, "the file is cut short");
-    let u32_at = |at: usize| file.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(cut_short);
-    let blocks_at = 8 + u32_at(8)?;
-    let block_count = u32_at(12)?;
-    let mut list = None;
-    for index in 0..block_count.min(64) {
-        let entry = blocks_at + 12 * index;
-        if file.get(entry..entry + 4).ok_or_else(cut_short)? == b"RERL" {
-            list = Some(entry + 4 + u32_at(entry + 4)?);
-        }
-    }
-    let Some(list) = list else { return Ok(None) };
-    let entries = list + u32_at(list)?;
-    let count = u32_at(list + 4)?;
+    let Some(rerl) = find_block(file, b"RERL", WHAT)? else { return Ok(None) };
+    let list = rerl.start;
+    let entries = list.checked_add(read_u32(file, list, WHAT)?).ok_or_else(cut_short)?;
+    let count = read_u32(file, list.checked_add(4).ok_or_else(cut_short)?, WHAT)?;
     let mut hits: Vec<(usize, usize, usize, &str)> = Vec::new();
     for index in 0..count.min(100_000) {
-        let entry_start = entries + 16 * index;
-        let at = entry_start + 8;
-        let path_at = at + u32_at(at)?;
+        let entry_start = index.checked_mul(16).and_then(|off| entries.checked_add(off)).ok_or_else(cut_short)?;
+        let at = entry_start.checked_add(8).ok_or_else(cut_short)?;
+        let path_at = at.checked_add(read_u32(file, at, WHAT)?).ok_or_else(cut_short)?;
         let rest = file.get(path_at..).ok_or_else(cut_short)?;
         let len = rest.iter().position(|&byte| byte == 0).ok_or_else(cut_short)?;
         let raw = std::str::from_utf8(&rest[..len]).unwrap_or("");
@@ -144,35 +172,26 @@ const NAMING: [&str; 3] = [".vpcf", ".vmat", ".vmdl"];
 const RERL_PREFIX_BYTES: usize = 16 * 1024;
 
 fn references_from_prefix(prefix: &[u8]) -> Option<Vec<String>> {
-    let u32_at = |at: usize| -> Option<usize> {
-        prefix.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-    };
-    let blocks_at = 8usize.checked_add(u32_at(8)?)?;
-    let block_count = u32_at(12)?.min(64);
-    let table_end = blocks_at.checked_add(12 * block_count)?;
-    if table_end > prefix.len() {
-        return None;
-    }
-    let mut rerl: Option<(usize, usize)> = None;
-    for index in 0..block_count {
-        let entry = blocks_at + 12 * index;
-        if &prefix[entry..entry + 4] == b"RERL" {
-            let start = entry + 4 + u32_at(entry + 4)?;
-            let len = u32_at(entry + 8)?;
-            rerl = Some((start, len));
-        }
-    }
-    let Some((start, len)) = rerl else {
+    let Some(rerl) = find_block(prefix, b"RERL", WHAT).ok()? else {
         return Some(Vec::new());
     };
-    if start.checked_add(len).is_some_and(|end| end <= prefix.len()) {
+    if rerl.end().is_some_and(|end| end <= prefix.len()) {
         references(prefix).ok()
     } else {
         None
     }
 }
 
-type NameIndex = HashMap<(String, String), Vec<u32>>;
+fn hash_lower(bytes: &[u8]) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for &b in bytes {
+        hash ^= b.to_ascii_lowercase() as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+type NameIndex = HashMap<(u64, u64), Vec<u32>>;
 
 pub struct Wholeness<'a> {
     archive: &'a Archive,
@@ -206,29 +225,44 @@ impl<'a> Wholeness<'a> {
     fn stand_in(&self, compiled: &str) -> Option<String> {
         let (folders, file) = compiled.rsplit_once('/')?;
         let (name, ext) = file.rsplit_once('.')?;
-        let wanted: Vec<&str> = folders.split('/').collect();
-        let one_folder_apart = |path: &str| {
-            let there: Vec<&str> = path.rsplit_once('/').map_or(Vec::new(), |(folders, _)| folders.split('/').collect());
-            there.len() == wanted.len() && there.iter().zip(&wanted).filter(|(there, wanted)| !there.eq_ignore_ascii_case(wanted)).count() == 1
+        let wanted: Vec<&[u8]> = folders.split('/').map(str::as_bytes).collect();
+        let one_folder_apart = |dir: &[u8]| {
+            if dir.is_empty() {
+                return false;
+            }
+            let mut count = 0usize;
+            let mut diffs = 0usize;
+            for part in dir.split(|&b| b == b'/' || b == b'\\') {
+                let Some(&want) = wanted.get(count) else { return false };
+                if !part.eq_ignore_ascii_case(want) {
+                    diffs += 1;
+                    if diffs > 1 {
+                        return false;
+                    }
+                }
+                count += 1;
+            }
+            count == wanted.len() && diffs == 1
         };
         let mut by_name = self.by_name.borrow_mut();
         let index = by_name.get_or_insert_with(|| {
             let entries = self.archive.entries();
-            let mut map: HashMap<(String, String), Vec<u32>> = HashMap::with_capacity(entries.len() / 2);
+            let mut map: NameIndex = HashMap::with_capacity(entries.len() / 2);
             for (idx, entry) in entries.iter().enumerate() {
                 let (_, n, e) = self.archive.entry_parts(entry);
-                let n = String::from_utf8_lossy(n).to_ascii_lowercase();
-                let e = String::from_utf8_lossy(e).to_ascii_lowercase();
-                map.entry((n, e)).or_default().push(idx as u32);
+                map.entry((hash_lower(n), hash_lower(e))).or_default().push(idx as u32);
             }
             map
         });
-        let candidates = index.get(&(name.to_ascii_lowercase(), ext.to_ascii_lowercase()))?;
+        let (name_b, ext_b) = (name.as_bytes(), ext.as_bytes());
+        let candidates = index.get(&(hash_lower(name_b), hash_lower(ext_b)))?;
         let entries = self.archive.entries();
-        let mut near = candidates
-            .iter()
-            .map(|&idx| self.archive.path_of(&entries[idx as usize]))
-            .filter(|path| one_folder_apart(path));
+        let mut near = candidates.iter().filter_map(|&idx| {
+            let entry = &entries[idx as usize];
+            let (dir, n, e) = self.archive.entry_parts(entry);
+            (n.eq_ignore_ascii_case(name_b) && e.eq_ignore_ascii_case(ext_b) && one_folder_apart(dir))
+                .then(|| self.archive.path_of(entry))
+        });
         let found = near.next()?;
         near.next().is_none().then_some(found)
     }

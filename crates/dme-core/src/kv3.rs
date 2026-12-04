@@ -7,6 +7,8 @@ const TRAILER: u32 = 0xFFEE_DD00;
 const HEADER: usize = 20 + 25 * 4;
 const UNPACKED: u32 = 0;
 const LZ4: u32 = 1;
+const MAX_DEPTH: usize = 64;
+const MAX_PREALLOC: usize = 4096;
 
 pub const ZERO: u8 = kind::INT_ZERO;
 
@@ -73,25 +75,67 @@ pub struct Compiled<'a> {
     data: std::ops::Range<usize>,
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
+pub(crate) fn u32_at_what(bytes: &[u8], at: usize, what: &str) -> Result<u32> {
+    let end = at.checked_add(4).ok_or_else(|| Error::format(what, "the file is cut short"))?;
     bytes
-        .get(at..at + 4)
+        .get(at..end)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| Error::format(WHAT, "the file is cut short"))
+        .ok_or_else(|| Error::format(what, "the file is cut short"))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
+    u32_at_what(bytes, at, WHAT)
+}
+
+pub(crate) fn checked_take<'b>(buffer: &'b [u8], at: usize, len: usize, what: &str) -> Result<&'b [u8]> {
+    at.checked_add(len)
+        .and_then(|end| buffer.get(at..end))
+        .ok_or_else(|| Error::format(what, "its values are cut short"))
+}
+
+pub(crate) fn read_c_strings<'b>(blob: &'b [u8], count: usize, what: &str) -> Result<(Vec<String>, &'b [u8])> {
+    let mut strings = Vec::with_capacity(count.min(blob.len()).min(MAX_PREALLOC));
+    let mut rest = blob;
+    for _ in 0..count {
+        let end = rest.iter().position(|&byte| byte == 0).ok_or_else(|| Error::format(what, "its values are cut short"))?;
+        strings.push(String::from_utf8(rest[..end].to_vec()).map_err(|_| Error::format(what, "a string is not UTF-8"))?);
+        rest = &rest[end + 1..];
+    }
+    Ok((strings, rest))
+}
+
+#[derive(Default)]
+pub(crate) struct StringTable {
+    pub strings: Vec<String>,
+    index: std::collections::HashMap<String, i32>,
+}
+
+impl StringTable {
+    pub fn from_existing(strings: Vec<String>) -> Self {
+        let index = strings.iter().enumerate().rev().map(|(i, text)| (text.clone(), i as i32)).collect();
+        StringTable { strings, index }
+    }
+
+    pub fn intern(&mut self, text: &str) -> i32 {
+        if let Some(&index) = self.index.get(text) {
+            return index;
+        }
+        let index = self.strings.len() as i32;
+        self.strings.push(text.to_string());
+        self.index.insert(text.to_string(), index);
+        index
+    }
 }
 
 impl<'a> Compiled<'a> {
     pub fn parse(file: &'a [u8]) -> Result<Compiled<'a>> {
-        let blocks_at = 8 + u32_at(file, 8)? as usize;
-        let count = u32_at(file, 12)? as usize;
+        let blocks = crate::resource::block_table(file, WHAT)?;
         let mut found = None;
-        let mut last_end = 0;
-        for index in 0..count.min(64) {
-            let entry = blocks_at + 12 * index;
-            let start = entry + 4 + u32_at(file, entry + 4)? as usize;
-            let end = start + u32_at(file, entry + 8)? as usize;
-            if file.get(entry..entry + 4) == Some(b"DATA") {
-                found = Some((entry, start..end));
+        let mut last_end = 0usize;
+        for block in blocks {
+            let end = block.end().ok_or_else(|| Error::format(WHAT, "the file is cut short"))?;
+            if &block.name == b"DATA" {
+                found = Some((block.entry, block.start..end));
             }
             last_end = last_end.max(end);
         }
@@ -163,7 +207,7 @@ fn align(at: usize, to: usize) -> usize {
 pub fn read(block: &[u8]) -> Result<Value> {
     let (header, first, second) = unpack(block)?;
     let mut reader = Reader::new(&header, &first, &second)?;
-    let value = reader.value(None)?;
+    let value = reader.value(None, 0)?;
     reader.finish()?;
     Ok(value)
 }
@@ -225,8 +269,7 @@ const KINDS: usize = 5;
 
 impl<'b> Reader<'b> {
     fn new(header: &Header, first: &'b [u8], second: &'b [u8]) -> Result<Reader<'b>> {
-        let cut_short = || Error::format(WHAT, "its values are cut short");
-        let take = |buffer: &'b [u8], at: usize, len: usize| at.checked_add(len).and_then(|end| buffer.get(at..end)).ok_or_else(cut_short);
+        let take = |buffer: &'b [u8], at: usize, len: usize| checked_take(buffer, at, len, WHAT);
         let string_bytes = header.get(Header::STRING_BYTES);
         let blob = take(first, 0, string_bytes)?;
         let ints_at = align(string_bytes, 4);
@@ -234,13 +277,7 @@ impl<'b> Reader<'b> {
             return Err(Error::format(WHAT, "its first buffer is laid out in a way this tool does not know"));
         }
         let count = u32_at(first, ints_at)? as usize;
-        let mut strings = Vec::with_capacity(count.min(blob.len()));
-        let mut rest = blob;
-        for _ in 0..count {
-            let end = rest.iter().position(|&byte| byte == 0).ok_or_else(cut_short)?;
-            strings.push(String::from_utf8(rest[..end].to_vec()).map_err(|_| Error::format(WHAT, "a string is not UTF-8"))?);
-            rest = &rest[end + 1..];
-        }
+        let (strings, _) = read_c_strings(blob, count, WHAT)?;
         let side_count = header.get(Header::FIRST_EIGHTS);
         let side_at = if side_count > 0 { align(ints_at + 4, 8) } else { ints_at + 4 };
         let side = take(first, side_at, 8 * side_count)?;
@@ -303,7 +340,10 @@ impl<'b> Reader<'b> {
         found.cloned().map(Some).ok_or_else(|| Error::format(WHAT, "a string is not in its list of strings"))
     }
 
-    fn value(&mut self, of: Option<u8>) -> Result<Value> {
+    fn value(&mut self, of: Option<u8>, depth: usize) -> Result<Value> {
+        if depth >= MAX_DEPTH {
+            return Err(Error::format(WHAT, "its values are nested too deeply"));
+        }
         let of = match of {
             Some(of) => of,
             None => self.next(KINDS, 1)?[0],
@@ -322,16 +362,20 @@ impl<'b> Reader<'b> {
             }
             kind::ARRAY => {
                 let len = usize::try_from(self.int()?).map_err(|_| Error::format(WHAT, "an array has a length below zero"))?;
-                Value::Array((0..len).map(|_| self.value(None)).collect::<Result<_>>()?)
+                let mut items = Vec::with_capacity(len.min(MAX_PREALLOC));
+                for _ in 0..len {
+                    items.push(self.value(None, depth + 1)?);
+                }
+                Value::Array(items)
             }
             kind::OBJECT => {
                 let b = self.next(COUNTS, 4)?;
                 let len = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-                let mut members = Vec::with_capacity(len.min(4096));
+                let mut members = Vec::with_capacity(len.min(MAX_PREALLOC));
                 for _ in 0..len {
                     let index = self.int()?;
                     let name = self.string(index)?.ok_or_else(|| Error::format(WHAT, "a member has no name"))?;
-                    members.push((name, self.value(None)?));
+                    members.push((name, self.value(None, depth + 1)?));
                 }
                 Value::Object(members)
             }
@@ -346,7 +390,7 @@ impl<'b> Reader<'b> {
                         }
                         Value::Double(f64::from_le_bytes(self.eight(SIDE)?))
                     } else {
-                        self.value(Some(items))?
+                        self.value(Some(items), depth + 1)?
                     });
                 }
                 Value::Typed(of, items, values)
@@ -367,8 +411,7 @@ impl<'b> Reader<'b> {
 
 #[derive(Default)]
 struct Writer {
-    strings: Vec<String>,
-    index: std::collections::HashMap<String, i32>,
+    strings: StringTable,
     counts: Vec<u8>,
     bytes: Vec<u8>,
     ints: Vec<u8>,
@@ -384,13 +427,7 @@ struct Writer {
 
 impl Writer {
     fn string(&mut self, text: &str) -> i32 {
-        if let Some(&index) = self.index.get(text) {
-            return index;
-        }
-        let index = self.strings.len() as i32;
-        self.strings.push(text.to_string());
-        self.index.insert(text.to_string(), index);
-        index
+        self.strings.intern(text)
     }
 
     fn int(&mut self, value: i32) {
@@ -481,13 +518,13 @@ pub fn write(value: &Value, like: &[u8]) -> Result<Vec<u8>> {
     writer.value(value, None)?;
 
     let mut first = Vec::new();
-    for text in &writer.strings {
+    for text in &writer.strings.strings {
         first.extend_from_slice(text.as_bytes());
         first.push(0);
     }
     let string_bytes = first.len();
     first.resize(align(first.len(), 4), 0);
-    first.extend_from_slice(&(writer.strings.len() as u32).to_le_bytes());
+    first.extend_from_slice(&(writer.strings.strings.len() as u32).to_le_bytes());
     if !writer.side.is_empty() {
         first.resize(align(first.len(), 8), 0);
         first.extend_from_slice(&writer.side);

@@ -92,6 +92,12 @@ impl<T: Send + 'static> Fetcher<T> {
         self.failure.as_ref()
     }
 
+    pub fn refresh_language(&mut self) {
+        if let Some(failure) = &mut self.failure {
+            failure.sentence = crate::lang::t(self.kind.failed).to_string();
+        }
+    }
+
     pub fn wanted(&mut self, ctx: &egui::Context) {
         if self.fetching || self.last_checked.is_some_and(|at| at.elapsed() < FRESH_FOR) {
             return;
@@ -106,7 +112,7 @@ impl<T: Send + 'static> Fetcher<T> {
             self.failure = None;
             let (source, testing, kept, limit, parse) = (self.source.clone(), self.testing, self.kept.clone(), self.kind.limit, self.kind.parse);
             let (outbox, ctx) = (self.outbox.clone(), ctx.clone());
-            http::spawn("fetching", move || {
+            if let Err(error) = http::try_spawn("fetching", move || {
                 let kept_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     std::fs::read(&kept).ok().and_then(|bytes| parse(&bytes).ok())
                 }))
@@ -131,7 +137,12 @@ impl<T: Send + 'static> Fetcher<T> {
                 let fetched = fetch_and_keep(&source, &kept, limit, testing, parse);
                 let _ = outbox.send(Msg::Fetched(fetched));
                 ctx.request_repaint();
-            });
+            }) {
+                self.fetching = false;
+                self.boot_loaded = false;
+                self.last_checked = None;
+                self.failure = Some(self.make_failure(&format!("could not start background thread: {error}")));
+            }
             return;
         }
         if self.read.is_none() || self.testing || !is_fresh(&self.kept, SystemTime::now()) {
@@ -139,7 +150,6 @@ impl<T: Send + 'static> Fetcher<T> {
         }
     }
 
-    #[allow(dead_code, reason = "called by Draft/Builds views or manual refresh actions")]
     pub fn refresh(&mut self, ctx: &egui::Context) {
         self.boot_loaded = true;
         self.last_checked = Some(Instant::now());
@@ -152,11 +162,23 @@ impl<T: Send + 'static> Fetcher<T> {
         self.failure = None;
         let (testing, kept, limit, parse) = (self.testing, self.kept.clone(), self.kind.limit, self.kind.parse);
         let (outbox, ctx) = (self.outbox.clone(), ctx.clone());
-        http::spawn("fetching", move || {
+        if let Err(error) = http::try_spawn("fetching", move || {
             let fetched = fetch_and_keep(&source, &kept, limit, testing, parse);
             let _ = outbox.send(Msg::Fetched(fetched));
             ctx.request_repaint();
-        });
+        }) {
+            self.fetching = false;
+            self.failure = Some(self.make_failure(&format!("could not start background thread: {error}")));
+        }
+    }
+
+    fn make_failure(&self, error: &str) -> Failure {
+        let source = self.source.as_deref().unwrap_or_default();
+        Failure {
+            sentence: crate::lang::t(self.kind.failed).to_string(),
+            english: crate::lang::text_in(crate::lang::LANGUAGES[0], self.kind.failed).to_string(),
+            details: format!("Dota 2 Mod Enjoyer {}\nWhile fetching {source}: {error}", env!("CARGO_PKG_VERSION")),
+        }
     }
 
     pub fn poll(&mut self) {
@@ -176,12 +198,7 @@ impl<T: Send + 'static> Fetcher<T> {
                             self.failure = None;
                         }
                         Err(error) => {
-                            let source = self.source.as_deref().unwrap_or_default();
-                            self.failure = Some(Failure {
-                                sentence: crate::lang::t(self.kind.failed).to_string(),
-                                english: crate::lang::text_in(crate::lang::LANGUAGES[0], self.kind.failed).to_string(),
-                                details: format!("Dota 2 Mod Enjoyer {}\nWhile fetching {source}: {error}", env!("CARGO_PKG_VERSION")),
-                            });
+                            self.failure = Some(self.make_failure(&error));
                         }
                     }
                 }

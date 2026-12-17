@@ -7,7 +7,7 @@ pub fn is_dota_running() -> bool {
 
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
             return false;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();

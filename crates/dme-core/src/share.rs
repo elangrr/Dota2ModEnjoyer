@@ -36,8 +36,25 @@ pub fn code(name: Option<&str>, picks: &[Pick]) -> String {
 }
 
 pub fn read(text: &str) -> Result<Shared, NotACode> {
-    let Some(start) = text.find(PREFIX) else { return Err(if is_of_a_later_version(text) { NotACode::Newer } else { NotACode::Missing }) };
-    let letters: String = text[start + PREFIX.len()..].chars().take_while(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_')).collect();
+    let mut last_err: Option<NotACode> = None;
+    for (start, _) in text.match_indices(PREFIX) {
+        match read_at(&text[start + PREFIX.len()..]) {
+            Ok(shared) => return Ok(shared),
+            Err(err) => {
+                if last_err != Some(NotACode::Newer) {
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+    match last_err {
+        Some(err) => Err(err),
+        None => Err(if is_of_a_later_version(text) { NotACode::Newer } else { NotACode::Missing }),
+    }
+}
+
+fn read_at(rest: &str) -> Result<Shared, NotACode> {
+    let letters: String = rest.chars().take_while(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_')).collect();
     let packed = decode(&letters).ok_or(NotACode::Broken)?;
     let Some(split) = packed.len().checked_sub(4) else { return Err(NotACode::Broken) };
     let (packed, check) = packed.split_at(split);
@@ -70,8 +87,12 @@ fn tidy_name(name: &str) -> String {
 }
 
 fn line(pick: &Pick) -> String {
-    let owner = pick.hero.as_deref().map_or("", items::hero_short_name);
-    let mut line = format!("{owner}.{}={}", pick.slot, pick.item);
+    let owner = pick
+        .hero
+        .as_deref()
+        .map_or_else(String::new, |hero| items::hero_short_name(hero).to_ascii_lowercase());
+    let slot = pick.slot.to_ascii_lowercase();
+    let mut line = format!("{owner}.{slot}={}", pick.item);
     if pick.style > 0 {
         line.push_str(&format!(":{}", pick.style));
     }
@@ -99,8 +120,10 @@ fn pick_of(line: &str) -> Option<Pick> {
         Some(_) => return None,
         None => (what, 0),
     };
-    let tree_key = |text: &str| !text.is_empty() && text.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'));
-    let valid_item = if owner.is_empty() && slot == crate::trees::SLOT { tree_key(item) } else { number(item) };
+    let string_key = |text: &str| !text.is_empty() && text.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'));
+    let is_named_world_slot = owner.is_empty()
+        && (slot.eq_ignore_ascii_case(crate::trees::SLOT) || slot.eq_ignore_ascii_case(crate::trails::SLOT));
+    let valid_item = if is_named_world_slot { string_key(item) } else { number(item) };
     if !valid_item {
         return None;
     }
@@ -236,5 +259,63 @@ mod tests {
         let look: Vec<Pick> = slots.iter().enumerate().map(|(number, slot)| Pick::hero(AXE, slot, &(9040 + number * 7).to_string())).collect();
         let code = code(Some("Axe"), &look);
         assert!(code.len() < 160, "{} letters: {code}", code.len());
+    }
+
+    #[test]
+    fn share_read_scans_past_decoy_prefixes_and_accepts_case_insensitive_trees() {
+        let valid = code(Some("Mine"), &[Pick::hero("NPC_DOTA_HERO_AXE", "Weapon", "9040"), Pick::world("Trees", "autumn")]);
+        let pasted = format!("Share codes start with {PREFIX} (or {PREFIX}bad) — here is mine: {valid}");
+        let shared = read(&pasted).unwrap();
+        assert_eq!(shared.name.as_deref(), Some("Mine"));
+        assert_eq!(shared.picks, [Pick::hero(AXE, "weapon", "9040"), Pick::world("trees", "autumn")]);
+
+        let raw = ".Trees=autumn\n";
+        let mut packed = miniz_oxide::deflate::compress_to_vec(raw.as_bytes(), 10);
+        packed.extend_from_slice(&crc32fast::hash(raw.as_bytes()).to_le_bytes());
+        let hand = format!("{PREFIX}{}", encode(&packed));
+        let parsed = read(&hand).unwrap();
+        assert_eq!(parsed.picks, [Pick::world("Trees", "autumn")]);
+    }
+
+    #[test]
+    fn hero_effect_pick_round_trips_through_share_codes() {
+        let hero_fx = Pick::hero(AXE, crate::apply::HERO_EFFECT_SLOT, "826");
+        assert_eq!(line(&hero_fx), "axe.hero_effect=826");
+        let styled_fx = Pick::hero(WILLOW, crate::apply::HERO_EFFECT_SLOT, "15").styled(1);
+        assert_eq!(line(&styled_fx), "dark_willow.hero_effect=15:1");
+        let picks = vec![hero_fx, styled_fx];
+        let encoded = code(Some("Frostbloom Axe"), &picks);
+        let shared = read(&encoded).unwrap();
+        assert_eq!(shared.name.as_deref(), Some("Frostbloom Axe"));
+        assert_eq!(shared.picks, picks);
+    }
+
+    #[test]
+    fn walk_trail_pick_round_trips_with_emblem_and_hero_pick() {
+        let picks = vec![
+            Pick::hero(AXE, "weapon", "9040"),
+            Pick::hero(AXE, crate::apply::HERO_EFFECT_SLOT, "15").styled(1),
+            Pick::world("emblem", "12996"),
+            Pick::world(crate::trails::SLOT, "ethereal_flame").styled(1),
+        ];
+        assert_eq!(line(&picks[1]), "axe.hero_effect=15:1");
+        assert_eq!(line(&picks[3]), ".trail=ethereal_flame:1");
+        let encoded = code(Some("Pyro Steps"), &picks);
+        let shared = read(&encoded).unwrap();
+        assert_eq!(shared.name.as_deref(), Some("Pyro Steps"));
+        assert_eq!(shared.picks, picks);
+
+        assert_eq!(line(&Pick::world(crate::trails::SLOT, "hellfire")), ".trail=hellfire");
+        let pack = |raw: &str| {
+            let mut packed = miniz_oxide::deflate::compress_to_vec(raw.as_bytes(), 10);
+            packed.extend_from_slice(&crc32fast::hash(raw.as_bytes()).to_le_bytes());
+            format!("{PREFIX}{}", encode(&packed))
+        };
+        assert_eq!(read(&pack(".Trail=hellfire\n")).unwrap().picks, [Pick::world("Trail", "hellfire")]);
+        assert_eq!(
+            read(&pack(".Trail=tb_footprints:13\n")).unwrap().picks,
+            [Pick::world("Trail", "tb_footprints").styled(13)]
+        );
+        assert_eq!(read(&pack("axe.trail=hellfire\n")), Err(NotACode::Newer));
     }
 }

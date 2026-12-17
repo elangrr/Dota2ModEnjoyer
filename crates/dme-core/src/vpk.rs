@@ -1,8 +1,9 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::{fsutil, hash};
@@ -15,8 +16,12 @@ const OTHER_MD5_LEN: usize = 48;
 const DATA_ALIGN: usize = 16;
 const MAX_CHUNK: usize = 100 * 1024 * 1024;
 const MD5_CHUNK: usize = 1024 * 1024;
+const EMPTY_SLOT: u32 = u32::MAX;
+
+static NEXT_ARCHIVE_ID: AtomicUsize = AtomicUsize::new(1);
 
 pub struct Archive {
+    id: usize,
     dir_path: PathBuf,
     data: Vec<u8>,
     version: u32,
@@ -26,7 +31,7 @@ pub struct Archive {
     archive_md5_len: usize,
     other_md5_len: usize,
     entries: Vec<Entry>,
-    index: Vec<(u64, u32)>,
+    index: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,19 +131,16 @@ impl Archive {
         let [embedded_len, archive_md5_len, other_md5_len] =
             sections.unwrap_or([data.len() - tree_end, 0, 0]);
 
-        let entries = parse_tree(&data, header_len, tree_end).ok_or_else(|| bad("the file list is damaged"))?;
+        let (entries, hashes) = parse_tree(&data, header_len, tree_end).ok_or_else(|| bad("the file list is damaged"))?;
+        if entries.len() >= EMPTY_SLOT as usize {
+            return Err(bad("the file list has too many entries"));
+        }
 
-        let mut index: Vec<(u64, u32)> = entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let hash = hash_parts(text(&data, e.dir), text(&data, e.name), text(&data, e.ext));
-                (hash, i as u32)
-            })
-            .collect();
-        index.sort_unstable();
+        let index = build_index(&hashes);
+        let id = NEXT_ARCHIVE_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Archive {
+            id,
             dir_path,
             data,
             version,
@@ -214,18 +216,29 @@ impl Archive {
     }
 
     pub fn find(&self, path: &str) -> Option<&Entry> {
+        if self.index.is_empty() {
+            return None;
+        }
         let (dir, name, ext) = split_path_slices(path);
-        let wanted = hash_parts(dir, name, ext);
-        let first = self.index.partition_point(|&(h, _)| h < wanted);
-        self.index[first..]
-            .iter()
-            .take_while(|&&(h, _)| h == wanted)
-            .map(|&(_, i)| &self.entries[i as usize])
-            .find(|e| {
-                same_part_ci(text(&self.data, e.dir), dir)
+        let wanted = fold_hash(hash_parts(dir, name, ext));
+        let mask = self.index.len() - 1;
+        let mut slot = hash_slot(wanted, mask);
+        loop {
+            let (h, idx) = self.index[slot];
+            if idx == EMPTY_SLOT {
+                return None;
+            }
+            if h == wanted {
+                let e = &self.entries[idx as usize];
+                if same_part_ci(text(&self.data, e.dir), dir)
                     && same_part_ci(text(&self.data, e.name), name)
                     && same_part_ci(text(&self.data, e.ext), ext)
-            })
+                {
+                    return Some(e);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     pub fn contains(&self, path: &str) -> bool {
@@ -250,7 +263,30 @@ impl Archive {
         self.read_entry_slice(entry, Some(kept), Some(max_bytes)).map(Some)
     }
 
+    pub(crate) fn read_entry_prefix_keeping_open(&self, entry: &Entry, kept: &OpenFiles, max_bytes: usize) -> Result<Vec<u8>> {
+        self.read_entry_slice(entry, Some(kept), Some(max_bytes))
+    }
+
+    pub(crate) fn read_entry_range_keeping_open(&self, entry: &Entry, kept: &OpenFiles, range: std::ops::Range<usize>) -> Result<Vec<u8>> {
+        self.read_entry_range(entry, Some(kept), range, false)
+    }
+
     fn read_entry_slice(&self, entry: &Entry, kept: Option<&OpenFiles>, max_bytes: Option<usize>) -> Result<Vec<u8>> {
+        let what = || self.dir_path.display().to_string();
+        let total = (entry.preload_len as usize)
+            .checked_add(entry.length as usize)
+            .ok_or_else(|| Error::format(what(), "a file is too large"))?;
+        let wanted = max_bytes.map_or(total, |limit| total.min(limit));
+        self.read_entry_range(entry, kept, 0..wanted, max_bytes.is_none())
+    }
+
+    fn read_entry_range(
+        &self,
+        entry: &Entry,
+        kept: Option<&OpenFiles>,
+        range: std::ops::Range<usize>,
+        check_full_len: bool,
+    ) -> Result<Vec<u8>> {
         let what = || self.dir_path.display().to_string();
         let preload_at = entry.preload_at as usize;
         let preload_len = entry.preload_len as usize;
@@ -261,51 +297,75 @@ impl Archive {
             .ok_or_else(|| Error::format(what(), "a file's preload data runs past the end of the file"))?;
 
         let total = preload_len.checked_add(length).ok_or_else(|| Error::format(what(), "a file is too large"))?;
-        let wanted = max_bytes.map_or(total, |limit| total.min(limit));
-        let take_preload = preload_len.min(wanted);
-        let take_data = wanted - take_preload;
+        if range.start > range.end || range.end > total {
+            return Err(Error::format(what(), "a file's data runs past the end of the file"));
+        }
+        let wanted = range.end - range.start;
+        let pre_start = range.start.min(preload_len);
+        let pre_end = range.end.min(preload_len);
+        let take_preload = pre_end - pre_start;
+        let data_start = range.start.saturating_sub(preload_len);
+        let data_end = range.end.saturating_sub(preload_len);
+        let take_data = data_end - data_start;
 
         if take_data == 0 {
-            return Ok(preload[..take_preload].to_vec());
+            return Ok(preload[pre_start..pre_end].to_vec());
         }
         if entry.archive == EMBEDDED {
-            let start = self.header_len + self.tree_len + entry.offset as usize;
-            let end_needed = start.checked_add(length).ok_or_else(|| Error::format(what(), "a file's data runs past the end of the file"))?;
+            let base = self.header_len + self.tree_len + entry.offset as usize;
+            let needed = if check_full_len { length } else { data_end };
+            let end_needed = base.checked_add(needed).ok_or_else(|| Error::format(what(), "a file's data runs past the end of the file"))?;
             if end_needed > self.data.len() {
                 return Err(Error::format(what(), "a file's data runs past the end of the file"));
             }
             let mut out = Vec::with_capacity(wanted);
-            out.extend_from_slice(&preload[..take_preload]);
-            out.extend_from_slice(&self.data[start..start + take_data]);
+            out.extend_from_slice(&preload[pre_start..pre_end]);
+            out.extend_from_slice(&self.data[base + data_start..base + data_end]);
             Ok(out)
         } else {
-            let chunk = self.chunk_path(entry.archive)?;
-            let read_from_file = |file: &mut File, file_len: u64| -> Result<Vec<u8>> {
-                let end = u64::from(entry.offset).checked_add(if max_bytes.is_some() { take_data as u64 } else { u64::from(entry.length) });
+            let read_from_file = |file: &mut File, file_len: u64, chunk_for_err: Option<&Path>| -> Result<Vec<u8>> {
+                let needed = if check_full_len { u64::from(entry.length) } else { data_end as u64 };
+                let end = u64::from(entry.offset).checked_add(needed);
                 if end.is_none_or(|end| end > file_len) {
                     return Err(Error::format(what(), "a file's data runs past the end of its numbered data file"));
                 }
+                let seek_to = u64::from(entry.offset) + data_start as u64;
                 let mut out = Vec::with_capacity(wanted);
-                out.extend_from_slice(&preload[..take_preload]);
+                out.extend_from_slice(&preload[pre_start..pre_end]);
                 out.resize(wanted, 0);
-                file.seek(SeekFrom::Start(entry.offset as u64))
+                file.seek(SeekFrom::Start(seek_to))
                     .and_then(|_| file.read_exact(&mut out[take_preload..]))
-                    .map_err(|e| Error::io("read", &chunk, e))?;
+                    .map_err(|e| {
+                        let owned;
+                        let err_path = match chunk_for_err {
+                            Some(path) => path,
+                            None => {
+                                owned = self.chunk_path(entry.archive).unwrap_or_else(|_| self.dir_path.clone());
+                                &owned
+                            }
+                        };
+                        Error::io("read", err_path, e)
+                    })?;
                 Ok(out)
             };
             if let Some(kept) = kept {
+                let key = (self.id, entry.archive);
                 let mut open = kept.0.borrow_mut();
-                if !open.contains_key(&chunk) {
-                    let file = File::open(&chunk).map_err(|e| Error::io("open", &chunk, e))?;
-                    let file_len = file.metadata().map_err(|e| Error::io("read", &chunk, e))?.len();
-                    open.insert(chunk.clone(), (file, file_len));
+                if let Some((file, file_len)) = open.get_mut(&key) {
+                    return read_from_file(file, *file_len, None);
                 }
-                let (file, file_len) = open.get_mut(&chunk).expect("chunk handle was inserted");
-                read_from_file(file, *file_len)
-            } else {
-                let mut file = File::open(&chunk).map_err(|e| Error::io("open", &chunk, e))?;
+                let chunk = self.chunk_path(entry.archive)?;
+                let io_chunk = fsutil::long_path(&chunk);
+                let file = File::open(io_chunk.as_ref()).map_err(|e| Error::io("open", &chunk, e))?;
                 let file_len = file.metadata().map_err(|e| Error::io("read", &chunk, e))?.len();
-                read_from_file(&mut file, file_len)
+                let (file, file_len) = open.entry(key).or_insert((file, file_len));
+                read_from_file(file, *file_len, Some(&chunk))
+            } else {
+                let chunk = self.chunk_path(entry.archive)?;
+                let io_chunk = fsutil::long_path(&chunk);
+                let mut file = File::open(io_chunk.as_ref()).map_err(|e| Error::io("open", &chunk, e))?;
+                let file_len = file.metadata().map_err(|e| Error::io("read", &chunk, e))?.len();
+                read_from_file(&mut file, file_len, Some(&chunk))
             }
         }
     }
@@ -355,50 +415,76 @@ fn dir_stem(dir_path: &Path) -> Option<&str> {
 }
 
 pub fn package_is_complete(dir_path: &Path) -> bool {
-    let Ok(mut file) = File::open(dir_path) else { return false };
+    let io_dir = fsutil::long_path(dir_path);
+    let Ok(mut file) = File::open(io_dir.as_ref()) else { return false };
+    let Ok(dir_len) = file.metadata().map(|m| m.len()) else { return false };
     let mut head = [0u8; 28];
     if file.read_exact(&mut head[..12]).is_err() || u32_at(&head, 0) != MAGIC {
         return false;
     }
-    if u32_at(&head, 4) == 2 {
-        if file.read_exact(&mut head[12..28]).is_err() {
-            return false;
+    let version = u32_at(&head, 4);
+    let tree_len = u64::from(u32_at(&head, 8));
+    match version {
+        1 => {
+            let Some(min_dir_len) = 12u64.checked_add(tree_len) else {
+                return false;
+            };
+            dir_len >= min_dir_len
         }
-        if u32_at(&head, 12) == 0 {
-            let tree_len = u32_at(&head, 8) as u64;
+        2 => {
+            if file.read_exact(&mut head[12..28]).is_err() {
+                return false;
+            }
+            let embedded_len = u64::from(u32_at(&head, 12));
             let archive_md5_len = u32_at(&head, 16) as usize;
-            let mut required: BTreeMap<u16, u64> = BTreeMap::new();
-            required.insert(0, 0);
-            if archive_md5_len > 0 {
-                if !archive_md5_len.is_multiple_of(28) || archive_md5_len > 16 * 1024 * 1024 {
-                    return false;
+            let other_md5_len = u64::from(u32_at(&head, 20)).max(OTHER_MD5_LEN as u64);
+            let Some(min_dir_len) = 28u64
+                .checked_add(tree_len)
+                .and_then(|n| n.checked_add(embedded_len))
+                .and_then(|n| n.checked_add(archive_md5_len as u64))
+                .and_then(|n| n.checked_add(other_md5_len))
+            else {
+                return false;
+            };
+            if dir_len < min_dir_len {
+                return false;
+            }
+            if embedded_len == 0 {
+                let mut required: BTreeMap<u16, u64> = BTreeMap::new();
+                required.insert(0, 0);
+                if archive_md5_len > 0 {
+                    if !archive_md5_len.is_multiple_of(28) || archive_md5_len > 16 * 1024 * 1024 {
+                        return false;
+                    }
+                    if file.seek(SeekFrom::Start(28 + tree_len)).is_err() {
+                        return false;
+                    }
+                    let mut md5_sec = vec![0u8; archive_md5_len];
+                    if file.read_exact(&mut md5_sec).is_err() {
+                        return false;
+                    }
+                    for record in md5_sec.as_chunks::<28>().0 {
+                        let Ok(idx16) = u16::try_from(u32_at(record, 0)) else { return false };
+                        let start = u64::from(u32_at(record, 4));
+                        let len = u64::from(u32_at(record, 8));
+                        let Some(end) = start.checked_add(len) else { return false };
+                        let slot = required.entry(idx16).or_insert(0);
+                        *slot = (*slot).max(end);
+                    }
                 }
-                if file.seek(SeekFrom::Start(28 + tree_len)).is_err() {
-                    return false;
-                }
-                let mut md5_sec = vec![0u8; archive_md5_len];
-                if file.read_exact(&mut md5_sec).is_err() {
-                    return false;
-                }
-                for record in md5_sec.as_chunks::<28>().0 {
-                    let Ok(idx16) = u16::try_from(u32_at(record, 0)) else { return false };
-                    let start = u64::from(u32_at(record, 4));
-                    let len = u64::from(u32_at(record, 8));
-                    let Some(end) = start.checked_add(len) else { return false };
-                    let slot = required.entry(idx16).or_insert(0);
-                    *slot = (*slot).max(end);
+                for (idx16, needed) in required {
+                    let Ok(chunk) = chunk_path_for(dir_path, idx16) else { return false };
+                    let io_chunk = fsutil::long_path(&chunk);
+                    let Ok(meta) = std::fs::metadata(io_chunk.as_ref()) else { return false };
+                    if !meta.is_file() || meta.len() < needed {
+                        return false;
+                    }
                 }
             }
-            for (idx16, needed) in required {
-                let Ok(chunk) = chunk_path_for(dir_path, idx16) else { return false };
-                let Ok(meta) = std::fs::metadata(&chunk) else { return false };
-                if !meta.is_file() || meta.len() < needed {
-                    return false;
-                }
-            }
+            true
         }
+        _ => false,
     }
-    true
 }
 
 type Groups<'a> = BTreeMap<String, BTreeMap<String, BTreeMap<String, &'a [u8]>>>;
@@ -537,72 +623,48 @@ pub fn write_prepared(dir_path: &Path, prepared: &PreparedPackage<'_>) -> Result
 
     remove_staged_leftovers(dir_path);
 
-    let mut staged_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(chunks.len() + 1);
+    let mut staged_chunks: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(chunks.len());
+    for index in 0..chunks.len() {
+        let chunk_path = chunk_path_for(dir_path, index as u16)?;
+        let staged = staged_path(&chunk_path);
+        staged_chunks.push((staged, chunk_path));
+    }
+
     let cleanup = |pairs: &[(PathBuf, PathBuf)]| {
         for (staged, _) in pairs {
-            let _ = std::fs::remove_file(staged);
+            let _ = std::fs::remove_file(fsutil::long_path(staged).as_ref());
         }
     };
 
-    let mut archive_md5 = Vec::new();
-    let mut total_data_bytes = 0usize;
-    let zeros = [0u8; DATA_ALIGN];
+    let mut md5_tasks: Vec<(usize, usize, usize)> = Vec::new();
     for (index, entries) in chunks.iter().enumerate() {
-        let chunk_path = chunk_path_for(dir_path, index as u16)?;
-        let staged = staged_path(&chunk_path);
-        staged_pairs.push((staged.clone(), chunk_path));
-        let wrote = write_staged_with(&staged, |out| {
-            let mut records = Vec::new();
-            let mut hasher = hash::StreamingMd5::new();
-            let mut hashed = 0usize;
-            let mut chunk_start = 0u32;
-            let mut written = 0usize;
-            let mut push = |bytes: &[u8], out: &mut std::io::BufWriter<File>| -> std::io::Result<()> {
-                let mut rest = bytes;
-                while !rest.is_empty() {
-                    let take = (MD5_CHUNK - hashed).min(rest.len());
-                    hasher.update(&rest[..take]);
-                    out.write_all(&rest[..take])?;
-                    hashed += take;
-                    rest = &rest[take..];
-                    if hashed == MD5_CHUNK {
-                        push_archive_record(&mut records, index as u32, chunk_start, MD5_CHUNK as u32, &hasher.finalize_reset());
-                        chunk_start += MD5_CHUNK as u32;
-                        hashed = 0;
-                    }
-                }
-                Ok(())
-            };
-            for &(aligned, data) in entries {
-                let pad = aligned as usize - written;
-                if pad > 0 {
-                    push(&zeros[..pad], out)?;
-                    written += pad;
-                }
-                push(data, out)?;
-                written += data.len();
-            }
-            if hashed > 0 {
-                let digest = hasher.finalize_reset();
-                push_archive_record(&mut records, index as u32, chunk_start, hashed as u32, &digest);
-            }
-            Ok((written, records))
-        });
-        let (written, records) = match wrote {
-            Ok(done) => done,
-            Err(err) => {
-                cleanup(&staged_pairs);
-                return Err(err);
-            }
-        };
-        total_data_bytes += written;
-        archive_md5.extend_from_slice(&records);
+        let chunk_len = entries.last().map_or(0, |&(aligned, data)| aligned as usize + data.len());
+        let mut start = 0usize;
+        while start < chunk_len {
+            let end = (start + MD5_CHUNK).min(chunk_len);
+            md5_tasks.push((index, start, end));
+            start = end;
+        }
+    }
+
+    let (write_result, digests) = write_chunks_and_hash(&chunks, &staged_chunks, &md5_tasks);
+    let total_data_bytes = match write_result {
+        Ok(total) => total,
+        Err(err) => {
+            cleanup(&staged_chunks);
+            return Err(err);
+        }
+    };
+
+    let mut archive_md5 = Vec::with_capacity(md5_tasks.len() * 28);
+    for ((chunk_idx, start, end), digest) in md5_tasks.iter().zip(&digests) {
+        push_archive_record(&mut archive_md5, *chunk_idx as u32, *start as u32, (*end - *start) as u32, digest);
     }
 
     let archive_md5_len = match u32::try_from(archive_md5.len()) {
         Ok(len) => len,
         Err(_) => {
-            cleanup(&staged_pairs);
+            cleanup(&staged_chunks);
             return Err(bad("the archive checksum section is too large".into()));
         }
     };
@@ -618,21 +680,171 @@ pub fn write_prepared(dir_path: &Path, prepared: &PreparedPackage<'_>) -> Result
     out.extend_from_slice(&whole);
 
     let dir_staged = staged_path(dir_path);
-    staged_pairs.push((dir_staged.clone(), dir_path.to_path_buf()));
     if let Err(err) = write_staged_with(&dir_staged, |w| w.write_all(&out)) {
-        cleanup(&staged_pairs);
+        cleanup(&staged_chunks);
+        let _ = std::fs::remove_file(fsutil::long_path(&dir_staged).as_ref());
         return Err(err);
     }
 
-    for (staged, target) in &staged_pairs {
-        if let Err(err) = fsutil::patiently(|| std::fs::rename(staged, target)) {
-            cleanup(&staged_pairs);
+    let dir_old = old_path(dir_path);
+    let moved_old = match fsutil::rename_patiently(dir_path, &dir_old) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            cleanup(&staged_chunks);
+            let _ = std::fs::remove_file(fsutil::long_path(&dir_staged).as_ref());
+            return Err(Error::io("write", dir_path, err));
+        }
+    };
+
+    for (staged, target) in &staged_chunks {
+        if let Err(err) = fsutil::rename_patiently(staged, target) {
+            cleanup(&staged_chunks);
+            let _ = std::fs::remove_file(fsutil::long_path(&dir_staged).as_ref());
             return Err(Error::io("write", target, err));
         }
+    }
+    if let Err(err) = fsutil::rename_patiently(&dir_staged, dir_path) {
+        let _ = std::fs::remove_file(fsutil::long_path(&dir_staged).as_ref());
+        return Err(Error::io("write", dir_path, err));
+    }
+
+    if moved_old {
+        let _ = fsutil::remove_file_patiently(&dir_old);
     }
 
     remove_stale_chunks(dir_path, chunks.len());
     Ok(out.len() + total_data_bytes)
+}
+
+fn hash_chunk_range(entries: &[(u32, &[u8])], block_start: usize, block_end: usize) -> [u8; 16] {
+    let zeros = [0u8; DATA_ALIGN];
+    let mut hasher = hash::StreamingMd5::new();
+    let mut idx = entries.partition_point(|&(aligned, data)| aligned as usize + data.len() <= block_start);
+    let mut pos = block_start;
+    while pos < block_end && idx < entries.len() {
+        let (aligned, data) = entries[idx];
+        let aligned = aligned as usize;
+        if pos < aligned {
+            let mut pad = (aligned - pos).min(block_end - pos);
+            while pad > 0 {
+                let step = pad.min(zeros.len());
+                hasher.update(&zeros[..step]);
+                pos += step;
+                pad -= step;
+            }
+            if pos >= block_end {
+                break;
+            }
+        }
+        let off = pos - aligned;
+        let take = (data.len() - off).min(block_end - pos);
+        if take > 0 {
+            hasher.update(&data[off..off + take]);
+            pos += take;
+        }
+        idx += 1;
+    }
+    hasher.finalize_reset()
+}
+
+fn write_chunks_and_hash(
+    chunks: &[Vec<(u32, &[u8])>],
+    staged_chunks: &[(PathBuf, PathBuf)],
+    md5_tasks: &[(usize, usize, usize)],
+) -> (Result<usize>, Vec<[u8; 16]>) {
+    let write_all_chunks = || -> Result<usize> {
+        let zeros = [0u8; DATA_ALIGN];
+        let mut total = 0usize;
+        for (entries, (staged, _)) in chunks.iter().zip(staged_chunks) {
+            let written = write_staged_with(staged, |out| {
+                let mut pos = 0usize;
+                for &(aligned, data) in entries {
+                    let pad = aligned as usize - pos;
+                    if pad > 0 {
+                        out.write_all(&zeros[..pad])?;
+                        pos += pad;
+                    }
+                    out.write_all(data)?;
+                    pos += data.len();
+                }
+                Ok(pos)
+            })?;
+            total += written;
+        }
+        Ok(total)
+    };
+
+    if md5_tasks.len() <= 2 {
+        let write_res = write_all_chunks();
+        let digests = if write_res.is_ok() {
+            md5_tasks
+                .iter()
+                .map(|&(chunk_idx, start, end)| hash_chunk_range(&chunks[chunk_idx], start, end))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return (write_res, digests);
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, 8)
+        .min(md5_tasks.len());
+    let next_task = AtomicUsize::new(0);
+    let mut digests = vec![[0u8; 16]; md5_tasks.len()];
+
+    let (write_res, partials) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next_task;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let task_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if task_idx >= md5_tasks.len() {
+                        break;
+                    }
+                    let (chunk_idx, start, end) = md5_tasks[task_idx];
+                    local.push((task_idx, hash_chunk_range(&chunks[chunk_idx], start, end)));
+                }
+                local
+            }));
+        }
+
+        let write_res = write_all_chunks();
+        let mut main_local = Vec::new();
+        if write_res.is_ok() {
+            loop {
+                let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
+                if task_idx >= md5_tasks.len() {
+                    break;
+                }
+                let (chunk_idx, start, end) = md5_tasks[task_idx];
+                main_local.push((task_idx, hash_chunk_range(&chunks[chunk_idx], start, end)));
+            }
+        } else {
+            next_task.store(md5_tasks.len(), Ordering::Relaxed);
+        }
+
+        let mut partials = vec![main_local];
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                partials.push(local);
+            }
+        }
+        (write_res, partials)
+    });
+
+    if write_res.is_ok() {
+        for local in partials {
+            for (task_idx, digest) in local {
+                digests[task_idx] = digest;
+            }
+        }
+    }
+    (write_res, digests)
 }
 
 fn staged_path(path: &Path) -> PathBuf {
@@ -641,9 +853,16 @@ fn staged_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn old_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".dme-old");
+    path.with_file_name(name)
+}
+
 fn write_staged_with<T>(staged: &Path, mut write: impl FnMut(&mut std::io::BufWriter<File>) -> std::io::Result<T>) -> Result<T> {
+    let io_staged = fsutil::long_path(staged);
     fsutil::patiently(|| {
-        let file = File::create(staged)?;
+        let file = File::create(io_staged.as_ref())?;
         let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
         let value = write(&mut out)?;
         out.flush()?;
@@ -656,13 +875,14 @@ fn write_staged_with<T>(staged: &Path, mut write: impl FnMut(&mut std::io::BufWr
 fn remove_staged_leftovers(dir_path: &Path) {
     let (Some(parent), Some(stem)) = (dir_path.parent(), dir_stem(dir_path)) else { return };
     let prefix = format!("{}_", stem.to_ascii_lowercase());
-    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let io_parent = fsutil::long_path(parent);
+    let Ok(entries) = std::fs::read_dir(io_parent.as_ref()) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with(&prefix) && lower.ends_with(".vpk.dme-new") {
-            let _ = std::fs::remove_file(entry.path());
+        if lower.starts_with(&prefix) && (lower.ends_with(".vpk.dme-new") || lower.ends_with(".vpk.dme-old")) {
+            let _ = fsutil::remove_file_patiently(&entry.path());
         }
     }
 }
@@ -677,14 +897,15 @@ fn push_archive_record(out: &mut Vec<u8>, archive: u32, start: u32, len: u32, di
 fn remove_stale_chunks(dir_path: &Path, keep: usize) {
     let (Some(parent), Some(stem)) = (dir_path.parent(), dir_stem(dir_path)) else { return };
     let prefix = format!("{}_", stem.to_ascii_lowercase());
-    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let io_parent = fsutil::long_path(parent);
+    let Ok(entries) = std::fs::read_dir(io_parent.as_ref()) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let lower = name.to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix(".vpk")) else { continue };
         if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<usize>().is_ok_and(|n| n >= keep) {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = fsutil::remove_file_patiently(&entry.path());
         }
     }
 }
@@ -694,7 +915,7 @@ fn push_cstr(tree: &mut Vec<u8>, part: &str) {
     tree.push(0);
 }
 
-fn parse_tree(data: &[u8], tree_start: usize, tree_end: usize) -> Option<Vec<Entry>> {
+fn parse_tree(data: &[u8], tree_start: usize, tree_end: usize) -> Option<(Vec<Entry>, Vec<u32>)> {
     let mut pos = tree_start;
     let cstr = |pos: &mut usize| -> Option<Text> {
         let len = memchr::memchr(0, data.get(*pos..tree_end)?)?;
@@ -706,17 +927,28 @@ fn parse_tree(data: &[u8], tree_start: usize, tree_end: usize) -> Option<Vec<Ent
         })
     };
 
-    let mut entries = Vec::with_capacity((tree_end - tree_start) / 36);
+    let estimated = (tree_end - tree_start) / 52;
+    let mut entries = Vec::with_capacity(estimated);
+    let mut hashes = Vec::with_capacity(estimated);
     loop {
-        let ext = cstr(&mut pos)?;
-        if ext.len == 0 {
-            return Some(entries);
+        let raw_ext = cstr(&mut pos)?;
+        if raw_ext.len == 0 {
+            return Some((entries, hashes));
         }
+        let ext = blank_if_space(data, raw_ext);
+        let ext_bytes = text(data, ext);
         loop {
-            let dir = cstr(&mut pos)?;
-            if dir.len == 0 {
+            let raw_dir = cstr(&mut pos)?;
+            if raw_dir.len == 0 {
                 break;
             }
+            let dir = blank_if_space(data, raw_dir);
+            let dir_bytes = text(data, dir);
+            let dir_hash = if dir_bytes.is_empty() {
+                hash::FNV1A_OFFSET
+            } else {
+                hash::fnv1a_lower_byte(hash::fnv1a_lower_feed(hash::FNV1A_OFFSET, dir_bytes), b'/')
+            };
             loop {
                 let name = cstr(&mut pos)?;
                 if name.len == 0 {
@@ -732,9 +964,15 @@ fn parse_tree(data: &[u8], tree_start: usize, tree_end: usize) -> Option<Vec<Ent
                 if pos > tree_end {
                     return None;
                 }
+                let mut h = hash::fnv1a_lower_feed(dir_hash, text(data, name));
+                if !ext_bytes.is_empty() {
+                    h = hash::fnv1a_lower_byte(h, b'.');
+                    h = hash::fnv1a_lower_feed(h, ext_bytes);
+                }
+                hashes.push(fold_hash(h));
                 entries.push(Entry {
-                    ext: blank_if_space(data, ext),
-                    dir: blank_if_space(data, dir),
+                    ext,
+                    dir,
                     name,
                     preload_at: u32::try_from(preload_at).ok()?,
                     preload_len,
@@ -746,6 +984,33 @@ fn parse_tree(data: &[u8], tree_start: usize, tree_end: usize) -> Option<Vec<Ent
             }
         }
     }
+}
+
+#[inline]
+fn fold_hash(h: u64) -> u32 {
+    (h ^ (h >> 32)) as u32
+}
+
+#[inline]
+fn hash_slot(folded: u32, mask: usize) -> usize {
+    (folded as usize) & mask
+}
+
+fn build_index(hashes: &[u32]) -> Vec<(u32, u32)> {
+    if hashes.is_empty() {
+        return Vec::new();
+    }
+    let cap = hashes.len().saturating_mul(2).max(16).next_power_of_two();
+    let mask = cap - 1;
+    let mut table = vec![(0u32, EMPTY_SLOT); cap];
+    for (i, &h) in hashes.iter().enumerate() {
+        let mut slot = hash_slot(h, mask);
+        while table[slot].1 != EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        table[slot] = (h, i as u32);
+    }
+    table
 }
 
 fn blank_if_space(data: &[u8], part: Text) -> Text {
@@ -799,24 +1064,17 @@ fn fold(byte: u8) -> u8 {
 }
 
 fn hash_parts(dir: &[u8], name: &[u8], ext: &[u8]) -> u64 {
-    fn feed(mut hash: u64, bytes: &[u8]) -> u64 {
-        for &b in bytes {
-            hash ^= fold(b) as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-        hash
-    }
-    let mut hash = 0xCBF2_9CE4_8422_2325;
+    let mut h = hash::FNV1A_OFFSET;
     if !dir.is_empty() {
-        hash = feed(hash, dir);
-        hash = feed(hash, b"/");
+        h = hash::fnv1a_lower_feed(h, dir);
+        h = hash::fnv1a_lower_byte(h, b'/');
     }
-    hash = feed(hash, name);
+    h = hash::fnv1a_lower_feed(h, name);
     if !ext.is_empty() {
-        hash = feed(hash, b".");
-        hash = feed(hash, ext);
+        h = hash::fnv1a_lower_byte(h, b'.');
+        h = hash::fnv1a_lower_feed(h, ext);
     }
-    hash
+    h
 }
 
 fn u16_at(data: &[u8], at: usize) -> u16 {
@@ -828,7 +1086,7 @@ fn u32_at(data: &[u8], at: usize) -> u32 {
 }
 
 #[derive(Default)]
-pub struct OpenFiles(RefCell<HashMap<PathBuf, (File, u64)>>);
+pub struct OpenFiles(RefCell<hash::FxHashMap<(usize, u16), (File, u64)>>);
 
 impl OpenFiles {
     pub fn clear(&self) {
@@ -1057,13 +1315,126 @@ mod tests {
         let dir_path = dir.path().join("pak01_dir.vpk");
         let stale4 = dir.path().join("pak01_1000.vpk");
         let leftover = dir.path().join("pak01_000.vpk.dme-new");
+        let leftover_old = dir.path().join("pak01_dir.vpk.dme-old");
         std::fs::write(&stale4, b"old").unwrap();
         std::fs::write(&leftover, b"leftover").unwrap();
+        std::fs::write(&leftover_old, b"old dir").unwrap();
         let files = [PackFile { path: "a/b.txt", data: b"hello" }];
         let prepared = prepare(&files).unwrap();
         write_prepared(&dir_path, &prepared).unwrap();
         assert!(!stale4.exists(), "4-digit stale chunk is removed");
         assert!(!leftover.exists(), "staged leftover is cleaned up");
+        assert!(!leftover_old.exists(), "old dir leftover is cleaned up");
         assert!(package_is_complete(&dir_path));
+    }
+
+    #[test]
+    fn parallel_archive_md5_matches_chunk_bytes_across_several_megabytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().join("pak01_dir.vpk");
+        let part1: Vec<u8> = (0..(MD5_CHUNK + 13)).map(|i| (i * 31) as u8).collect();
+        let part2: Vec<u8> = (0..(MD5_CHUNK * 2 + 7)).map(|i| (i * 17 + 3) as u8).collect();
+        write_package(
+            &dir_path,
+            &[
+                PackFile { path: "a/empty.bin", data: b"" },
+                PackFile { path: "a/first.bin", data: &part1 },
+                PackFile { path: "b/tiny.bin", data: b"123" },
+                PackFile { path: "b/second.bin", data: &part2 },
+            ],
+        )
+        .unwrap();
+
+        let archive = Archive::open(&dir_path).unwrap();
+        assert!(archive.verify_checksums().unwrap().all_ok());
+        assert_eq!(archive.archive_md5_len, 4 * 28);
+        let chunk_bytes = std::fs::read(dir.path().join("pak01_000.vpk")).unwrap();
+        let section_start = archive.header_len + archive.tree_len;
+        let section = &archive.data[section_start..section_start + archive.archive_md5_len];
+        for record in section.as_chunks::<28>().0 {
+            let start = u32_at(record, 4) as usize;
+            let count = u32_at(record, 8) as usize;
+            assert_eq!(hash::md5(&chunk_bytes[start..start + count]), record[12..28]);
+        }
+
+        let open = OpenFiles::default();
+        let entry = archive.find("b/second.bin").unwrap();
+        let mid = archive.read_entry_range_keeping_open(entry, &open, 100..250).unwrap();
+        assert_eq!(mid, &part2[100..250]);
+    }
+
+    #[test]
+    fn package_is_complete_rejects_truncated_dir_checksum_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().join("pak01_dir.vpk");
+        write_package(&dir_path, &[PackFile { path: "a/b.txt", data: b"hello" }]).unwrap();
+        assert!(package_is_complete(&dir_path));
+
+        let mut bytes = std::fs::read(&dir_path).unwrap();
+        bytes.pop();
+        std::fs::write(&dir_path, &bytes).unwrap();
+        assert!(!package_is_complete(&dir_path), "dir truncated inside OtherMD5Section must fail");
+    }
+
+    #[test]
+    fn package_is_complete_rejects_corrupt_versions_and_truncated_v1_or_embedded_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().join("pak01_dir.vpk");
+
+        for bad_ver in [0u32, 3, 999] {
+            let mut bytes = sample();
+            bytes[4..8].copy_from_slice(&bad_ver.to_le_bytes());
+            std::fs::write(&dir_path, &bytes).unwrap();
+            assert!(!package_is_complete(&dir_path), "version {bad_ver} must fail completeness");
+        }
+
+        let embedded = sample();
+        std::fs::write(&dir_path, &embedded).unwrap();
+        assert!(package_is_complete(&dir_path), "complete embedded v2 package must pass");
+        std::fs::write(&dir_path, &embedded[..embedded.len() - 1]).unwrap();
+        assert!(!package_is_complete(&dir_path), "embedded v2 missing 1 byte of OtherMD5Section must fail");
+        let tree_end = 28 + u32_at(&embedded, 8) as usize;
+        std::fs::write(&dir_path, &embedded[..tree_end + 1]).unwrap();
+        assert!(!package_is_complete(&dir_path), "embedded v2 truncated inside embedded file data must fail");
+
+        let mut v1 = Vec::new();
+        for field in [MAGIC, 1u32, 4u32] {
+            v1.extend_from_slice(&field.to_le_bytes());
+        }
+        v1.extend_from_slice(&[0u8; 4]);
+        std::fs::write(&dir_path, &v1).unwrap();
+        assert!(package_is_complete(&dir_path), "complete v1 header + tree must pass");
+        std::fs::write(&dir_path, &v1[..v1.len() - 1]).unwrap();
+        assert!(!package_is_complete(&dir_path), "truncated v1 tree must fail");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_chunk_swap_moves_dir_aside_instead_of_leaving_stale_dir() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().join("pak01_dir.vpk");
+        let chunk_path = dir.path().join("pak01_000.vpk");
+        write_package(&dir_path, &[PackFile { path: "a/one.txt", data: b"version one" }]).unwrap();
+        assert!(package_is_complete(&dir_path));
+
+        const FILE_SHARE_READ: u32 = 1;
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&chunk_path).unwrap();
+        let failed = write_package(&dir_path, &[PackFile { path: "a/two.txt", data: b"version two longer payload" }]);
+        drop(lock);
+
+        assert!(failed.is_err());
+        assert!(!dir_path.exists(), "existing pak01_dir.vpk must be moved aside before chunk swap");
+        assert!(!package_is_complete(&dir_path), "interrupted commit must not report complete");
+        assert!(old_path(&dir_path).exists(), "previous dir was moved to .dme-old");
+        assert!(!staged_path(&chunk_path).exists(), "staged chunk was cleaned up");
+        assert!(!staged_path(&dir_path).exists(), "staged dir was cleaned up");
+
+        write_package(&dir_path, &[PackFile { path: "a/two.txt", data: b"version two longer payload" }]).unwrap();
+        assert!(package_is_complete(&dir_path));
+        assert!(!old_path(&dir_path).exists(), ".dme-old is deleted after new dir commits");
+        let archive = Archive::open(&dir_path).unwrap();
+        assert_eq!(archive.read("a/two.txt").unwrap().unwrap(), b"version two longer payload");
     }
 }

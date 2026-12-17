@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -15,10 +16,29 @@ static WATCH: OnceLock<Watch> = OnceLock::new();
 static LAST: Mutex<Option<String>> = Mutex::new(None);
 static MAKING_WINDOW: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static QUIET_UNWIND: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn catch_quiet<T>(work: impl FnOnce() -> T) -> std::thread::Result<T> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUIET_UNWIND.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = QUIET_UNWIND.with(|flag| flag.replace(true));
+    let _restore = Restore(previous);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+}
+
 pub fn watch(data_dir: &Path) {
     let _ = WATCH.set(Watch { data_dir: data_dir.to_path_buf(), main: std::thread::current().id() });
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if QUIET_UNWIND.with(Cell::get) {
+            return;
+        }
         let thread = std::thread::current();
         let place = info.location().map(|place| format!("{}:{}", place.file(), place.line())).unwrap_or_else(|| "a place not known".to_string());
         let message = info.payload().downcast_ref::<&str>().map(|text| text.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned());
@@ -99,9 +119,67 @@ pub fn closed_words(written: Option<&Path>) -> String {
     }
 }
 
+pub fn is_graphics_error(why: &str) -> bool {
+    let lower = why.to_ascii_lowercase();
+    [
+        "opengl",
+        "wgl",
+        "pixel format",
+        "choosepixelformat",
+        "setpixelformat",
+        "gdi generic",
+        "glow",
+        "shader",
+        "gl context",
+        "gl_context",
+        "make_current",
+        "swap_buffers",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub fn no_window_words(why: &str) -> String {
+    if is_graphics_error(why) {
+        tr!(NoWindowGraphics, why)
+    } else {
+        tr!(NoWindow, why)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opengl_and_wgl_window_errors_explain_what_to_try() {
+        assert!(is_graphics_error("egui_glow: requires opengl 2.0+"));
+        assert!(is_graphics_error("WGL failed to choose pixel format"));
+        assert!(is_graphics_error("GDI Generic renderer unsupported"));
+        assert!(!is_graphics_error("window event loop unavailable"));
+
+        let gl_words = no_window_words("egui_glow: requires opengl 2.0+");
+        assert!(gl_words.contains("OpenGL 2.0+"));
+        assert!(gl_words.contains("graphics card driver"));
+        assert!(gl_words.contains("RivaTuner") && gl_words.contains("Overwolf"));
+        assert!(gl_words.contains("Remote Desktop"));
+        assert!(!gl_words.contains("Updating the driver of the graphics card may help"), "no duplicate driver advice");
+
+        let ru = crate::lang::by_code("ru").unwrap();
+        let ru_gl = crate::lang::fill_in(ru, crate::lang::text_in(ru, crate::lang::T::NoWindowGraphics), &[("why", &"WGL error")]);
+        assert!(ru_gl.contains("OpenGL 2.0+") && ru_gl.contains("оверлеи") && !ru_gl.contains("This usually means"));
+
+        let other_words = no_window_words("something else");
+        assert!(other_words.contains("something else"));
+        assert!(!other_words.contains("Remote Desktop"));
+    }
+
+    #[test]
+    fn catch_quiet_catches_panics_and_restores_the_flag() {
+        assert!(catch_quiet(|| panic!("expected probe panic")).is_err());
+        assert!(!QUIET_UNWIND.with(Cell::get));
+        assert_eq!(catch_quiet(|| 42).unwrap(), 42);
+    }
 
     #[test]
     fn what_went_wrong_names_the_version_the_thread_and_the_place() {

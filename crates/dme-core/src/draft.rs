@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::hash::with_ascii_lower;
 
 pub const NUMBERS_URL: &str = "https://raw.githubusercontent.com/elangrr/Dota2ModEnjoyer/data/draft.json";
 
@@ -326,6 +327,74 @@ pub struct Reason {
     pub points: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeroMatchup {
+    pub vs_enemies: f32,
+    pub win_rate: Option<f32>,
+    pub enemy_reasons: Vec<Reason>,
+    pub lane_points: Option<f32>,
+    pub lane_reasons: Vec<Reason>,
+}
+
+#[derive(Default)]
+struct HeroMask([u64; 16]);
+
+impl HeroMask {
+    fn insert(&mut self, hero: usize) {
+        if let Some(word) = self.0.get_mut(hero >> 6) {
+            *word |= 1u64 << (hero & 63);
+        }
+    }
+
+    fn contains(&self, hero: usize) -> bool {
+        self.0.get(hero >> 6).is_some_and(|word| (word & (1u64 << (hero & 63))) != 0)
+    }
+}
+
+enum SmallList<T, const N: usize> {
+    Stack { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallList<T, N> {
+    fn with_fill(fill: T) -> Self {
+        Self::Stack { buf: [fill; N], len: 0 }
+    }
+
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Stack { buf, len } if *len < N => {
+                buf[*len] = value;
+                *len += 1;
+            }
+            Self::Stack { buf, len } => {
+                let mut vec = Vec::with_capacity(*len + 1);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(value);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> SmallList<T, N> {
+    fn new() -> Self {
+        Self::with_fill(T::default())
+    }
+}
+
 impl Numbers {
     pub fn parse(bytes: &[u8]) -> Result<Numbers> {
         let wrong = |detail: &str| Error::format(WHAT, detail);
@@ -368,15 +437,33 @@ impl Numbers {
             }
         }
         let weekly = file.weekly.and_then(|weekly| serde_json::from_value::<Weekly>(weekly).ok()).map(|weekly| weekly.ranks).filter(|ranks| ranks.len() == Rank::ALL.len() && ranks.iter().flatten().all(|week| by_role(&week.played) && by_role(&week.won))).unwrap_or_default();
-        let places = file.heroes.iter().enumerate().map(|(place, hero)| (hero.to_ascii_lowercase(), place)).collect();
+        let mut places = HashMap::with_capacity(file.heroes.len());
+        for (place, hero) in file.heroes.iter().enumerate() {
+            places.insert(hero.to_ascii_lowercase(), place);
+        }
         Ok(Numbers { made: file.made, source: file.source, patch: file.patch, weeks: file.weeks, heroes: file.heroes, places, ranks: file.ranks, pairs: file.pairs, lanes: file.lanes, weekly })
     }
 
     fn place(&self, hero: &str) -> Option<usize> {
-        if hero.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.places.get(&hero.to_ascii_lowercase()).copied()
-        } else {
-            self.places.get(hero).copied()
+        with_ascii_lower(hero, |key| self.places.get(key).copied())
+    }
+
+    fn place_list<const N: usize>(&self, heroes: &[&str], excluded: &mut HeroMask) -> SmallList<usize, N> {
+        let mut out = SmallList::new();
+        for hero in heroes {
+            if let Some(place) = self.place(hero) {
+                excluded.insert(place);
+                out.push(place);
+            }
+        }
+        out
+    }
+
+    fn exclude_all(&self, heroes: &[&str], excluded: &mut HeroMask) {
+        for hero in heroes {
+            if let Some(place) = self.place(hero) {
+                excluded.insert(place);
+            }
         }
     }
 
@@ -395,7 +482,7 @@ impl Numbers {
         let ((now, n_now), (then, n_then)) = (week(newest)?, week(before)?);
         let change = ((now - then) * 100.0) as f32;
         let middle = (now * n_now + then * n_then) / (n_now + n_then);
-        let luck = ((middle * (1.0 - middle) * (1.0 / n_now + 1.0 / n_then)).sqrt() * 100.0) as f32;
+        let luck = (((middle * (1.0 - middle)).max(0.0) * (1.0 / n_now + 1.0 / n_then)).sqrt() * 100.0) as f32;
         let way = match change {
             change if change >= TREND_LEAST && change >= TREND_SURE * luck => Way::Rising,
             change if change <= -TREND_LEAST && -change >= TREND_SURE * luck => Way::Falling,
@@ -406,30 +493,49 @@ impl Numbers {
 
     pub fn to_ban(&self, rank: Rank, role: Option<Role>, mine: &[&str], left_out: &[&str]) -> Vec<Suggestion> {
         let (ranked, paired) = (&self.ranks[rank.place()], &self.pairs[rank.pair()]);
-        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.place(hero)).collect() };
-        let (mine, left_out) = (placed(mine), placed(left_out));
-        let targets: Vec<(usize, f64)> = match (mine.is_empty(), role) {
-            (false, _) => mine.iter().map(|&hero| (hero, 1.0)).collect(),
+        let mut excluded = HeroMask::default();
+        let mine_list: SmallList<usize, 16> = self.place_list(mine, &mut excluded);
+        self.exclude_all(left_out, &mut excluded);
+        let mine = mine_list.as_slice();
+        let role_targets: Vec<(usize, f64)> = match (mine.is_empty(), role) {
             (true, Some(role)) => (0..self.heroes.len()).filter_map(|hero| Some((hero, ranked.record(hero, Some(role))?.0 as f64))).collect(),
-            (true, None) => Vec::new(),
+            _ => Vec::new(),
         };
 
-        let mut suggestions: Vec<Suggestion> = (0..self.heroes.len())
-            .filter(|hero| !mine.contains(hero) && !left_out.contains(hero))
-            .filter_map(|hero| {
-                let (matches, wins) = ranked.record(hero, None)?;
-                let share = wins as f64 / matches as f64;
-                let own = (share - 0.5) * 100.0 * matches as f64 / (matches as f64 + DOUBT);
-                let against = |target: usize| f64::from(paired.against[hero][target]) / 10.0;
-                let others = targets.iter().filter(|(target, _)| *target != hero);
-                let (sum, weight) = others.fold((0.0, 0.0), |(sum, all), &(target, weight)| (sum + against(target) * weight, all + weight));
-                let threat = if weight > 0.0 { sum / weight } else { 0.0 };
-                let reasons = mine.iter().map(|&target| Reason { hero: self.heroes[target].clone(), beside: false, points: against(target) as f32 }).collect();
-                let mut suggestion = Suggestion::of(self.heroes[hero].clone(), own, share, matches, reasons);
-                suggestion.points = (own + threat) as f32;
-                Some(suggestion)
-            })
-            .collect();
+        let mut suggestions = Vec::with_capacity(self.heroes.len());
+        for hero in 0..self.heroes.len() {
+            if excluded.contains(hero) {
+                continue;
+            }
+            let Some((matches, wins)) = ranked.record(hero, None) else { continue };
+            let share = wins as f64 / matches as f64;
+            let own = (share - 0.5) * 100.0 * matches as f64 / (matches as f64 + DOUBT);
+            let row = &paired.against[hero];
+            let (threat, reasons) = if !mine.is_empty() {
+                let mut sum = 0.0;
+                let mut reasons = Vec::new();
+                for &target in mine {
+                    let raw = row[target];
+                    sum += f64::from(raw) / 10.0;
+                    if raw != 0 {
+                        reasons.push(Reason { hero: self.heroes[target].clone(), beside: false, points: f32::from(raw) / 10.0 });
+                    }
+                }
+                (sum / mine.len() as f64, reasons)
+            } else if !role_targets.is_empty() {
+                let (mut sum, mut weight) = (0.0, 0.0);
+                for &(target, w) in &role_targets {
+                    if target != hero {
+                        sum += (f64::from(row[target]) / 10.0) * w;
+                        weight += w;
+                    }
+                }
+                (if weight > 0.0 { sum / weight } else { 0.0 }, Vec::new())
+            } else {
+                (0.0, Vec::new())
+            };
+            suggestions.push(Suggestion::with_points(self.heroes[hero].clone(), (own + threat) as f32, share, matches, reasons));
+        }
         best_first(&mut suggestions);
         suggestions
     }
@@ -439,50 +545,67 @@ impl Numbers {
             return self.to_ban(rank, role, mine, left_out);
         }
         let (ranked, paired) = (&self.ranks[rank.place()], &self.pairs[rank.pair()]);
-        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.place(hero)).collect() };
-        let (mine, team, enemies, left_out) = (placed(mine), placed(team), placed(enemies), placed(left_out));
-        let targets = if team.is_empty() { &mine } else { &team };
+        let mut excluded = HeroMask::default();
+        let mine_list: SmallList<usize, 16> = self.place_list(mine, &mut excluded);
+        let team_list: SmallList<usize, 8> = self.place_list(team, &mut excluded);
+        let enemies_list: SmallList<usize, 8> = self.place_list(enemies, &mut excluded);
+        self.exclude_all(left_out, &mut excluded);
+        let targets = if team_list.is_empty() { mine_list.as_slice() } else { team_list.as_slice() };
+        let enemies = enemies_list.as_slice();
 
-        let mut suggestions: Vec<Suggestion> = (0..self.heroes.len())
-            .filter(|hero| !mine.contains(hero) && !team.contains(hero) && !enemies.contains(hero) && !left_out.contains(hero))
-            .filter_map(|hero| {
-                let (matches, wins) = ranked.record(hero, None)?;
-                let share = wins as f64 / matches as f64;
-                let own = (share - 0.5) * 100.0 * matches as f64 / (matches as f64 + DOUBT);
-                let against_sum: f64 = targets.iter().map(|&ally| f64::from(paired.against[hero][ally]) / 10.0).sum();
-                let with_sum: f64 = enemies.iter().map(|&enemy| f64::from(paired.with[hero][enemy]) / 10.0).sum();
-                let threat = if targets.is_empty() { 0.0 } else { against_sum / targets.len() as f64 };
-                let synergy = if enemies.is_empty() { 0.0 } else { with_sum / enemies.len() as f64 };
-                let reasons = targets
-                    .iter()
-                    .map(|&ally| Reason { hero: self.heroes[ally].clone(), beside: false, points: f32::from(paired.against[hero][ally]) / 10.0 })
-                    .chain(enemies.iter().map(|&enemy| Reason { hero: self.heroes[enemy].clone(), beside: true, points: f32::from(paired.with[hero][enemy]) / 10.0 }))
-                    .collect();
-                let mut suggestion = Suggestion::of(self.heroes[hero].clone(), own, share, matches, reasons);
-                suggestion.points = (own + threat + synergy) as f32;
-                Some(suggestion)
-            })
-            .collect();
+        let mut suggestions = Vec::with_capacity(self.heroes.len());
+        for hero in 0..self.heroes.len() {
+            if excluded.contains(hero) {
+                continue;
+            }
+            let Some((matches, wins)) = ranked.record(hero, None) else { continue };
+            let share = wins as f64 / matches as f64;
+            let own = (share - 0.5) * 100.0 * matches as f64 / (matches as f64 + DOUBT);
+            let against_row = &paired.against[hero];
+            let with_row = &paired.with[hero];
+            let mut against_sum = 0.0;
+            let mut with_sum = 0.0;
+            let mut reasons = Vec::new();
+            for &ally in targets {
+                let raw = against_row[ally];
+                against_sum += f64::from(raw) / 10.0;
+                if raw != 0 {
+                    reasons.push(Reason { hero: self.heroes[ally].clone(), beside: false, points: f32::from(raw) / 10.0 });
+                }
+            }
+            for &enemy in enemies {
+                let raw = with_row[enemy];
+                with_sum += f64::from(raw) / 10.0;
+                if raw != 0 {
+                    reasons.push(Reason { hero: self.heroes[enemy].clone(), beside: true, points: f32::from(raw) / 10.0 });
+                }
+            }
+            let threat = if targets.is_empty() { 0.0 } else { against_sum / targets.len() as f64 };
+            let synergy = if enemies.is_empty() { 0.0 } else { with_sum / enemies.len() as f64 };
+            suggestions.push(Suggestion::with_points(self.heroes[hero].clone(), (own + threat + synergy) as f32, share, matches, reasons));
+        }
         best_first(&mut suggestions);
         suggestions
     }
 
     pub fn suggest_popular(&self, rank: Rank, role: Role, picked: &[&str]) -> Vec<Suggestion> {
         let ranked = &self.ranks[rank.place()];
-        let picked: Vec<usize> = picked.iter().filter_map(|hero| self.place(hero)).collect();
+        let mut excluded = HeroMask::default();
+        self.exclude_all(picked, &mut excluded);
         let total_role_picks: u64 = ranked.played[role.place()].iter().copied().fold(0u64, u64::saturating_add);
         let total_matches = (total_role_picks as f64 / 2.0).max(1.0);
-        let mut suggestions: Vec<Suggestion> = (0..self.heroes.len())
-            .filter(|hero| !picked.contains(hero))
-            .filter_map(|hero| {
-                let (matches, wins) = ranked.record(hero, Some(role))?;
-                let share = wins as f64 / matches as f64;
-                let own = (share - 0.5) * 100.0 * matches as f64 / (matches as f64 + DOUBT);
-                let mut suggestion = Suggestion::of(self.heroes[hero].clone(), own, share, matches, Vec::new());
-                suggestion.pick_rate = ((matches as f64 / total_matches) * 100.0).min(100.0) as f32;
-                Some(suggestion)
-            })
-            .collect();
+        let mut suggestions = Vec::with_capacity(self.heroes.len() / 2);
+        for hero in 0..self.heroes.len() {
+            if excluded.contains(hero) {
+                continue;
+            }
+            let Some((matches, wins)) = ranked.record(hero, Some(role)) else { continue };
+            let share = wins as f64 / matches as f64;
+            let own = (share - 0.5) * 100.0 * matches as f64 / (matches as f64 + DOUBT);
+            let mut suggestion = Suggestion::with_points(self.heroes[hero].clone(), own as f32, share, matches, Vec::new());
+            suggestion.pick_rate = ((matches as f64 / total_matches) * 100.0).min(100.0) as f32;
+            suggestions.push(suggestion);
+        }
         suggestions.sort_by(|a, b| b.matches.cmp(&a.matches).then_with(|| b.win_rate.total_cmp(&a.win_rate)));
         suggestions
     }
@@ -505,23 +628,41 @@ impl Numbers {
 
     pub fn suggest(&self, rank: Rank, role: Option<Role>, team: &[&str], enemies: &[&str]) -> Vec<Suggestion> {
         let (ranked, paired) = (&self.ranks[rank.place()], &self.pairs[rank.pair()]);
-        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.place(hero)).collect() };
-        let (team, enemies) = (placed(team), placed(enemies));
+        let mut excluded = HeroMask::default();
+        let team_list: SmallList<usize, 8> = self.place_list(team, &mut excluded);
+        let enemies_list: SmallList<usize, 8> = self.place_list(enemies, &mut excluded);
+        let (team, enemies) = (team_list.as_slice(), enemies_list.as_slice());
 
-        let mut suggestions: Vec<Suggestion> = (0..self.heroes.len())
-            .filter(|hero| !team.contains(hero) && !enemies.contains(hero))
-            .filter_map(|hero| {
-                let (matches, wins) = ranked.record(hero, role)?;
-                let share = wins as f64 / matches as f64;
-                let own = (share - 0.5) * 100.0 * matches as f64 / (matches as f64 + DOUBT);
-                let reason = |other: usize, beside: bool| {
-                    let table = if beside { &paired.with } else { &paired.against };
-                    Reason { hero: self.heroes[other].clone(), beside, points: f32::from(table[hero][other]) / 10.0 }
-                };
-                let reasons = enemies.iter().map(|&enemy| reason(enemy, false)).chain(team.iter().map(|&friend| reason(friend, true))).collect();
-                Some(Suggestion::of(self.heroes[hero].clone(), own, share, matches, reasons))
-            })
-            .collect();
+        let mut suggestions = Vec::with_capacity(if role.is_some() { self.heroes.len() / 2 } else { self.heroes.len() });
+        for hero in 0..self.heroes.len() {
+            if excluded.contains(hero) {
+                continue;
+            }
+            let Some((matches, wins)) = ranked.record(hero, role) else { continue };
+            let share = wins as f64 / matches as f64;
+            let own = (share - 0.5) * 100.0 * matches as f64 / (matches as f64 + DOUBT);
+            let against_row = &paired.against[hero];
+            let with_row = &paired.with[hero];
+            let mut reason_sum = 0.0_f32;
+            let mut reasons = Vec::new();
+            for &enemy in enemies {
+                let raw = against_row[enemy];
+                if raw != 0 {
+                    let points = f32::from(raw) / 10.0;
+                    reason_sum += points;
+                    reasons.push(Reason { hero: self.heroes[enemy].clone(), beside: false, points });
+                }
+            }
+            for &friend in team {
+                let raw = with_row[friend];
+                if raw != 0 {
+                    let points = f32::from(raw) / 10.0;
+                    reason_sum += points;
+                    reasons.push(Reason { hero: self.heroes[friend].clone(), beside: true, points });
+                }
+            }
+            suggestions.push(Suggestion::with_points(self.heroes[hero].clone(), own as f32 + reason_sum, share, matches, reasons));
+        }
         best_first(&mut suggestions);
         suggestions
     }
@@ -530,45 +671,161 @@ impl Numbers {
         let Some(lanes) = self.lanes.get(rank.pair()) else { return Vec::new() };
         let ranked = &self.ranks[rank.place()];
         let at = role.place();
-        let placed = |heroes: &[&str]| -> Vec<usize> { heroes.iter().filter_map(|hero| self.place(hero)).collect() };
-        let (partner, picked) = (placed(partner), placed(picked));
-        let opponents: Vec<(usize, f32)> = opponents.iter().filter_map(|(hero, enemy)| Some((self.place(hero)?, role.lane_weight(*enemy)))).collect();
-        let share = |hero: usize| -> Option<(f64, u64)> {
-            let (met, won, drawn) = (lanes.played[at][hero], lanes.won[at][hero], lanes.drawn[at][hero]);
-            (met > 0 && won.checked_add(drawn).is_some_and(|total| total <= met)).then(|| ((won as f64 + drawn as f64 / 2.0) / met as f64, met))
-        };
-        let counted = (0..self.heroes.len()).filter(|hero| share(*hero).is_some());
-        let (all, won, drawn) = counted.fold((0u64, 0u64, 0u64), |(all, won, drawn), hero| {
-            (all.saturating_add(lanes.played[at][hero]), won.saturating_add(lanes.won[at][hero]), drawn.saturating_add(lanes.drawn[at][hero]))
-        });
+        let mut excluded = HeroMask::default();
+        self.exclude_all(picked, &mut excluded);
+        let mut partner_list: SmallList<usize, 4> = SmallList::new();
+        for hero in partner {
+            if let Some(place) = self.place(hero) {
+                partner_list.push(place);
+            }
+        }
+        let mut opponent_list: SmallList<(usize, f32), 4> = SmallList::new();
+        for (hero, enemy) in opponents {
+            if let Some(place) = self.place(hero) {
+                opponent_list.push((place, role.lane_weight(*enemy)));
+            }
+        }
+        let (partner, opponents) = (partner_list.as_slice(), opponent_list.as_slice());
+
+        let (played_row, won_row, drawn_row) = (&lanes.played[at], &lanes.won[at], &lanes.drawn[at]);
+        let (mut all, mut won_all, mut drawn_all) = (0u64, 0u64, 0u64);
+        for hero in 0..self.heroes.len() {
+            let (met, won, drawn) = (played_row[hero], won_row[hero], drawn_row[hero]);
+            if met > 0 && won.checked_add(drawn).is_some_and(|total| total <= met) {
+                all = all.saturating_add(met);
+                won_all = won_all.saturating_add(won);
+                drawn_all = drawn_all.saturating_add(drawn);
+            }
+        }
         if all == 0 {
             return Vec::new();
         }
-        let usual = (won as f64 + drawn as f64 / 2.0) / all as f64;
+        let usual = (won_all as f64 + drawn_all as f64 / 2.0) / all as f64;
+        let against_table = &lanes.against[at];
+        let with_table = &lanes.with[at];
 
-        let mut suggestions: Vec<Suggestion> = (0..self.heroes.len())
-            .filter(|hero| !picked.contains(hero) && ranked.record(*hero, Some(role)).is_some())
-            .filter_map(|hero| {
-                let (share, met) = share(hero)?;
-                let own = (share - usual) * 100.0 * met as f64 / (met as f64 + DOUBT);
-                let reason = |other: usize, beside: bool, weight: f32| {
-                    let table = if beside { &lanes.with[at] } else { &lanes.against[at] };
-                    Reason { hero: self.heroes[other].clone(), beside, points: f32::from(table[hero][other]) / 10.0 * weight }
-                };
-                let reasons = opponents.iter().map(|&(enemy, weight)| reason(enemy, false, weight)).chain(partner.iter().map(|&friend| reason(friend, true, PARTNER_WEIGHT))).collect();
-                Some(Suggestion::of(self.heroes[hero].clone(), own, share, met, reasons))
-            })
-            .collect();
+        let mut suggestions = Vec::with_capacity(self.heroes.len() / 2);
+        for hero in 0..self.heroes.len() {
+            if excluded.contains(hero) || ranked.record(hero, Some(role)).is_none() {
+                continue;
+            }
+            let (met, won, drawn) = (played_row[hero], won_row[hero], drawn_row[hero]);
+            if met == 0 || !won.checked_add(drawn).is_some_and(|total| total <= met) {
+                continue;
+            }
+            let share = (won as f64 + drawn as f64 / 2.0) / met as f64;
+            let own = (share - usual) * 100.0 * met as f64 / (met as f64 + DOUBT);
+            let against_row = &against_table[hero];
+            let with_row = &with_table[hero];
+            let mut reason_sum = 0.0_f32;
+            let mut reasons = Vec::new();
+            for &(enemy, weight) in opponents {
+                let points = f32::from(against_row[enemy]) / 10.0 * weight;
+                if points != 0.0 {
+                    reason_sum += points;
+                    reasons.push(Reason { hero: self.heroes[enemy].clone(), beside: false, points });
+                }
+            }
+            for &friend in partner {
+                let points = f32::from(with_row[friend]) / 10.0 * PARTNER_WEIGHT;
+                if points != 0.0 {
+                    reason_sum += points;
+                    reasons.push(Reason { hero: self.heroes[friend].clone(), beside: true, points });
+                }
+            }
+            suggestions.push(Suggestion::with_points(self.heroes[hero].clone(), own as f32 + reason_sum, share, met, reasons));
+        }
         best_first(&mut suggestions);
         suggestions
+    }
+
+    pub fn hero_matchup(
+        &self,
+        rank: Rank,
+        role: Role,
+        hero: &str,
+        enemies: &[&str],
+        lane_partner: Option<&str>,
+        lane_opponents: &[(&str, Role)],
+    ) -> Option<HeroMatchup> {
+        let hero_idx = self.place(hero)?;
+        let ranked = &self.ranks[rank.place()];
+        let paired = &self.pairs[rank.pair()];
+        let win_rate = ranked.record(hero_idx, Some(role)).map(|(matches, wins)| (wins as f64 / matches as f64 * 100.0) as f32);
+
+        let against_row = &paired.against[hero_idx];
+        let mut seen_enemies = HeroMask::default();
+        seen_enemies.insert(hero_idx);
+        let mut vs_enemies = 0.0_f32;
+        let mut enemy_reasons = Vec::new();
+        for enemy in enemies {
+            if let Some(enemy_idx) = self.place(enemy)
+                && !seen_enemies.contains(enemy_idx)
+            {
+                seen_enemies.insert(enemy_idx);
+                let raw = against_row[enemy_idx];
+                if raw != 0 {
+                    let points = f32::from(raw) / 10.0;
+                    vs_enemies += points;
+                    enemy_reasons.push(Reason { hero: self.heroes[enemy_idx].clone(), beside: false, points });
+                }
+            }
+        }
+        if enemy_reasons.len() > 1 {
+            enemy_reasons.sort_by(|a, b| b.points.abs().total_cmp(&a.points.abs()));
+        }
+
+        let partner_idx = lane_partner.and_then(|p| self.place(p)).filter(|&idx| idx != hero_idx);
+        let mut seen_opponents = HeroMask::default();
+        seen_opponents.insert(hero_idx);
+        let mut resolved_opponents: SmallList<(usize, f32), 4> = SmallList::new();
+        for &(opp, opp_role) in lane_opponents {
+            if let Some(opp_idx) = self.place(opp)
+                && !seen_opponents.contains(opp_idx)
+            {
+                seen_opponents.insert(opp_idx);
+                resolved_opponents.push((opp_idx, role.lane_weight(opp_role)));
+            }
+        }
+
+        let (lane_points, lane_reasons) = match self.lanes.get(rank.pair()) {
+            Some(lanes) if partner_idx.is_some() || !resolved_opponents.is_empty() => {
+                let at = role.place();
+                let lane_against = &lanes.against[at][hero_idx];
+                let lane_with = &lanes.with[at][hero_idx];
+                let mut sum = 0.0_f32;
+                let mut reasons = Vec::new();
+                for &(opp_idx, weight) in resolved_opponents.as_slice() {
+                    let points = f32::from(lane_against[opp_idx]) / 10.0 * weight;
+                    if points != 0.0 {
+                        sum += points;
+                        reasons.push(Reason { hero: self.heroes[opp_idx].clone(), beside: false, points });
+                    }
+                }
+                if let Some(partner) = partner_idx {
+                    let points = f32::from(lane_with[partner]) / 10.0 * PARTNER_WEIGHT;
+                    if points != 0.0 {
+                        sum += points;
+                        reasons.push(Reason { hero: self.heroes[partner].clone(), beside: true, points });
+                    }
+                }
+                if reasons.len() > 1 {
+                    reasons.sort_by(|a, b| b.points.abs().total_cmp(&a.points.abs()));
+                }
+                (Some(sum), reasons)
+            }
+            _ => (None, Vec::new()),
+        };
+
+        Some(HeroMatchup { vs_enemies, win_rate, enemy_reasons, lane_points, lane_reasons })
     }
 }
 
 impl Suggestion {
-    fn of(hero: String, own: f64, share: f64, matches: u64, mut reasons: Vec<Reason>) -> Suggestion {
-        let points = own as f32 + reasons.iter().map(|reason| reason.points).sum::<f32>();
-        reasons.retain(|reason| reason.points != 0.0);
-        reasons.sort_by(|a, b| b.points.abs().total_cmp(&a.points.abs()));
+    fn with_points(hero: String, points: f32, share: f64, matches: u64, mut reasons: Vec<Reason>) -> Suggestion {
+        if reasons.len() > 1 {
+            reasons.sort_by(|a, b| b.points.abs().total_cmp(&a.points.abs()));
+        }
         Suggestion { hero, points, win_rate: (share * 100.0) as f32, matches, pick_rate: 0.0, reasons }
     }
 }
@@ -580,15 +837,24 @@ fn best_first(suggestions: &mut [Suggestion]) {
 impl Numbers {
     pub fn chance(&self, rank: Rank, team: &[(&str, Role)], enemies: &[(&str, Role)]) -> f32 {
         let (ranked, paired) = (&self.ranks[rank.place()], &self.pairs[rank.pair()]);
-        let placed = |heroes: &[(&str, Role)]| -> Vec<(usize, Role)> { heroes.iter().filter_map(|(hero, role)| Some((self.place(hero)?, *role))).collect() };
-        let (team, enemies) = (placed(team), placed(enemies));
+        let place_side = |heroes: &[(&str, Role)]| -> SmallList<(usize, Role), 8> {
+            let mut out = SmallList::with_fill((0, Role::Carry));
+            for (hero, role) in heroes {
+                if let Some(place) = self.place(hero) {
+                    out.push((place, *role));
+                }
+            }
+            out
+        };
+        let (team_list, enemies_list) = (place_side(team), place_side(enemies));
+        let (team, enemies) = (team_list.as_slice(), enemies_list.as_slice());
         let own = |side: &[(usize, Role)]| -> f64 { side.iter().map(|(hero, role)| ranked.edge(*hero, *role)).sum() };
         let beside = |side: &[(usize, Role)]| -> f64 {
             let pairs = side.iter().enumerate().flat_map(|(place, (hero, _))| side[place + 1..].iter().map(move |(other, _)| (*hero, *other)));
             pairs.map(|(hero, other)| f64::from(paired.with[hero][other]) / 10.0).sum()
         };
         let against: f64 = team.iter().flat_map(|(hero, _)| enemies.iter().map(move |(enemy, _)| f64::from(paired.against[*hero][*enemy]) / 10.0)).sum();
-        let ahead = own(&team) - own(&enemies) + beside(&team) - beside(&enemies) + against;
+        let ahead = own(team) - own(enemies) + beside(team) - beside(enemies) + against;
         (100.0 / (1.0 + (-ahead / PERCENT_TO_A_STEP).exp())) as f32
     }
 }
@@ -606,13 +872,25 @@ impl Played {
 
     fn record(&self, hero: usize, role: Option<Role>) -> Option<(u64, u64)> {
         let sum = |table: &[Vec<u64>]| -> u64 { table.iter().map(|row| row[hero]).fold(0u64, u64::saturating_add) };
-        let all = sum(&self.played);
-        let (matches, wins) = match role {
-            Some(role) => (self.played[role.place()][hero], self.won[role.place()][hero]),
-            None => (all, sum(&self.won)),
-        };
-        let played_there = matches > 0 && matches as f64 >= PLAYED_SHARE * all as f64;
-        (played_there && wins <= matches).then_some((matches, wins))
+        match role {
+            Some(role) => {
+                let at = role.place();
+                let (matches, wins) = (self.played[at][hero], self.won[at][hero]);
+                if matches == 0 || wins > matches {
+                    return None;
+                }
+                let all = sum(&self.played);
+                (matches as f64 >= PLAYED_SHARE * all as f64).then_some((matches, wins))
+            }
+            None => {
+                let all = sum(&self.played);
+                if all == 0 {
+                    return None;
+                }
+                let wins = sum(&self.won);
+                (wins <= all).then_some((all, wins))
+            }
+        }
     }
 }
 
@@ -1022,5 +1300,62 @@ mod tests {
         let parsed = read(&huge).unwrap();
         let _ = parsed.suggest_popular(Rank::Herald, Role::Carry, &[]);
         let _ = parsed.chance(Rank::Herald, &[(AXE, Role::Carry)], &[(LINA, Role::Mid)]);
+
+        let long_unknown = "NPC_DOTA_HERO_".to_string() + &"X".repeat(150);
+        assert!(!numbers.knows(&long_unknown));
+        let many_mine: Vec<&str> = std::iter::repeat_n(LINA, 20).collect();
+        let bans = numbers.to_ban(Rank::Legend, None, &many_mine, &[]);
+        assert_eq!(names(&bans), [PUDGE, SVEN, AXE]);
+    }
+
+    #[test]
+    fn hero_matchup_computes_enemy_and_weighted_lane_advantages() {
+        let mut with_lanes = file();
+        let zeros4 = json!([0, 0, 0, 0]);
+        let lane_played = json!([[1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000]]);
+        let lane_won = json!([[500, 500, 500, 500], [500, 500, 500, 500], [500, 500, 500, 500], [500, 500, 500, 500], [500, 500, 500, 500]]);
+        let lane_drawn = json!([zeros4, zeros4, zeros4, zeros4, zeros4]);
+        let zero_mat = json!([zeros4, zeros4, zeros4, zeros4]);
+        let carry_against = json!([zeros4, zeros4, zeros4, [24, 0, -20, 0]]);
+        let carry_with = json!([zeros4, zeros4, zeros4, [0, 16, 0, 0]]);
+        let lane = json!({
+            "played": lane_played,
+            "won": lane_won,
+            "drawn": lane_drawn,
+            "against": [carry_against, zero_mat, zero_mat, zero_mat, zero_mat],
+            "with": [carry_with, zero_mat, zero_mat, zero_mat, zero_mat],
+        });
+        with_lanes["lanes"] = json!([lane, lane, lane, lane]);
+        let numbers = read(&with_lanes).unwrap();
+
+        assert!(numbers.hero_matchup(Rank::Archon, Role::Carry, "npc_dota_hero_unknown", &[AXE], None, &[]).is_none());
+
+        let lina = numbers.hero_matchup(Rank::Legend, Role::Mid, LINA, &[AXE, PUDGE, AXE], None, &[]).unwrap();
+        assert!((lina.vs_enemies - 1.0).abs() < 0.01);
+        assert_eq!(lina.win_rate, Some(50.0));
+        assert_eq!(lina.enemy_reasons.len(), 2);
+        assert_eq!(lina.enemy_reasons[0].hero, AXE);
+        assert_eq!(lina.enemy_reasons[1].hero, PUDGE);
+        assert_eq!(lina.lane_points, None);
+        assert!(lina.lane_reasons.is_empty());
+
+        let off_role = numbers.hero_matchup(Rank::Legend, Role::Carry, AXE, &[LINA], None, &[]).unwrap();
+        assert_eq!(off_role.win_rate, None);
+        assert!((off_role.vs_enemies - (-3.0)).abs() < 0.01);
+
+        let sven = numbers
+            .hero_matchup(Rank::Archon, Role::Carry, SVEN, &[AXE, PUDGE], Some(LINA), &[(AXE, Role::Offlane), (PUDGE, Role::SoftSupport)])
+            .unwrap();
+        assert_eq!(sven.win_rate, Some(50.0));
+        assert!((sven.lane_points.unwrap() - 2.2).abs() < 0.01, "{:?}", sven.lane_points);
+        assert_eq!(sven.lane_reasons.len(), 3);
+        assert_eq!(sven.lane_reasons[0], Reason { hero: AXE.to_string(), beside: false, points: 2.4 });
+        assert_eq!(sven.lane_reasons[1], Reason { hero: PUDGE.to_string(), beside: false, points: -1.0 });
+        assert_eq!(sven.lane_reasons[2], Reason { hero: LINA.to_string(), beside: true, points: 0.8 });
+
+        let no_lanes = read(&file()).unwrap();
+        let plain = no_lanes.hero_matchup(Rank::Archon, Role::Carry, SVEN, &[AXE], Some(LINA), &[(AXE, Role::Offlane)]).unwrap();
+        assert_eq!(plain.lane_points, None);
+        assert!(plain.lane_reasons.is_empty());
     }
 }

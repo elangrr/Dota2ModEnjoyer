@@ -1,5 +1,5 @@
 include!("../winres.rs");
 
 fn main() {
-    describe("dme.exe", "Dota 2 Mod Enjoyer, command-line edition", None);
+    embed("dme.exe", "Dota 2 Mod Enjoyer, command-line edition", None, false);
 }

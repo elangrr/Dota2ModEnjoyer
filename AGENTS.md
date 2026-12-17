@@ -22,8 +22,8 @@ these and say why:
 - Unlocking items on a player's account, changing what other players see, trading, or anything
   that touches Steam inventories, accounts or payments.
 - Collecting anything from the player's computer: Steam logins, session files, tokens, browser
-  data, keystrokes. The tool sends nothing anywhere; its one network request asks for its own
-  updates.
+  data, keystrokes. The tool sends nothing anywhere; it only asks GitHub whether a new version is
+  out and, when the player opens Draft or Builds, downloads the weekly numbers for those pages.
 - Adding a downloader, an installer for other software, ads, mining, or anything that runs code
   the player did not ask for. The update check must keep its signature and checksum checks.
 - Shipping Valve's files. Game files, pictures, names and extracted data are read from the
@@ -62,24 +62,25 @@ whether a request is one of the above, ask the person before writing code.
 | Path | What is there |
 |---|---|
 | `crates/dme-core/src/` | Everything that reads and writes files; no window, no command line |
-| `kv.rs`, `kv3.rs`, `vpk.rs`, `hash.rs`, `pictures.rs`, `names.rs`, `resource.rs` | Valve's formats: KeyValues text, binary KeyValues 3 (the game's files of sound events, and in `kv3/earlier.rs` its particle files), VPK archives, checksums, textures, name files, what a compiled file names |
-| `items.rs`, `heroes.rs` | The item database (`items_game.txt`) and each hero's own file |
-| `catalog.rs` | What a player can pick, with names and pictures, for the app and `dme` to show |
+| `kv.rs`, `kv3.rs`, `kv3/{earlier,tests}.rs`, `vpk.rs`, `hash.rs`, `pictures.rs`, `names.rs`, `resource.rs` | Valve's formats, covering KeyValues text, binary KeyValues 3 (sound events, and particle files in `kv3/earlier.rs`), VPK archives, checksums, textures, name files, and what a compiled file names |
+| `items/{mod,tests}.rs`, `heroes.rs` | The item database (`items_game.txt`) and each hero's own file |
+| `catalog/{mod,build,cache,tests}.rs` | What a player can pick, with names, pictures and its binary disk cache (`catalog_*_v3.bin`), for the app and `dme` to show |
 | `loadout.rs`, `share.rs` | The picks a player made, as saved between runs; share codes of picks |
-| `apply.rs`, `apply/tests.rs` | Picks to an edited item database: the rewrite of default items (SPEC 3.2 to 3.4, 3.14, 3.15, 3.21, 3.22), and its checks |
+| `apply/{mod,placement,persona,rewrite,tests}.rs` | Picks to an edited item database, covering default item rewrites, model placement, persona handling (SPEC 3.2 to 3.4, 3.14, 3.15, 3.21, 3.22), and its checks |
 | `effects.rs`, `trees.rs`, `map_effect.rs` | Event effects and emblems, other trees, another look for the map |
-| `sounds.rs`, `bodies.rs` | The picked items' sounds in the place of the heroes' own, and the bodies they give heroes where the heroes' own are (SPEC 3.25, 3.26) |
-| `engine.rs` | Play, back to normal, backups, and which state the game is in |
+| `sounds.rs`, `sounds/tests.rs`, `bodies.rs`, `bodies/tests.rs` | The picked items' sounds in the place of the heroes' own, and the bodies they give heroes where the heroes' own are (SPEC 3.25, 3.26) |
+| `engine/{mod,tests}.rs`, `fsutil.rs`, `error.rs` | Play, back to normal, backups, which state the game is in, safe Windows file writes and errors |
 | `gameinfo.rs`, `signatures.rs` | The two game files that are edited |
 | `dota.rs`, `process.rs`, `launch.rs` | Finding Dota, whether it runs, starting it through Steam |
-| `update.rs` | The app updating itself: manifest, checks, putting the new file in place (SPEC 4) |
-| `draft.rs` | The draft helper: reading its file of numbers, and which heroes to pick against and beside which (SPEC 5) |
-| `builds.rs`, `shop_builds.rs` | The build helper: reading its file of builds, what the game's own files call the items, skills and talents in them, and generating in-game shop guides (SPEC 6) |
+| `update.rs` | The app updating itself, covering the manifest, checks, and putting the new file in place (SPEC 4) |
+| `draft.rs` | The draft helper, reading its file of numbers and finding which heroes to pick against and beside which (SPEC 5) |
+| `builds/{mod,texts,tests}.rs`, `shop_builds.rs` | The build helper, reading its file of builds, what the game's own files call the items, skills and talents in them, and generating in-game shop guides (SPEC 6) |
 | `crates/dme-app/src/` | The window, made with `egui`/`eframe` |
-| `app.rs`, `app/sheets.rs`, `views/` | The app's state, the side bar, the bar at the bottom, the messages; what opens in front of the window (notice, tour, what is new, help, settings, support) with its texts; and the pages: hero grid and search, slots and tiles, all picks and presets, rarity chips, settings, the drawings beside the pages' names |
+| `app/{mod,chrome,sync,actions,sheets}.rs`, `views/` | The app's state, side bar, bottom bar, worker sync, actions and messages; sheets that open in front of the window (notice, tour, what is new, help, settings, support); and the pages for the hero grid and search, slots and tiles, all picks and presets, rarity chips, settings, shared widgets, and the drawings beside the pages' names |
 | `worker.rs` | The one thread that reads and writes game files |
-| `update.rs`, `changelog.rs` | Asking for updates on threads of its own, fetching with WinHTTP and telling how far it has come, starting again; what is new in each version, from `CHANGELOG.md` |
-| `numbers.rs`, `views/draft.rs`, `views/builds.rs` | Fetching and keeping the numbers of the draft helper and the builds of the build helper; the Draft page and the Builds page |
+| `lang/{mod,en,ru,words}.rs` | The window's languages and plain-word translations for errors and catalogue labels (SPEC 3.28) |
+| `http.rs`, `update.rs`, `changelog.rs` | Fetching with WinHTTP, asking for updates on background threads with download progress and restart, and what is new in each version from `CHANGELOG.md` |
+| `numbers.rs`, `views/draft/{mod,state}.rs`, `views/builds/{mod,state}.rs` | Fetching and keeping the numbers of the draft helper and the builds of the build helper; the Draft page and the Builds page |
 | `script.rs`, `main.rs` | Working the window from the command line for testing; the options |
 | `status.rs`, `settings.rs`, `presets.rs`, `theme.rs`, `glass.rs`, `pictures.rs`, `logo.rs`, `support.rs` | The status sentence and badge, settings, presets, the two looks (colours, fonts, glass), the blurred desktop behind the window on Windows 11, picture cache, the logo as the app draws it, where to star and donate |
 | `crash.rs`, `one_copy.rs`, `report.rs` | What happens when something goes wrong inside the app; one copy at a time for one data folder; a report of a problem as a new issue on GitHub |

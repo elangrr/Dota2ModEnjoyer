@@ -47,7 +47,6 @@ languages! {
     ru,
 }
 
-#[allow(dead_code, reason = "worker::CatalogWords replaces words::CatalogWords with explicit language")]
 pub mod words;
 
 pub use en::T;
@@ -169,7 +168,7 @@ pub fn fill_in(language: &Language, text: &str, values: &[(&str, &dyn Display)])
             (Some((_, value)), Some(forms)) => {
                 let mut buf = StackBuf { bytes: [0; 64], len: 0 };
                 let _ = write!(buf, "{value}");
-                let number = std::str::from_utf8(&buf.bytes[..buf.len]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let number = parse_plural_number(&buf.bytes[..buf.len]);
                 let index = (language.plural)(number);
                 let chosen = forms.split('|').nth(index).or_else(|| forms.rsplit('|').next()).unwrap_or_default();
                 out.push_str(chosen);
@@ -180,6 +179,18 @@ pub fn fill_in(language: &Language, text: &str, values: &[(&str, &dyn Display)])
     }
     out.push_str(rest);
     out
+}
+
+fn parse_plural_number(bytes: &[u8]) -> f64 {
+    let mut compact = [0u8; 64];
+    let mut len = 0;
+    for &byte in bytes {
+        if byte != b' ' {
+            compact[len] = if byte == b',' { b'.' } else { byte };
+            len += 1;
+        }
+    }
+    std::str::from_utf8(&compact[..len]).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0)
 }
 
 pub fn number(value: f64, digits: usize) -> String {
@@ -207,6 +218,11 @@ pub fn for_windows(preferred: &[String], offered: impl Fn(&Language) -> bool) ->
         .iter()
         .find_map(|name| LANGUAGES.iter().copied().find(|language| offered(language) && language.windows.iter().any(|wanted| fits(wanted, name))))
         .unwrap_or(LANGUAGES[0])
+}
+
+pub fn initial(saved: Option<&str>, has_han_font: bool) -> &'static Language {
+    let offered = |language: &Language| language.letters != Letters::Han || has_han_font;
+    saved.and_then(by_code).filter(|language| offered(language)).unwrap_or_else(|| for_windows(&windows_languages(), offered))
 }
 
 pub fn windows_languages() -> Vec<String> {
@@ -315,6 +331,23 @@ mod tests {
         let text = "{count} {count|предмет|предмета|предметов}";
         let said = |count: u32| fill_in(russian, text, &[("count", &count)]);
         assert_eq!([said(1), said(3), said(5), said(11), said(21), said(22), said(112)], ["1 предмет", "3 предмета", "5 предметов", "11 предметов", "21 предмет", "22 предмета", "112 предметов"]);
+        let matches = text_in(russian, T::FromMatches);
+        assert_eq!(fill_in(russian, matches, &[("count", &"1 001")]), "По 1 001 матчу.");
+        assert_eq!(fill_in(russian, matches, &[("count", &"1 002")]), "По 1 002 матчам.");
+        assert_eq!(fill_in(russian, matches, &[("count", &"1 011")]), "По 1 011 матчам.");
+        assert_eq!(fill_in(russian, "{n} {n|минута|минуты|минут}", &[("n", &"2,5")]), "2,5 минуты");
+        assert_eq!(fill_in(russian, text_in(russian, T::BoughtStart), &[("share", &51)]), "Покупают на старте, в 51 матче из 100.");
+        assert_eq!(fill_in(russian, text_in(russian, T::BoughtStart), &[("share", &11)]), "Покупают на старте, в 11 матчах из 100.");
+        assert_eq!(fill_in(russian, text_in(russian, T::TierKept), &[("count", &1)]), " Из них 1 оставил свой артефакт и взял только новые чары.");
+        assert_eq!(fill_in(russian, text_in(russian, T::TierKept), &[("count", &3)]), " Из них 3 оставили свой артефакт и взяли только новые чары.");
+        assert_eq!(
+            fill_in(russian, text_in(russian, T::PresetPickedWithout), &[("name", &"A"), ("count", &21)]),
+            "Выбран набор «A», без 21 предмета, которого больше нет в игре.",
+        );
+        assert_eq!(
+            fill_in(russian, text_in(russian, T::CodeLeftOut), &[("has", &"x."), ("count", &21)]),
+            "x. Ещё 21 предмета из него нет в вашей игре, он пропущен.",
+        );
     }
 
     #[test]
@@ -346,5 +379,123 @@ mod tests {
     fn numbers_are_written_with_the_point_of_the_language() {
         assert_eq!(number(3.04, 1), "3.0");
         assert_eq!(number(52.25, 1), "52.2");
+    }
+
+    #[test]
+    fn all_wave_2_keys_format_cleanly_in_english_and_russian() {
+        let plain_keys = [
+            T::LaunchOptionsHeading,
+            T::LaunchConsole,
+            T::LaunchConsoleHint,
+            T::LaunchNojoy,
+            T::LaunchNojoyHint,
+            T::GraphicsApiLabel,
+            T::GraphicsApiDefault,
+            T::GraphicsApiDx11,
+            T::GraphicsApiVulkan,
+            T::CustomLaunchLabel,
+            T::CustomLaunchHint,
+            T::StartupPageLabel,
+            T::StartupPageHint,
+            T::MinimizeOnPlay,
+            T::MinimizeOnPlayHint,
+            T::AutoMend,
+            T::AutoMendHint,
+            T::OpenDotaFolder,
+            T::OpenDataFolder,
+            T::RebuildCache,
+            T::RebuildCacheHint,
+            T::CacheRebuilt,
+            T::ResetSettings,
+            T::ResetSettingsConfirm,
+            T::ResetSettingsConfirmButton,
+            T::SettingsReset,
+            T::SetStyleLabel,
+            T::MixedStyles,
+            T::PrevStyle,
+            T::NextStyle,
+            T::SpecialEffect,
+            T::WholeSetEffectHint,
+            T::ChooseEffect,
+            T::ChangeEffect,
+            T::HideEffects,
+            T::RemoveEffect,
+            T::SearchEffects,
+            T::NoMatchingEffects,
+            T::EffectTagHero,
+            T::EffectTagCourier,
+            T::EffectTagSpecial,
+            T::OpenBuildShort,
+            T::BackToDraft,
+            T::BackToDraftHint,
+            T::VsDraftLabel,
+            T::DraftUndo,
+            T::DraftUndoHint,
+            T::MoveToEnemy,
+            T::MoveToTeam,
+            T::RemoveSeat,
+            T::InYourPool,
+            T::TipVsEnemies,
+            T::TipWithAllies,
+            T::TipTrend,
+            T::TipCountersTeam,
+            T::TipSynergizesEnemy,
+            T::MostPlayedRoleLabel,
+            T::CopyBuild,
+            T::CopyBuildHint,
+            T::BuildCopied,
+            T::FromYourDraft,
+            T::FromYourPool,
+            T::KindHighFive,
+            T::GroupHeroOverlays,
+            T::GroupWorld,
+            T::PrismaticColor,
+            T::GlobalTrailShortcut,
+            T::GlobalTrailShortcutHint,
+            T::TrailDefaultColor,
+        ];
+        for language in LANGUAGES {
+            for key in plain_keys {
+                let text = text_in(language, key);
+                assert!(!text.trim().is_empty(), "{} {key:?} is empty", language.code);
+                assert!(!text.contains('{') && !text.contains('}'), "{} {key:?} unexpected braces: {text}", language.code);
+            }
+            type Values<'a> = &'a [(&'static str, &'a dyn Display)];
+            let templated: &[(T, Values<'_>)] = &[
+                (T::CustomLaunchIgnored, &[("tokens", &"-insecure")]),
+                (T::FolderNotOpened, &[("folder", &r"C:\Dota")]),
+                (T::StyleOf, &[("n", &2), ("total", &3)]),
+                (T::LevelOf, &[("n", &1), ("total", &3)]),
+                (T::SetStyleOf, &[("n", &2), ("total", &2)]),
+                (T::AllCount, &[("count", &43)]),
+                (T::HeroEffectsCount, &[("count", &8)]),
+                (T::CourierEffectsCount, &[("count", &35)]),
+                (T::SpecialEffectsCount, &[("count", &8)]),
+                (T::OpenBuildForRole, &[("role", &"Mid")]),
+                (T::OpenBuildHint, &[("hero", &"Axe")]),
+                (T::LaneVsLabel, &[("names", &"Axe, Lion")]),
+                (T::LaneWithLabel, &[("name", &"Crystal Maiden")]),
+                (T::WrAndMatches, &[("wr", &"52.4"), ("matches", &"1 234")]),
+                (T::ItemGold, &[("cost", &"4 200")]),
+                (T::ItemGoldStack, &[("unit", &55), ("count", &3), ("total", &165)]),
+                (T::GoodVsSummary, &[("list", &"PA (3.6×)"), ("pct", &42)]),
+                (T::DefaultGuideRankSynced, &[("rank", &"Immortal")]),
+                (T::DefaultGuideRankPending, &[("rank", &"Immortal")]),
+                (T::ShopBuildsSyncedTip, &[("rank", &"Immortal"), ("role", &"Mid")]),
+                (T::ShopBuildsPendingTip, &[("rank", &"Immortal"), ("role", &"most played role")]),
+                (T::ShowingFallbackOrder, &[("role", &"Hard support")]),
+                (T::ColorsCount, &[("count", &16)]),
+            ];
+            for &(key, values) in templated {
+                let rendered = fill_in(language, text_in(language, key), values);
+                assert!(!rendered.trim().is_empty(), "{} {key:?} rendered empty", language.code);
+                assert!(!rendered.contains('{') && !rendered.contains('}'), "{} {key:?} unresolved placeholder: {rendered}", language.code);
+            }
+        }
+        let ru = by_code("ru").unwrap();
+        assert_eq!(fill_in(ru, text_in(ru, T::WrAndMatches), &[("wr", &"51,2"), ("matches", &1)]), "51,2% · 1 матч");
+        assert_eq!(fill_in(ru, text_in(ru, T::WrAndMatches), &[("wr", &"51,2"), ("matches", &2)]), "51,2% · 2 матча");
+        assert_eq!(fill_in(ru, text_in(ru, T::WrAndMatches), &[("wr", &"51,2"), ("matches", &5)]), "51,2% · 5 матчей");
+        assert_eq!(fill_in(ru, text_in(ru, T::WrAndMatches), &[("wr", &"51,2"), ("matches", &"1 001")]), "51,2% · 1 001 матч");
     }
 }

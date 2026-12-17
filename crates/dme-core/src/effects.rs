@@ -1,8 +1,9 @@
 use crate::apply::Pick;
 use crate::error::{Error, Result};
 use crate::items::{Item, ItemsGame};
-use crate::kv::Pair;
+use crate::kv::{Block, Pair, Value as KvValue};
 use crate::kv3::{self, Compiled, Value, earlier};
+use crate::resource;
 
 pub const SLOT_PREFIX: &str = "fx_";
 
@@ -44,7 +45,11 @@ pub const KINDS: &[Kind] = &[
         id: "mekansm",
         name: "Mekansm",
         item: Some("item_mekansm"),
-        assets: &["particles/items2_fx/mekanism.vpcf", "particles/items2_fx/mekanism_recipient.vpcf"],
+        assets: &[
+            "particles/items2_fx/mekanism.vpcf",
+            "particles/items2_fx/mekanism_recipient.vpcf",
+            "particles/items2_fx/mekanism_recipient_subtle.vpcf",
+        ],
     },
     Kind {
         id: "radiance",
@@ -73,6 +78,25 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "fountain", name: "Fountain", item: None, assets: &["particles/generic_gameplay/radiant_fountain_regen.vpcf"] },
     Kind { id: "last_hit", name: "Last hit", item: None, assets: &["particles/generic_gameplay/lasthit_coins.vpcf"] },
     Kind { id: "deny", name: "Deny", item: None, assets: &["particles/msg_fx/msg_deny.vpcf"] },
+    Kind {
+        id: "high_five",
+        name: "High Five",
+        item: None,
+        assets: &[
+            HIGH_FIVE_V2_OVERHEAD,
+            HIGH_FIVE_V2_TRAVEL,
+            HIGH_FIVE_V2_IMPACT,
+            HIGH_FIVE_PLUS_OVERHEAD,
+            HIGH_FIVE_PLUS_TRAVEL,
+            HIGH_FIVE_PLUS_IMPACT,
+            HIGH_FIVE_TI9_OVERHEAD,
+            HIGH_FIVE_TI9_TRAVEL,
+            HIGH_FIVE_TI9_IMPACT,
+            HIGH_FIVE_TI10_OVERHEAD,
+            HIGH_FIVE_TI10_TRAVEL,
+            HIGH_FIVE_TI10_IMPACT,
+        ],
+    },
 ];
 
 impl Kind {
@@ -104,23 +128,166 @@ pub struct Variant<'a> {
     pub blocks: Vec<Pair<'a>>,
 }
 
+const MEKANISM_RECIPIENT: &str = "particles/items2_fx/mekanism_recipient.vpcf";
+const MEKANISM_RECIPIENT_SUBTLE: &str = "particles/items2_fx/mekanism_recipient_subtle.vpcf";
+
+const HIGH_FIVE_V2_OVERHEAD: &str = "particles/econ/events/plus/high_five/high_five_v2_overhead.vpcf";
+const HIGH_FIVE_V2_TRAVEL: &str = "particles/econ/events/plus/high_five/high_five_v2_travel.vpcf";
+const HIGH_FIVE_V2_IMPACT: &str = "particles/econ/events/plus/high_five/high_five_v2_impact.vpcf";
+const HIGH_FIVE_PLUS_OVERHEAD: &str = "particles/econ/events/plus/high_five/high_five_lvl1_overhead.vpcf";
+const HIGH_FIVE_PLUS_TRAVEL: &str = "particles/econ/events/plus/high_five/high_five_lvl1_travel.vpcf";
+const HIGH_FIVE_PLUS_IMPACT: &str = "particles/econ/events/plus/high_five/high_five_impact.vpcf";
+const HIGH_FIVE_TI9_OVERHEAD: &str = "particles/econ/events/ti9/high_five/high_five_lvl1_overhead.vpcf";
+const HIGH_FIVE_TI9_TRAVEL: &str = "particles/econ/events/ti9/high_five/high_five_lvl1_travel.vpcf";
+const HIGH_FIVE_TI9_IMPACT: &str = "particles/econ/events/ti9/high_five/high_five_impact.vpcf";
+const HIGH_FIVE_TI10_OVERHEAD: &str = "particles/econ/events/ti10/high_five/high_five_lvl1_overhead.vpcf";
+const HIGH_FIVE_TI10_TRAVEL: &str = "particles/econ/events/ti10/high_five/high_five_lvl1_travel.vpcf";
+const HIGH_FIVE_TI10_IMPACT: &str = "particles/econ/events/ti10/high_five/high_five_impact.vpcf";
+
+const TI10_TELEPORT_START_MISSING: &str = "particles/econ/events/ti10/teleport/teleport_start_ti10.vpcf";
+const TI10_TELEPORT_START_LVL1_STR: &str = concat!(
+    "\"asset_modifier\"\n{\n",
+    "\t\"type\"\t\t\"particle\"\n",
+    "\t\"asset\"\t\t\"particles/items2_fx/teleport_start.vpcf\"\n",
+    "\t\"modifier\"\t\t\"particles/econ/events/ti10/teleport/teleport_start_ti10_lvl1.vpcf\"\n",
+    "}\n",
+);
+static TI10_TELEPORT_START_LVL1_KV: [u8; TI10_TELEPORT_START_LVL1_STR.len()] = {
+    let bytes = TI10_TELEPORT_START_LVL1_STR.as_bytes();
+    let mut out = [0u8; TI10_TELEPORT_START_LVL1_STR.len()];
+    let mut i = 0;
+    while i < bytes.len() {
+        out[i] = bytes[i];
+        i += 1;
+    }
+    out
+};
+
+fn ti10_teleport_start_lvl1_pair() -> Pair<'static> {
+    Block::document(&TI10_TELEPORT_START_LVL1_KV)
+        .pairs()
+        .next()
+        .expect("static TI10 teleport start pair is valid KV")
+}
+
+pub(crate) fn is_synthetic_pair(pair: &Pair<'_>) -> bool {
+    TI10_TELEPORT_START_LVL1_KV.as_ptr_range().contains(&pair.key.as_ptr())
+}
+
+pub(crate) fn pair_source<'a>(vanilla: &'a [u8], pair: &Pair<'a>) -> &'a [u8] {
+    if is_synthetic_pair(pair) { &TI10_TELEPORT_START_LVL1_KV } else { vanilla }
+}
+
+pub(crate) fn mirrored_asset(block: Block<'_>) -> Option<&'static str> {
+    if !block.str("type").is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"particle")) {
+        return None;
+    }
+    let asset = std::str::from_utf8(block.str("asset")?.trim_ascii()).ok()?;
+    let modifier = std::str::from_utf8(block.str("modifier")?.trim_ascii()).ok()?;
+    if modifier.is_empty() || resource::normal_cow(asset).as_ref() == resource::normal_cow(modifier).as_ref() {
+        return None;
+    }
+    match resource::normal_cow(asset).as_ref() {
+        MEKANISM_RECIPIENT => Some(MEKANISM_RECIPIENT_SUBTLE),
+        HIGH_FIVE_PLUS_OVERHEAD | HIGH_FIVE_TI9_OVERHEAD | HIGH_FIVE_TI10_OVERHEAD => Some(HIGH_FIVE_V2_OVERHEAD),
+        HIGH_FIVE_PLUS_TRAVEL | HIGH_FIVE_TI9_TRAVEL | HIGH_FIVE_TI10_TRAVEL => Some(HIGH_FIVE_V2_TRAVEL),
+        HIGH_FIVE_PLUS_IMPACT | HIGH_FIVE_TI9_IMPACT | HIGH_FIVE_TI10_IMPACT => Some(HIGH_FIVE_V2_IMPACT),
+        _ => None,
+    }
+}
+
+fn is_noop_particle(block: Block<'_>) -> bool {
+    if !block.str("type").is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"particle")) {
+        return false;
+    }
+    let (Some(asset), Some(modifier)) = (block.str("asset"), block.str("modifier")) else {
+        return false;
+    };
+    let (Ok(asset), Ok(modifier)) = (std::str::from_utf8(asset.trim_ascii()), std::str::from_utf8(modifier.trim_ascii())) else {
+        return false;
+    };
+    !asset.is_empty() && resource::normal_cow(asset).as_ref() == resource::normal_cow(modifier).as_ref()
+}
+
+fn remap_missing_block<'a>(pair: Pair<'a>) -> Pair<'a> {
+    let Some(block) = pair.value.as_block() else { return pair };
+    let is_particle = block.str("type").is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"particle"));
+    let is_tp_start = block
+        .str("asset")
+        .and_then(|v| std::str::from_utf8(v.trim_ascii()).ok())
+        .is_some_and(|a| resource::normal_cow(a).as_ref() == "particles/items2_fx/teleport_start.vpcf");
+    let is_ti10_missing = block
+        .str("modifier")
+        .and_then(|v| std::str::from_utf8(v.trim_ascii()).ok())
+        .is_some_and(|m| resource::normal_cow(m).as_ref() == TI10_TELEPORT_START_MISSING);
+    if is_particle && is_tp_start && is_ti10_missing {
+        ti10_teleport_start_lvl1_pair()
+    } else {
+        pair
+    }
+}
+
+type BlockFingerprint = Vec<(Vec<u8>, Vec<u8>)>;
+type VariantFingerprint = Vec<BlockFingerprint>;
+
+fn variant_fingerprint(blocks: &[Pair<'_>]) -> VariantFingerprint {
+    let mut fp: VariantFingerprint = blocks
+        .iter()
+        .filter_map(|pair| {
+            let block = pair.value.as_block()?;
+            let mut fields: Vec<(Vec<u8>, Vec<u8>)> = block
+                .pairs()
+                .filter(|inner| !inner.key.eq_ignore_ascii_case(b"criteria"))
+                .map(|inner| {
+                    let key = inner.key.to_ascii_lowercase();
+                    let val = match inner.value {
+                        KvValue::Str(bytes) => {
+                            let trimmed = bytes.trim_ascii();
+                            match std::str::from_utf8(trimmed) {
+                                Ok(text) => resource::normal(text).into_bytes(),
+                                Err(_) => trimmed.to_ascii_lowercase(),
+                            }
+                        }
+                        KvValue::Block(inner_blk) => format!("{:?}", variant_fingerprint(&inner_blk.pairs().collect::<Vec<_>>())).into_bytes(),
+                    };
+                    (key, val)
+                })
+                .collect();
+            fields.sort();
+            Some(fields)
+        })
+        .collect();
+    fp.sort();
+    fp
+}
+
 pub fn variants<'a>(item: &Item<'a>, kind: &Kind) -> Vec<Variant<'a>> {
     let Some(visuals) = item.block.block("visuals") else { return Vec::new() };
     let mut levels: Vec<(Option<Condition>, Vec<Pair<'a>>)> = Vec::new();
     for pair in visuals.pairs() {
         let Some(block) = pair.value.as_block() else { continue };
         let changes_an_effect = block.str("type").is_some_and(|named| REPLACING.iter().any(|known| named.eq_ignore_ascii_case(known.as_bytes())));
-        if !changes_an_effect || !block.str("asset").is_some_and(|asset| kind.has(asset)) {
+        if !changes_an_effect || !block.str("asset").is_some_and(|asset| kind.has(asset)) || is_noop_particle(block) {
             continue;
         }
         let condition = block.str("criteria").map(Condition::read);
+        let pair = remap_missing_block(pair);
         match levels.iter_mut().find(|(known, _)| *known == condition) {
             Some((_, blocks)) => blocks.push(pair),
             None => levels.push((condition, vec![pair])),
         }
     }
     levels.sort_by_key(|(condition, _)| condition.as_ref().map_or((0, 0), |condition| condition.range));
-    levels.into_iter().map(|(_, blocks)| Variant { blocks }).collect()
+    let mut seen: Vec<VariantFingerprint> = Vec::new();
+    let mut out = Vec::new();
+    for (_, blocks) in levels {
+        let fp = variant_fingerprint(&blocks);
+        if !seen.contains(&fp) {
+            seen.push(fp);
+            out.push(Variant { blocks });
+        }
+    }
+    out
 }
 
 const REPLACING: [&str; 2] = ["particle", "particle_control_point"];
@@ -1004,5 +1171,316 @@ pub(crate) mod tests {
         assert!(of("501", "fx_blink").is_empty());
         assert_eq!(of("503", "fx_teleport"), [vec!["particles/championship/teleport_start.vpcf"]]);
         assert!(of("20", "fx_teleport").is_empty());
+    }
+
+    #[test]
+    fn mekanism_noop_self_maps_are_skipped_and_real_recipients_mirror_to_subtle() {
+        let text = r##"
+"items_game"
+{
+	"prefabs" { "tool" { "item_class" "tool" "item_slot" "none" } }
+	"items"
+	{
+		"1000"
+		{
+			"name"		"Seasonal Pack"
+			"prefab"		"tool"
+			"item_class"		"dota_item_wearable"
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/items2_fx/mekanism.vpcf"
+					"modifier"		"particles/econ/events/seasonal/mekanism.vpcf"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/items2_fx/mekanism_recipient.vpcf"
+					"modifier"		"particles/items2_fx/mekanism_recipient.vpcf"
+				}
+			}
+		}
+		"1001"
+		{
+			"name"		"TI10 Pack"
+			"prefab"		"tool"
+			"item_class"		"dota_item_wearable"
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/items2_fx/mekanism.vpcf"
+					"modifier"		"particles/econ/events/ti10/mekanism_ti10.vpcf"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/items2_fx/mekanism_recipient.vpcf"
+					"modifier"		"particles/econ/events/ti10/mekanism_recipient_ti10.vpcf"
+				}
+			}
+		}
+	}
+}
+"##;
+        let game = ItemsGame::parse(text.as_bytes()).unwrap();
+        let mek = kind_of("fx_mekansm").unwrap();
+        assert!(mek.has(b"particles/items2_fx/mekanism_recipient_subtle.vpcf"));
+
+        let seasonal = variants(game.item("1000").unwrap(), mek);
+        assert_eq!(seasonal.len(), 1);
+        assert_eq!(modifiers(&seasonal[0]), ["particles/econ/events/seasonal/mekanism.vpcf"], "no-op self-map is skipped");
+        assert_eq!(mirrored_asset(seasonal[0].blocks[0].value.as_block().unwrap()), None);
+
+        let ti10 = variants(game.item("1001").unwrap(), mek);
+        assert_eq!(ti10.len(), 1);
+        assert_eq!(
+            modifiers(&ti10[0]),
+            ["particles/econ/events/ti10/mekanism_ti10.vpcf", "particles/econ/events/ti10/mekanism_recipient_ti10.vpcf"]
+        );
+        assert_eq!(mirrored_asset(ti10[0].blocks[0].value.as_block().unwrap()), None);
+        assert_eq!(mirrored_asset(ti10[0].blocks[1].value.as_block().unwrap()), Some(MEKANISM_RECIPIENT_SUBTLE));
+    }
+
+    #[test]
+    fn ti10_teleport_level_1_remaps_missing_start_to_lvl1() {
+        let text = r##"
+"items_game"
+{
+	"prefabs" { "tool" { "item_class" "tool" "item_slot" "none" } }
+	"items"
+	{
+		"17534"
+		{
+			"name"		"The International 10 Effects"
+			"prefab"		"tool"
+			"item_class"		"dota_item_wearable"
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/items2_fx/teleport_start.vpcf"
+					"modifier"		"particles/econ/events/ti10/teleport/teleport_start_ti10.vpcf"
+					"criteria"		"isbetween( effects_mask, 1, 1, 3, 5 )"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/items2_fx/teleport_end.vpcf"
+					"modifier"		"particles/econ/events/ti10/teleport/teleport_end_ti10.vpcf"
+					"criteria"		"isbetween( effects_mask, 1, 1, 3, 5 )"
+				}
+				"asset_modifier2"
+				{
+					"type"		"particle"
+					"asset"		"particles/items2_fx/teleport_start.vpcf"
+					"modifier"		"particles/econ/events/ti10/teleport/teleport_start_ti10_lvl2.vpcf"
+					"criteria"		"isbetween( effects_mask, 2, 2, 3, 5 )"
+				}
+			}
+		}
+	}
+}
+"##;
+        let game = ItemsGame::parse(text.as_bytes()).unwrap();
+        let levels = variants(game.item("17534").unwrap(), kind_of("fx_teleport").unwrap());
+        assert_eq!(levels.len(), 2);
+        assert_eq!(
+            modifiers(&levels[0]),
+            [
+                "particles/econ/events/ti10/teleport/teleport_start_ti10_lvl1.vpcf",
+                "particles/econ/events/ti10/teleport/teleport_end_ti10.vpcf",
+            ]
+        );
+        assert!(is_synthetic_pair(&levels[0].blocks[0]));
+        assert!(!is_synthetic_pair(&levels[0].blocks[1]));
+        assert_eq!(
+            modifiers(&levels[1]),
+            ["particles/econ/events/ti10/teleport/teleport_start_ti10_lvl2.vpcf"]
+        );
+    }
+
+    #[test]
+    fn identical_seasonal_pack_levels_are_deduplicated() {
+        let text = r##"
+"items_game"
+{
+	"prefabs" { "tool" { "item_class" "tool" "item_slot" "none" } }
+	"items"
+	{
+		"34243"
+		{
+			"name"		"Fall 2026 Effects"
+			"prefab"		"tool"
+			"item_class"		"dota_item_wearable"
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/generic_gameplay/radiant_fountain_regen.vpcf"
+					"modifier"		"particles/econ/events/fall_2026/fountain_regen.vpcf"
+					"criteria"		"isbetween( effects_mask, 1, 1, 1, 2 )"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/generic_gameplay/radiant_fountain_regen.vpcf"
+					"modifier"		"particles/econ/events/fall_2026/fountain_regen.vpcf"
+					"criteria"		"isbetween( effects_mask, 2, 2, 1, 2 )"
+				}
+				"asset_modifier2"
+				{
+					"type"		"particle"
+					"asset"		"particles/generic_gameplay/radiant_fountain_regen.vpcf"
+					"modifier"		"particles/econ/events/fall_2026/fountain_regen.vpcf"
+					"criteria"		"isbetween( effects_mask, 3, 3, 1, 2 )"
+				}
+				"asset_modifier3"
+				{
+					"type"		"particle"
+					"asset"		"particles/items_fx/blink_dagger_start.vpcf"
+					"modifier"		"particles/econ/events/fall_2026/blink_start.vpcf"
+					"criteria"		"isbetween( effects_mask, 1, 1, 3, 4 )"
+				}
+				"asset_modifier4"
+				{
+					"type"		"particle"
+					"asset"		"particles/items_fx/blink_dagger_start.vpcf"
+					"modifier"		"particles/econ/events/fall_2026/blink_start_lvl2.vpcf"
+					"criteria"		"isbetween( effects_mask, 2, 2, 3, 4 )"
+				}
+				"asset_modifier5"
+				{
+					"type"		"particle"
+					"asset"		"particles/items_fx/blink_dagger_start.vpcf"
+					"modifier"		"particles/econ/events/fall_2026/blink_start.vpcf"
+					"criteria"		"isbetween( effects_mask, 3, 3, 3, 4 )"
+				}
+			}
+		}
+	}
+}
+"##;
+        let game = ItemsGame::parse(text.as_bytes()).unwrap();
+        let fountain = variants(game.item("34243").unwrap(), kind_of("fx_fountain").unwrap());
+        assert_eq!(fountain.len(), 1, "3 identical fountain levels collapse to 1");
+        assert_eq!(modifiers(&fountain[0]), ["particles/econ/events/fall_2026/fountain_regen.vpcf"]);
+
+        let blink = variants(game.item("34243").unwrap(), kind_of("fx_blink").unwrap());
+        assert_eq!(blink.len(), 2, "distinct blink levels stay while duplicate level 3 is removed");
+        assert_eq!(modifiers(&blink[0]), ["particles/econ/events/fall_2026/blink_start.vpcf"]);
+        assert_eq!(modifiers(&blink[1]), ["particles/econ/events/fall_2026/blink_start_lvl2.vpcf"]);
+    }
+
+    #[test]
+    fn high_five_event_effects_recognize_v2_and_mirror_legacy_assets() {
+        let text = r##"
+"items_game"
+{
+	"prefabs" { "tool" { "item_class" "tool" "item_slot" "none" } }
+	"items"
+	{
+		"34482"
+		{
+			"name"		"Dark Carnival Effects"
+			"prefab"		"tool"
+			"item_class"		"dota_item_wearable"
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/econ/events/plus/high_five/high_five_v2_overhead.vpcf"
+					"modifier"		"particles/econ/events/dark_carnival/high_five/high_five_dark_carnival_overhead.vpcf"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/econ/events/plus/high_five/high_five_v2_travel.vpcf"
+					"modifier"		"particles/econ/events/dark_carnival/high_five/high_five_dark_carnival_travel.vpcf"
+				}
+				"asset_modifier2"
+				{
+					"type"		"particle"
+					"asset"		"particles/econ/events/plus/high_five/high_five_v2_impact.vpcf"
+					"modifier"		"particles/econ/events/dark_carnival/high_five/high_five_dark_carnival_impact.vpcf"
+				}
+			}
+		}
+		"36173"
+		{
+			"name"		"Winter 2025 Effects"
+			"prefab"		"tool"
+			"item_class"		"dota_item_wearable"
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/econ/events/plus/high_five/high_five_lvl1_overhead.vpcf"
+					"modifier"		"particles/econ/events/frostivus_2023/high_five_mug_overhead.vpcf"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/econ/events/plus/high_five/high_five_lvl1_travel.vpcf"
+					"modifier"		"particles/econ/events/frostivus_2023/high_five_mug_travel.vpcf"
+				}
+				"asset_modifier2"
+				{
+					"type"		"particle"
+					"asset"		"particles/econ/events/plus/high_five/high_five_impact.vpcf"
+					"modifier"		"particles/econ/events/frostivus_2023/high_five_mug_impact.vpcf"
+				}
+			}
+		}
+		"17482"
+		{
+			"name"		"TI9 Effects"
+			"prefab"		"tool"
+			"item_class"		"dota_item_wearable"
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/econ/events/ti9/high_five/high_five_lvl1_overhead.vpcf"
+					"modifier"		"particles/econ/events/ti9/high_five/high_five_lvl2_overhead.vpcf"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/econ/events/ti9/high_five/high_five_lvl1_travel.vpcf"
+					"modifier"		"particles/econ/events/ti9/high_five/high_five_lvl2_travel.vpcf"
+				}
+			}
+		}
+	}
+}
+"##;
+        let game = ItemsGame::parse(text.as_bytes()).unwrap();
+        let hf = kind_of("fx_high_five").unwrap();
+        assert_eq!(hf.name, "High Five");
+
+        let carnival = variants(game.item("34482").unwrap(), hf);
+        assert_eq!(carnival.len(), 1);
+        assert_eq!(carnival[0].blocks.len(), 3);
+        assert_eq!(mirrored_asset(carnival[0].blocks[0].value.as_block().unwrap()), None);
+
+        let winter = variants(game.item("36173").unwrap(), hf);
+        assert_eq!(winter.len(), 1);
+        assert_eq!(mirrored_asset(winter[0].blocks[0].value.as_block().unwrap()), Some(HIGH_FIVE_V2_OVERHEAD));
+        assert_eq!(mirrored_asset(winter[0].blocks[1].value.as_block().unwrap()), Some(HIGH_FIVE_V2_TRAVEL));
+        assert_eq!(mirrored_asset(winter[0].blocks[2].value.as_block().unwrap()), Some(HIGH_FIVE_V2_IMPACT));
+
+        let ti9 = variants(game.item("17482").unwrap(), hf);
+        assert_eq!(ti9.len(), 1);
+        assert_eq!(mirrored_asset(ti9[0].blocks[0].value.as_block().unwrap()), Some(HIGH_FIVE_V2_OVERHEAD));
+        assert_eq!(mirrored_asset(ti9[0].blocks[1].value.as_block().unwrap()), Some(HIGH_FIVE_V2_TRAVEL));
     }
 }

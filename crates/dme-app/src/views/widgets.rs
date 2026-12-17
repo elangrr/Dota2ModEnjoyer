@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use dme_core::catalog::Hero;
 use dme_core::draft::{Rank, Role};
 use eframe::egui::text::LayoutJob;
@@ -12,13 +15,13 @@ use crate::worker::Failure;
 
 pub const SOURCE_PAGE: &str = "https://stratz.com";
 
-pub const ROLES_WIDE: f32 = 196.0;
+pub const ROLES_WIDE: f32 = 222.0;
 pub const RANKS_WIDE: f32 = 168.0;
 pub const LINE_HIGH: f32 = 30.0;
 pub const LOOK: Look = Look { picture: vec2(132.0, 78.0), name_lines: 1, note: false, name_over: true };
 
 pub struct Line {
-    drawings: Vec<&'static str>,
+    drawings: Option<&'static str>,
     room: usize,
     plain: bool,
     name: &'static str,
@@ -26,29 +29,42 @@ pub struct Line {
 
 impl Line {
     pub fn of_role(role: Role) -> Line {
-        Line { drawings: vec![role_logo(role)], room: 1, plain: true, name: words::role(role) }
+        Line { drawings: Some(role_logo(role)), room: 1, plain: true, name: words::role(role) }
     }
 
     pub fn of_any_role(role: Option<Role>) -> Line {
-        role.map_or(Line { drawings: Vec::new(), room: 1, plain: true, name: tr!(AnyRole) }, Line::of_role)
+        role.map_or(Line { drawings: None, room: 1, plain: true, name: tr!(AnyRole) }, Line::of_role)
     }
 
     pub fn of_rank(rank: Rank) -> Line {
-        Line { drawings: vec![rank_medal(rank)], room: 1, plain: false, name: words::rank(rank) }
+        Line { drawings: Some(rank_medal(rank)), room: 1, plain: false, name: words::rank(rank) }
     }
 
-    fn paint(&self, painter: &egui::Painter, pictures: &mut Pictures, rect: Rect, ink: Color32) {
+    fn paint(&self, painter: &egui::Painter, pictures: &mut Pictures, rect: Rect, ink: Color32, right_pad: f32) {
         let side = if self.plain { 18.0 } else { 29.0 };
         let step = side + 2.0;
-        for (place, drawing) in self.drawings.iter().enumerate() {
-            let room = Rect::from_center_size(pos2(rect.left() + 8.0 + side / 2.0 + step * place as f32, rect.center().y), vec2(side, side));
+        if let Some(drawing) = self.drawings {
+            let room = Rect::from_center_size(pos2(rect.left() + 8.0 + side / 2.0, rect.center().y), vec2(side, side));
             if let Some((texture, _)) = pictures.get(drawing) {
                 painter.image(texture, room, tiles::WHOLE, if self.plain { ink } else { Color32::WHITE });
             }
         }
         let left = rect.left() + 8.0 + step * self.room as f32 + 6.0;
-        painter.text(pos2(left, rect.center().y), Align2::LEFT_CENTER, self.name, FontId::proportional(theme::BODY - 1.0), ink);
+        let max_width = (rect.right() - right_pad - left).max(0.0);
+        let galley = ellipsized_galley(painter, self.name, FontId::proportional(theme::BODY - 1.0), ink, max_width, 1);
+        painter.galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, ink);
     }
+}
+
+pub fn ellipsized_job(text: impl Into<String>, font: FontId, color: Color32, max_width: f32, max_rows: usize) -> LayoutJob {
+    let mut job = LayoutJob::simple(text.into(), font, color, max_width.max(0.0));
+    job.wrap.max_rows = max_rows;
+    job.wrap.overflow_character = Some('…');
+    job
+}
+
+pub fn ellipsized_galley(painter: &egui::Painter, text: impl Into<String>, font: FontId, color: Color32, max_width: f32, max_rows: usize) -> Arc<egui::Galley> {
+    painter.layout_job(ellipsized_job(text, font, color, max_width, max_rows))
 }
 
 pub fn list_box(ui: &mut Ui, pictures: &mut Pictures, line: &Line, wide: f32) -> egui::Response {
@@ -59,9 +75,10 @@ pub fn list_box(ui: &mut Ui, pictures: &mut Pictures, line: &Line, wide: f32) ->
         let round = CornerRadius::same(theme::ROUND);
         painter.rect_filled(rect, round, theme::card().lerp_to_gamma(theme::card_hover(), lit));
         painter.rect_stroke(rect, round, Stroke::new(1.0, theme::line().lerp_to_gamma(theme::text_dim(), lit)), StrokeKind::Inside);
-        let room = Rect::from_min_max(rect.min, pos2(rect.right() - 24.0, rect.max.y));
-        line.paint(&painter.with_clip_rect(room), pictures, rect, theme::text());
-        let tip = pos2(rect.right() - 14.0, rect.center().y + 3.0);
+        const ARROW_ROOM: f32 = 28.0;
+        let room = Rect::from_min_max(rect.min, pos2((rect.right() - ARROW_ROOM).max(rect.left()), rect.max.y));
+        line.paint(&painter.with_clip_rect(room), pictures, rect, theme::text(), ARROW_ROOM);
+        let tip = pos2(rect.right() - 13.0, rect.center().y + 3.0);
         let arrow = vec![tip + vec2(-4.5, -5.5), tip + vec2(4.5, -5.5), tip];
         painter.add(egui::Shape::convex_polygon(arrow, theme::text_dim(), Stroke::NONE));
     }
@@ -78,7 +95,7 @@ pub fn list_line(ui: &mut Ui, pictures: &mut Pictures, line: &Line, chosen: bool
         } else if response.hovered() {
             painter.rect_filled(rect, round, theme::text().gamma_multiply(0.08));
         }
-        line.paint(painter, pictures, rect, if chosen { theme::accent_text() } else { theme::text() });
+        line.paint(painter, pictures, rect, if chosen { theme::accent_text() } else { theme::text() }, 8.0);
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -124,10 +141,18 @@ pub fn dropdown<T: Copy + PartialEq>(
     popup_menu_on(&open, pictures, current, popup_wide, only_changed, line_of, items)
 }
 
+pub fn halves_width(ui: &Ui, words: [&str; 2]) -> f32 {
+    let font = FontId::proportional(theme::SMALL + 0.5);
+    let first = ui.painter().layout_no_wrap(words[0].to_string(), font.clone(), theme::text()).size().x + 24.0;
+    let second = ui.painter().layout_no_wrap(words[1].to_string(), font, theme::text()).size().x + 24.0;
+    first + second + 4.0
+}
+
 pub fn halves(ui: &mut Ui, salt: &str, high: f32, words: [&str; 2], hints: [&str; 2], on: usize) -> Option<usize> {
     let font = FontId::proportional(theme::SMALL + 0.5);
-    let wide = words.map(|words| ui.painter().layout_no_wrap(words.to_string(), font.clone(), theme::text()).size().x + 24.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(wide.iter().sum::<f32>() + 4.0, high), Sense::hover());
+    let galleys = words.map(|words| ui.painter().layout_no_wrap(words.to_string(), font.clone(), theme::text()));
+    let wide = [galleys[0].size().x + 24.0, galleys[1].size().x + 24.0];
+    let (rect, _) = ui.allocate_exact_size(vec2(wide[0] + wide[1] + 4.0, high), Sense::hover());
     if ui.is_rect_visible(rect) {
         let round = CornerRadius::same(theme::ROUND);
         ui.painter().rect_filled(rect, round, theme::card());
@@ -135,18 +160,21 @@ pub fn halves(ui: &mut Ui, salt: &str, high: f32, words: [&str; 2], hints: [&str
     }
     let mut asked = None;
     let mut left = rect.left() + 2.0;
-    for index in 0..2 {
+    for (index, galley) in galleys.into_iter().enumerate() {
         let half = Rect::from_min_size(pos2(left, rect.top() + 2.0), vec2(wide[index], high - 4.0));
         left += wide[index];
         let response = ui.interact(half, egui::Id::unique(salt).with(index), Sense::click());
         let chosen = index == on;
-        if chosen {
-            ui.painter().rect_filled(half, CornerRadius::same(7), theme::accent().gamma_multiply(if theme::is_day() { 0.18 } else { 0.26 }));
-        } else if response.hovered() {
-            ui.painter().rect_filled(half, CornerRadius::same(7), theme::text().gamma_multiply(0.08));
+        if ui.is_rect_visible(half) {
+            if chosen {
+                ui.painter().rect_filled(half, CornerRadius::same(7), theme::accent().gamma_multiply(if theme::is_day() { 0.18 } else { 0.26 }));
+            } else if response.hovered() {
+                ui.painter().rect_filled(half, CornerRadius::same(7), theme::text().gamma_multiply(0.08));
+            }
+            let ink = if chosen { theme::accent_text() } else { theme::text() };
+            let pos = half.center() - galley.size() / 2.0;
+            ui.painter().galley_with_override_text_color(pos, galley, ink);
         }
-        let ink = if chosen { theme::accent_text() } else { theme::text() };
-        ui.painter().text(half.center(), Align2::CENTER_CENTER, words[index], font.clone(), ink);
         if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hints[index]).clicked() && !chosen {
             asked = Some(index);
         }
@@ -251,30 +279,84 @@ pub fn hero_search_chips(ui: &mut Ui, salt: &str, max_height: f32, pictures: &mu
     chosen
 }
 
+fn parse_number(text: &str) -> Option<f32> {
+    let first = *text.as_bytes().first()?;
+    if !first.is_ascii_digit() && first != b'+' && first != b'-' && first != b'.' {
+        return None;
+    }
+    if !text.as_bytes().contains(&b',') {
+        return text.parse::<f32>().ok();
+    }
+    if text.len() <= 32 {
+        let mut buf = [0u8; 32];
+        for (dst, &src) in buf.iter_mut().zip(text.as_bytes()) {
+            *dst = if src == b',' { b'.' } else { src };
+        }
+        return std::str::from_utf8(&buf[..text.len()]).ok()?.parse::<f32>().ok();
+    }
+    text.replace(',', ".").parse::<f32>().ok()
+}
+
 pub fn painted(words: &str, font: FontId, plain: Color32, room: f32) -> LayoutJob {
+    painted_skipping_pct(words, font, plain, room, 0)
+}
+
+pub fn painted_skipping_pct(words: &str, font: FontId, plain: Color32, room: f32, skip_pct: usize) -> LayoutJob {
     let mut job = LayoutJob::default();
-    job.wrap.max_width = room;
+    job.wrap.max_width = room.max(0.0);
     let mut add = |text: &str, color: Color32| job.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
-    for (place, word) in words.split(' ').enumerate() {
-        if place > 0 {
-            add(" ", plain);
+    let mut plain_from = 0usize;
+    let mut pos = 0usize;
+    let mut skipped_pct = 0usize;
+    for word in words.split(' ') {
+        let start = pos;
+        pos += word.len() + 1;
+        let Some(&first) = word.as_bytes().first() else { continue };
+        if !first.is_ascii_digit() && first != b'+' && first != b'-' && first != b'.' {
+            continue;
         }
         let number = word.trim_end_matches([',', '.']);
-        let read = |text: &str| text.replace(',', ".").parse::<f32>().ok();
-        let signed = number.chars().next().filter(|sign| "+-".contains(*sign) && read(&number[1..]).is_some()).map(|sign| sign == '+');
-        let share = number.strip_suffix('%').and_then(read).filter(|share| *share != 50.0).map(|share| share > 50.0);
-        match signed.or(share) {
-            Some(good) => {
-                add(number, if good { theme::good() } else { theme::bad() });
-                add(&word[number.len()..], plain);
+        let signed = match first {
+            b'+' | b'-' if parse_number(&number[1..]).is_some() => Some(first == b'+'),
+            _ => None,
+        };
+        let share = if let Some(value) = number.strip_suffix('%').and_then(parse_number) {
+            if skipped_pct < skip_pct {
+                skipped_pct += 1;
+                None
+            } else {
+                (value != 50.0).then_some(value > 50.0)
             }
-            None => add(word, plain),
+        } else {
+            None
+        };
+        if let Some(good) = signed.or(share) {
+            if plain_from < start {
+                add(&words[plain_from..start], plain);
+            }
+            add(number, if good { theme::good() } else { theme::bad() });
+            plain_from = start + number.len();
         }
+    }
+    if plain_from < words.len() {
+        add(&words[plain_from..], plain);
     }
     job
 }
 
+fn localize_patch<'a>(patch: &'a str, lang_code: &str) -> Cow<'a, str> {
+    if lang_code == "ru" && patch.contains(" and ") {
+        Cow::Owned(patch.replace(" and ", " и "))
+    } else {
+        Cow::Borrowed(patch)
+    }
+}
+
 pub fn credit_of(source: &str, patch: &str, days: u64) -> String {
+    credit_of_in(source, patch, days, crate::lang::current().code)
+}
+
+fn credit_of_in(source: &str, patch: &str, days: u64, lang_code: &str) -> String {
     let age = match days {
         0 => tr!(MadeToday).to_string(),
         days => tr!(DaysOld, count = days),
@@ -282,8 +364,17 @@ pub fn credit_of(source: &str, patch: &str, days: u64) -> String {
     let source = if source.trim().is_empty() { "STRATZ" } else { source.trim() };
     match patch.trim() {
         "" => tr!(NumbersFrom, source, age),
-        patch => tr!(NumbersFromPatch, source, patch, age),
+        patch => {
+            let patch = localize_patch(patch, lang_code);
+            tr!(NumbersFromPatch, source, patch, age)
+        }
     }
+}
+
+pub fn credit_bar_width(ui: &Ui, source: &str, patch: &str, days: u64) -> f32 {
+    let text = credit_of(source, patch, days);
+    let text_w = ui.painter().layout_no_wrap(text, FontId::proportional(theme::SMALL), theme::text_dim()).size().x;
+    text_w + 48.0 + ui.spacing().item_spacing.x
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -292,12 +383,16 @@ pub struct CreditClick {
     pub refresh: bool,
 }
 
-pub fn credit_bar(ui: &mut Ui, source: &str, patch: &str, days: u64, source_hint: &str) -> CreditClick {
-    let refresh = ui
-        .add(egui::Button::new(dim("↻").small()).frame(false))
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tr!(FetchAgain))
-        .clicked();
+pub fn credit_bar(ui: &mut Ui, source: &str, patch: &str, days: u64, source_hint: &str, fetching: bool) -> CreditClick {
+    let refresh = if fetching {
+        ui.add(egui::Spinner::new().size(13.0).color(theme::text_dim()));
+        false
+    } else {
+        ui.add(egui::Button::new(dim("↻").small()).frame(false))
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tr!(FetchAgain))
+            .clicked()
+    };
     let credit = ui.add(egui::Button::new(dim(credit_of(source, patch, days)).small()).frame(false));
     let open_source = credit.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(source_hint).clicked();
     CreditClick { open_source, refresh }
@@ -324,7 +419,7 @@ pub fn waiting(ui: &mut Ui, fetching: bool, failure: Option<&Failure>, what: Fet
     };
     let mut asked = None;
     ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.2).min(60.0));
+        ui.add_space((ui.available_height() * 0.2).clamp(0.0, 60.0));
         if fetching {
             ui.spinner();
             ui.label(dim(getting));
@@ -368,6 +463,7 @@ mod tests {
         let colors = |words: &str| -> Vec<Color32> { painted(words, FontId::proportional(12.0), plain, 300.0).sections.iter().map(|section| section.format.color).filter(|color| *color != plain).collect() };
         assert_eq!(colors("Wins 47.1% of its matches as carry."), [theme::bad()]);
         assert!(colors("Wins 50.0% of its matches.").is_empty());
+        assert_eq!(colors("Хорош против Axe +1,4, плох против Lina -0,8. Побеждает 52,3% и 47,1%."), [theme::good(), theme::bad(), theme::good(), theme::bad()]);
     }
 
     #[test]
@@ -383,12 +479,12 @@ mod tests {
         assert_eq!(medals.len(), 8);
         assert!(rank_medal(Rank::Herald).ends_with("/rank1_psd.vtex_c") && rank_medal(Rank::Immortal).ends_with("/rank8_psd.vtex_c"));
         let rank = Line::of_rank(Rank::Ancient);
-        assert_eq!((rank.name, rank.drawings.as_slice(), rank.room, rank.plain), ("Ancient", [rank_medal(Rank::Ancient)].as_slice(), 1, false));
+        assert_eq!((rank.name, rank.drawings, rank.room, rank.plain), ("Ancient", Some(rank_medal(Rank::Ancient)), 1, false));
 
         let role = Line::of_any_role(Some(Role::Offlane));
-        assert_eq!((role.name, role.drawings.as_slice(), role.plain), ("Offlane", [role_logo(Role::Offlane)].as_slice(), true));
+        assert_eq!((role.name, role.drawings, role.plain), ("Offlane", Some(role_logo(Role::Offlane)), true));
         let any = Line::of_any_role(None);
-        assert_eq!((any.name, any.drawings.len(), any.room), ("Any role", 0, 1));
+        assert_eq!((any.name, any.drawings, any.room), ("Any role", None, 1));
     }
 
     #[test]
@@ -406,5 +502,38 @@ mod tests {
         assert_eq!(credit(&Numbers::parse(file("").as_bytes()).unwrap(), 1000), "Numbers from STRATZ · made today");
         assert_eq!(credit_of(" ", "7.41f", 2), "Numbers from STRATZ · patch 7.41f · 2 days old");
         assert!(SOURCE_PAGE.starts_with("https://"));
+    }
+
+    #[test]
+    fn first_phase_support_pick_rates_stay_plain_while_win_rates_keep_colour() {
+        let plain = Color32::from_gray(1);
+        let colored = |words: &str| -> Vec<(String, Color32)> {
+            let job = painted_skipping_pct(words, FontId::proportional(12.0), plain, 300.0, 1);
+            job.sections
+                .iter()
+                .filter(|section| section.format.color != plain)
+                .map(|section| (job.text[section.byte_range.start.0..section.byte_range.end.0].to_string(), section.format.color))
+                .collect()
+        };
+        assert_eq!(colored("Picked in 14.2% of matches as soft support. Wins 52.1% of its matches."), [("52.1%".to_string(), theme::good())]);
+        assert_eq!(colored("Picked in 8.4% of matches as hard support. Wins 47.9% of its matches."), [("47.9%".to_string(), theme::bad())]);
+        assert!(colored("Picked in 12.0% of matches as soft support. Wins 50.0% of its matches.").is_empty());
+        assert_eq!(
+            colored("Выбирают в 14,2% матчей на частичной поддержке. Побеждает в 52,1% матчей."),
+            [("52,1%".to_string(), theme::good())]
+        );
+        assert_eq!(
+            colored("Выбирают в 9,5% матчей на полной поддержке. Побеждает в 46,3% матчей."),
+            [("46,3%".to_string(), theme::bad())]
+        );
+    }
+
+    #[test]
+    fn multi_patch_credit_uses_russian_and_in_russian() {
+        assert_eq!(localize_patch("7.41f and 7.42", "en"), "7.41f and 7.42");
+        assert_eq!(localize_patch("7.41f and 7.42", "ru"), "7.41f и 7.42");
+        assert!(matches!(localize_patch("7.42", "ru"), Cow::Borrowed("7.42")));
+        assert_eq!(credit_of_in("STRATZ", "7.41f and 7.42", 2, "ru"), "Numbers from STRATZ · patch 7.41f и 7.42 · 2 days old");
+        assert_eq!(credit_of_in("STRATZ", "7.41f and 7.42", 2, "en"), "Numbers from STRATZ · patch 7.41f and 7.42 · 2 days old");
     }
 }

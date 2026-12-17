@@ -242,7 +242,7 @@ def fetch_json(url, timeout, what, tries=3):
                 time.sleep(wait)
                 continue
             break
-        except (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ConnectionResetError, json.JSONDecodeError, ValueError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, json.JSONDecodeError, ValueError) as error:
             last_error = error
             if attempt + 1 < tries:
                 time.sleep(5.0 * (2 ** attempt))
@@ -280,23 +280,37 @@ class Asker:
                     time.sleep(5.0 * (2 ** attempt))
                     continue
                 sys.exit(f"STRATZ answered {error.code} {error.reason}")
-            except (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ConnectionResetError, json.JSONDecodeError) as error:
+            except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, json.JSONDecodeError, ValueError) as error:
                 if attempt < 3:
                     time.sleep(5.0 * (2 ** attempt))
                     continue
                 sys.exit(f"STRATZ could not be reached: {error}")
-            if said.get("errors"):
+            if not isinstance(said, dict):
+                if attempt < 3:
+                    time.sleep(5.0 * (2 ** attempt))
+                    continue
+                sys.exit(f"STRATZ answered with unexpected JSON: {type(said).__name__}")
+            errors = said.get("errors")
+            if errors:
                 # STRATZ's database is full for a while: wait a minute and ask the same again,
                 # up to ten times, rather than lose all that was asked before.
-                if any(CAPACITY in str(error.get("message")) for error in said["errors"]) and busy < BUSY_TRIES:
+                error_list = errors if isinstance(errors, list) else [errors]
+                messages = [str(error.get("message") if isinstance(error, dict) else error) for error in error_list]
+                if any(CAPACITY in msg for msg in messages) and busy < BUSY_TRIES:
                     busy += 1
                     attempt -= 1
                     time.sleep(BUSY_WAIT)
                     continue
-                sys.exit("STRATZ did not like the question: " + "; ".join(str(error.get("message")) for error in said["errors"][:3]))
+                sys.exit("STRATZ did not like the question: " + "; ".join(messages[:3]))
+            data = said.get("data")
+            if not isinstance(data, dict):
+                if attempt < 3:
+                    time.sleep(5.0 * (2 ** attempt))
+                    continue
+                sys.exit("STRATZ answered without data")
             # A short rest, to stay far inside the limit of questions a second.
             time.sleep(0.3)
-            return said["data"]
+            return data
         sys.exit("STRATZ kept refusing")
 
 
@@ -570,6 +584,32 @@ def roled_players_cte(extra_select, from_where, extra_cols):
     """
 
 
+def pro_builds_sql(began, now):
+    """SQL query for what pros bought in each hero and role since `began`."""
+    cte = roled_players_cte(
+        "pm.purchase_log",
+        f"FROM player_matches pm JOIN matches m USING (match_id) WHERE m.start_time >= {began} AND m.start_time < {now} AND pm.lane_role IN (1, 2, 3) AND pm.purchase_log IS NOT NULL",
+        "purchase_log",
+    )
+    return f"""
+        WITH {cte}, counted AS (
+            SELECT hero_id, role, count(*) AS players FROM roled WHERE role IS NOT NULL GROUP BY 1, 2
+        ), firsts AS (
+            SELECT r.hero_id, r.role, r.match_id, r.player_slot, p->>'key' AS item, min((p->>'time')::int) AS time
+            FROM roled r, unnest(r.purchase_log) AS p
+            WHERE r.role IS NOT NULL AND p->>'key' IS NOT NULL
+            GROUP BY 1, 2, 3, 4, 5
+        )
+        SELECT f.hero_id, f.role, c.players, f.item, count(*) AS bought, round(avg(f.time)) AS time,
+            (SELECT count(DISTINCT match_id) FROM players) AS matches
+        FROM firsts f JOIN counted c USING (hero_id, role)
+        WHERE c.players >= {LEAST_PROS}
+        GROUP BY f.hero_id, f.role, c.players, f.item
+        HAVING count(*) >= {PRO_SHARE:f} * c.players
+        ORDER BY f.hero_id, f.role, bought DESC
+    """
+
+
 def pro_builds(began, now):
     """What the pros who played each hero in each role bought, in the pro matches since
     `began`: for each hero, by its number, and role, how many pros played it so, and the items
@@ -582,70 +622,41 @@ def pro_builds(began, now):
     hits at minute 10 is taken for the carry and the other for the hard support; of the two in
     the off lane, the one with more for the offlaner and the other for the soft support; and
     the one in mid with the most for the mid. A third player in a lane is left out."""
-    cte = roled_players_cte(
-        "pm.purchase_log",
-        f"FROM player_matches pm JOIN matches m USING (match_id) WHERE m.start_time >= {began} AND m.start_time < {now} AND pm.lane_role IN (1, 2, 3) AND pm.purchase_log IS NOT NULL",
-        "purchase_log",
-    )
-    sql = f"""
-        WITH {cte}, counted AS (
-            SELECT hero_id, role, count(*) AS players FROM roled WHERE role IS NOT NULL GROUP BY 1, 2
-        ), firsts AS (
-            SELECT r.hero_id, r.role, r.match_id, r.player_slot, p->>'key' AS item, min((p->>'time')::int) AS time
-            FROM roled r, unnest(r.purchase_log) AS p
-            WHERE r.role IS NOT NULL
-            GROUP BY 1, 2, 3, 4, 5
-        )
-        SELECT f.hero_id, f.role, c.players, f.item, count(*) AS bought, round(avg(f.time)) AS time,
-            (SELECT count(DISTINCT match_id) FROM players) AS matches
-        FROM firsts f JOIN counted c USING (hero_id, role)
-        WHERE c.players >= {LEAST_PROS}
-        GROUP BY f.hero_id, f.role, c.players, f.item
-        HAVING count(*) >= {PRO_SHARE:f} * c.players
-        ORDER BY f.hero_id, f.role, bought DESC
-    """
+    sql = pro_builds_sql(began, now)
     said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota pro builds")
     if said is None:
         return 0, {}
-    if said.get("err") or not isinstance(said.get("rows"), list):
-        print(f"  OpenDota did not like the question ({said.get('err')}): the file has nothing of what pros buy")
+    if not isinstance(said, dict) or said.get("err") or not isinstance(said.get("rows"), list):
+        err = said.get("err") if isinstance(said, dict) else type(said).__name__
+        print(f"  OpenDota did not like the question ({err}): the file has nothing of what pros buy")
         return 0, {}
     heroes, matches = {}, 0
     for row in said["rows"]:
+        item = row.get("item") if isinstance(row, dict) else None
+        if not item:
+            continue
         matches = max(matches, int(row["matches"] or 0))
         players, items = heroes.setdefault((int(row["hero_id"]), int(row["role"])), (int(row["players"]), []))
         # What is bought before the match begins, on average, is of the start and not of
         # what is bought after it.
         seconds = float(row["time"] or 0)
         if seconds > 0:
-            items.append(["item_" + row["item"], int(row["bought"]), round(seconds / 60)])
+            items.append(["item_" + item, int(row["bought"]), round(seconds / 60)])
     return matches, heroes
 
 
-def neutral_rows(now):
-    """What pros took in each tier of neutral items, in OpenDota's pro matches of the newest
-    patch: the rows of one question, which `neutrals_of` makes sense of. Where OpenDota cannot
-    be asked, says so and gives none.
-
-    The newest patch is that of OpenDota's newest pro match (its table `match_patch`, which
-    names each match's patch by when it was played: "7.42", without the letters of the small
-    patches after it). STRATZ names a patch only some days after it came out.
-
-    A player's `neutral_item_history` has what was made at each tier, in order: the first is
-    of tier 1, the second of tier 2, and so on, each with the trinket that was taken and its
-    enhancement. One without a trinket kept the one before and took only a new enhancement.
-    What comes after the fourth is made again at tier 4, and is not counted. The roles are told
-    apart as for what pros buy (`pro_builds`)."""
+def neutral_sql(now):
+    """SQL query for what pros took in each tier of neutral items on the newest indexed patch."""
     since = now - NEUTRAL_MOST_DAYS * 24 * 3600
     cte = roled_players_cte(
         "pm.neutral_item_history AS history",
         "FROM player_matches pm JOIN games USING (match_id) WHERE pm.neutral_item_history IS NOT NULL",
         "history",
     )
-    sql = f"""
+    return f"""
         WITH newest AS (
-            SELECT mp.patch FROM match_patch mp
-            WHERE mp.match_id = (SELECT match_id FROM matches WHERE start_time < {now} ORDER BY start_time DESC LIMIT 1)
+            SELECT mp.patch FROM matches m JOIN match_patch mp USING (match_id)
+            WHERE m.start_time < {now} ORDER BY m.start_time DESC LIMIT 1
         ), games AS (
             SELECT m.match_id FROM matches m JOIN match_patch mp USING (match_id) JOIN newest n ON mp.patch = n.patch
             WHERE m.start_time >= {since} AND m.start_time < {now}
@@ -670,11 +681,29 @@ def neutral_rows(now):
         SELECT 'e', hero_id, CASE WHEN GROUPING(role) = 1 THEN {ANY_ROLE} ELSE role END, tier, enhancement, count(*)
         FROM made WHERE enhancement <> '' GROUP BY GROUPING SETS ((hero_id, role, tier, enhancement), (hero_id, tier, enhancement)) HAVING GROUPING(role) = 1 OR role IS NOT NULL
     """
+
+
+def neutral_rows(now):
+    """What pros took in each tier of neutral items, in OpenDota's pro matches of the newest
+    patch: the rows of one question, which `neutrals_of` makes sense of. Where OpenDota cannot
+    be asked, says so and gives none.
+
+    The newest patch is that of OpenDota's newest pro match (its table `match_patch`, which
+    names each match's patch by when it was played: "7.42", without the letters of the small
+    patches after it). STRATZ names a patch only some days after it came out.
+
+    A player's `neutral_item_history` has what was made at each tier, in order: the first is
+    of tier 1, the second of tier 2, and so on, each with the trinket that was taken and its
+    enhancement. One without a trinket kept the one before and took only a new enhancement.
+    What comes after the fourth is made again at tier 4, and is not counted. The roles are told
+    apart as for what pros buy (`pro_builds`)."""
+    sql = neutral_sql(now)
     said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota neutral items")
     if said is None:
         return []
-    if said.get("err") or not isinstance(said.get("rows"), list):
-        print(f"  OpenDota did not like the question ({said.get('err')}): the file has no neutral items")
+    if not isinstance(said, dict) or said.get("err") or not isinstance(said.get("rows"), list):
+        err = said.get("err") if isinstance(said, dict) else type(said).__name__
+        print(f"  OpenDota did not like the question ({err}): the file has no neutral items")
         return []
     return said["rows"]
 
@@ -820,8 +849,9 @@ def pro_skills_and_talents(now, hero_ids):
     said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota pro skills")
     if said is None:
         return {}, {}
-    if said.get("err") or not isinstance(said.get("rows"), list):
-        print(f"  OpenDota did not like the pro skills question ({said.get('err')})")
+    if not isinstance(said, dict) or said.get("err") or not isinstance(said.get("rows"), list):
+        err = said.get("err") if isinstance(said, dict) else type(said).__name__
+        print(f"  OpenDota did not like the pro skills question ({err})")
         return {}, {}
     return pro_skills_from_rows(said["rows"], ability_names)
 
@@ -835,8 +865,12 @@ def sample_of(asker, hero, role):
         "matchPlayer { isRadiant abilities { abilityId } stats { itemPurchases { itemId } } } } } } }" % (hero, ROLES[role], SAMPLE, SAMPLE)
     )
     matches = []
-    for listed in answer["heroStats"]["guide"] or []:
+    for listed in (answer.get("heroStats") or {}).get("guide") or []:
+        if not isinstance(listed, dict):
+            continue
         for guide in listed.get("guides") or []:
+            if not isinstance(guide, dict):
+                continue
             match, player = guide.get("match") or {}, guide.get("matchPlayer")
             if not player or not match.get("players"):
                 continue
@@ -845,6 +879,20 @@ def sample_of(asker, hero, role):
             items = {bought["itemId"] for bought in (player.get("stats") or {}).get("itemPurchases") or []}
             matches.append((enemies, skills, items))
     return matches
+
+
+def collect_pro_heroes(pros, counted_names, of_hero, hero_names, items):
+    """Maps OpenDota pro-bought rows into `{hero_name: [[role, players, [[idx, count, minute]]]]}`,
+    always keeping `LOST_BY_STRATZ` countable and checking `hero in of_hero` before `items.place`."""
+    countable = set(counted_names) | LOST_BY_STRATZ
+    pro_heroes = {}
+    for (hero, role), (players, bought) in sorted(pros.items()):
+        if hero not in of_hero or hero not in hero_names:
+            continue
+        said = [[items.place(name), count, minute] for name, count, minute in bought if name in countable]
+        if said:
+            pro_heroes.setdefault(hero_names[hero], []).append([role, players, said])
+    return pro_heroes
 
 
 def roles_played(numbers, pair, hero):
@@ -895,16 +943,16 @@ def make_builds(asker, now, numbers, heroes, few, patch):
                 % {"r": role, "of": asked % ROLES[role]}
                 for role in roles
             )
-            answer = asker.ask("{ heroStats { %s } }" % parts)["heroStats"]
+            answer = asker.ask("{ heroStats { %s } }" % parts).get("heroStats") or {}
             for role in roles:
-                counted_items.update(row["itemId"] for row in answer["i%d" % role] or [])
-                first = answer["a%d" % role] or []
+                counted_items.update(row["itemId"] for row in answer.get("i%d" % role) or [])
+                first = answer.get("a%d" % role) or []
                 # Every match has a skill at level 1: those are the matches the counts are of.
                 matches = sum(row["matchCount"] for row in first if row["level"] == 1 and row["abilityId"] not in talents)
                 if matches < LEAST_MATCHES:
                     continue
-                bought = [[row for row in answer[kind % role] or [] if item_names.get(row["itemId"]) not in LOST_BY_STRATZ] for kind in ("s%d", "b%d", "i%d")]
-                made = build(matches, *bought, answer["t%d" % role], talents.__contains__)
+                bought = [[row for row in answer.get(kind % role) or [] if item_names.get(row["itemId"]) not in LOST_BY_STRATZ] for kind in ("s%d", "b%d", "i%d")]
+                made = build(matches, *bought, answer.get("t%d" % role), talents.__contains__)
                 builds.append({"role": role, "pair": pair, **made})
         if builds:
             of_hero[hero] = builds
@@ -996,15 +1044,11 @@ def make_builds(asker, now, numbers, heroes, few, patch):
         if said and enemy in hero_names:
             against[hero_names[enemy]] = said
 
-    # What pros buy in each role, of the items STRATZ counts: a Town Portal Scroll that
-    # everybody buys is not to be told.
+    # What pros buy in each role, of the items STRATZ counts (plus LOST_BY_STRATZ): a Town
+    # Portal Scroll that everybody buys is not to be told.
     pro_matches, pros = pro_builds(pros_since(patch["asOfDateTime"], now), now)
-    countable = {item_names[item] for item in counted_items if item in item_names}
-    pro_heroes = {}
-    for (hero, role), (players, bought) in sorted(pros.items()):
-        said = [[items.place(name), count, minute] for name, count, minute in bought if name in countable]
-        if said and hero in of_hero:
-            pro_heroes.setdefault(hero_names[hero], []).append([role, players, said])
+    counted_names = {item_names[item] for item in counted_items if item in item_names}
+    pro_heroes = collect_pro_heroes(pros, counted_names, of_hero, hero_names, items)
     print(f"  what pros buy: {sum(len(roles) for roles in pro_heroes.values())} roles of {len(pro_heroes)} heroes, from {pro_matches:,} pro matches")
 
     # The neutral items pros take, of the newest patch alone, for the heroes the file knows.
@@ -1054,9 +1098,13 @@ def hollow(builds):
     return "; ".join(missing) or None
 
 
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def verify_folder(folder):
-    """Checks `draft.json` (and `builds.json`, if present) in `folder` against the exact
-    size limits, schema, and non-hollow floors the app expects. Raises ValueError on failure."""
+    """Checks `draft.json` and `builds.json` in `folder` against the exact size limits,
+    schema, and non-hollow floors the app expects. Raises ValueError on failure."""
     draft_path = os.path.join(folder, "draft.json")
     if not os.path.isfile(draft_path):
         raise ValueError(f"missing {draft_path}")
@@ -1090,45 +1138,144 @@ def verify_folder(folder):
         for tables_by_role in (pair["against"], pair["with"]):
             if len(tables_by_role) != 5 or not all(len(t) == heroes and all(len(row) == heroes for row in t) for t in tables_by_role):
                 raise ValueError("draft.json lane matchup table does not fit heroes")
+    weekly = numbers.get("weekly")
+    if weekly is not None:
+        if not isinstance(weekly, dict):
+            raise ValueError("draft.json weekly is not an object")
+        w_weeks = weekly.get("weeks")
+        w_ranks = weekly.get("ranks")
+        if not isinstance(w_weeks, list) or len(w_weeks) != 2 or not all(_is_int(w) for w in w_weeks):
+            raise ValueError("draft.json weekly.weeks must have 2 timestamps")
+        if not isinstance(w_ranks, list) or len(w_ranks) != 8:
+            raise ValueError("draft.json weekly.ranks must have 8 ranks")
+        for pair_weeks in w_ranks:
+            if not isinstance(pair_weeks, list) or len(pair_weeks) != 2:
+                raise ValueError("draft.json weekly.ranks entry must have 2 weeks")
+            for week_rank in pair_weeks:
+                if not isinstance(week_rank, dict):
+                    raise ValueError("draft.json weekly rank entry is not an object")
+                for table in (week_rank["played"], week_rank["won"]):
+                    if len(table) != 5 or not all(len(row) == heroes for row in table):
+                        raise ValueError("draft.json weekly table does not fit heroes")
 
     builds_path = os.path.join(folder, "builds.json")
-    if os.path.isfile(builds_path):
-        builds_size = os.path.getsize(builds_path)
-        if builds_size <= 0 or builds_size > LIMITS["builds.json"]:
-            raise ValueError(f"builds.json has {builds_size} bytes; the app takes up to {LIMITS['builds.json']}")
-        with open(builds_path, encoding="utf-8") as file:
-            builds = json.load(file)
-        if builds.get("format") != 2:
-            raise ValueError("builds.json has unexpected format")
-        items, skills = builds.get("items"), builds.get("skills")
-        if not isinstance(items, list) or not isinstance(skills, list):
-            raise ValueError("builds.json items or skills is not a list")
-        if len(builds.get("heroes", {})) < LEAST_HEROES:
-            raise ValueError("builds.json has too few heroes")
-        for of_hero in builds["heroes"].values():
-            for entry_build in of_hero:
-                if not (0 <= entry_build["role"] < 5 and 0 <= entry_build["pair"] < 4):
-                    raise ValueError("builds.json has an out-of-range role or pair")
-                for key, count in (("start", 3), ("items", 3), ("talents", 2)):
-                    table = skills if key == "talents" else items
-                    for entry in entry_build.get(key, []):
-                        if len(entry) != count + 1 or not (0 <= entry[0] < len(table)):
-                            raise ValueError(f"builds.json has an invalid {key} entry")
-        lacks = hollow(builds)
-        if lacks:
-            raise ValueError(f"builds.json is hollow ({lacks})")
+    if not os.path.isfile(builds_path):
+        raise ValueError(f"missing {builds_path}")
+    builds_size = os.path.getsize(builds_path)
+    if builds_size <= 0 or builds_size > LIMITS["builds.json"]:
+        raise ValueError(f"builds.json has {builds_size} bytes; the app takes up to {LIMITS['builds.json']}")
+    with open(builds_path, encoding="utf-8") as file:
+        builds = json.load(file)
+    if builds.get("format") != 2:
+        raise ValueError("builds.json has unexpected format")
+    items, skills = builds.get("items"), builds.get("skills")
+    if not isinstance(items, list) or not isinstance(skills, list):
+        raise ValueError("builds.json items or skills is not a list")
+    if len(builds.get("heroes", {})) < LEAST_HEROES:
+        raise ValueError("builds.json has too few heroes")
+    for of_hero in builds["heroes"].values():
+        for entry_build in of_hero:
+            if not (_is_int(entry_build["role"]) and 0 <= entry_build["role"] < 5 and _is_int(entry_build["pair"]) and 0 <= entry_build["pair"] < 4):
+                raise ValueError("builds.json has an out-of-range role or pair")
+            for key, count in (("start", 3), ("items", 3), ("talents", 2)):
+                table = skills if key == "talents" else items
+                for entry in entry_build.get(key, []):
+                    if len(entry) != count + 1 or not (_is_int(entry[0]) and 0 <= entry[0] < len(table)):
+                        raise ValueError(f"builds.json has an invalid {key} entry")
+    orders = builds.get("orders", {})
+    if not isinstance(orders, dict):
+        raise ValueError("builds.json orders is not an object")
+    for of_hero in orders.values():
+        if not isinstance(of_hero, list):
+            raise ValueError("builds.json orders entry is not a list")
+        for entry in of_hero:
+            if not isinstance(entry, list) or len(entry) != 3:
+                raise ValueError("builds.json has an invalid orders entry")
+            role, _, points = entry
+            if not (_is_int(role) and 0 <= role < 5) or not isinstance(points, list):
+                raise ValueError("builds.json has an invalid orders role or skill list")
+            if not all(_is_int(idx) and 0 <= idx < len(skills) for idx in points):
+                raise ValueError("builds.json orders has an out-of-range skill index")
+    against = builds.get("against", {})
+    if not isinstance(against, dict):
+        raise ValueError("builds.json against is not an object")
+    for of_enemy in against.values():
+        if not isinstance(of_enemy, list):
+            raise ValueError("builds.json against entry is not a list")
+        for entry in of_enemy:
+            if not isinstance(entry, list) or len(entry) != 2 or not (_is_int(entry[0]) and 0 <= entry[0] < len(items)):
+                raise ValueError("builds.json against has an invalid item index")
+    pros = builds.get("pros")
+    if pros is not None:
+        if not isinstance(pros, dict):
+            raise ValueError("builds.json pros is not an object")
+        pro_heroes = pros.get("heroes", {})
+        if not isinstance(pro_heroes, dict):
+            raise ValueError("builds.json pros.heroes is not an object")
+        for of_hero in pro_heroes.values():
+            if not isinstance(of_hero, list):
+                raise ValueError("builds.json pros entry is not a list")
+            for entry in of_hero:
+                if not isinstance(entry, list) or len(entry) != 3:
+                    raise ValueError("builds.json has an invalid pros entry")
+                role, _, bought = entry
+                if not (_is_int(role) and 0 <= role < 5) or not isinstance(bought, list):
+                    raise ValueError("builds.json has an invalid pros role or item list")
+                for item_entry in bought:
+                    if not isinstance(item_entry, list) or len(item_entry) != 3 or not (_is_int(item_entry[0]) and 0 <= item_entry[0] < len(items)):
+                        raise ValueError("builds.json pros has an out-of-range item index")
+    neutrals = builds.get("neutrals")
+    if neutrals is not None:
+        if not isinstance(neutrals, dict):
+            raise ValueError("builds.json neutrals is not an object")
+        n_names = neutrals.get("names", [])
+        n_heroes = neutrals.get("heroes", {})
+        if not isinstance(n_names, list) or not isinstance(n_heroes, dict):
+            raise ValueError("builds.json neutrals names or heroes is invalid")
+        if "minutes" in neutrals and (not isinstance(neutrals["minutes"], list) or not all(_is_int(m) and m >= 0 for m in neutrals["minutes"])):
+            raise ValueError("builds.json neutrals.minutes is invalid")
+        for of_hero in n_heroes.values():
+            if not isinstance(of_hero, list):
+                raise ValueError("builds.json neutrals entry is not a list")
+            for entry in of_hero:
+                if not isinstance(entry, list) or len(entry) != 3:
+                    raise ValueError("builds.json has an invalid neutrals entry")
+                role, _, tiers = entry
+                if not (_is_int(role) and 0 <= role <= ANY_ROLE) or not isinstance(tiers, list):
+                    raise ValueError("builds.json has an invalid neutrals role or tier list")
+                for tier_entry in tiers:
+                    if not isinstance(tier_entry, list) or len(tier_entry) != 5:
+                        raise ValueError("builds.json has an invalid neutrals tier entry")
+                    tier, _, _, trinkets, enhancements = tier_entry
+                    if not (_is_int(tier) and 1 <= tier <= NEUTRAL_TIERS) or not isinstance(trinkets, list) or not isinstance(enhancements, list):
+                        raise ValueError("builds.json neutrals tier has invalid fields")
+                    for group in (trinkets, enhancements):
+                        for item_entry in group:
+                            if not isinstance(item_entry, list) or len(item_entry) != 2 or not (_is_int(item_entry[0]) and 0 <= item_entry[0] < len(n_names)):
+                                raise ValueError("builds.json neutrals has an out-of-range item index")
+    lacks = hollow(builds)
+    if lacks:
+        raise ValueError(f"builds.json is hollow ({lacks})")
+
+
+def weekly_pair(weeks):
+    """The newest week and the week before it, using STRATZ's actual previous week timestamp."""
+    return [weeks[0], weeks[1] if len(weeks) >= 2 else weeks[0] - WEEK]
 
 
 def make(asker, now):
     """The numbers of the Draft page, STRATZ's numbers for the heroes in the order of its list,
     and STRATZ's newest patch."""
     start = asker.ask("{ constants { heroes { id name displayName } gameVersions { id name asOfDateTime } } heroStats { winWeek(heroIds:[1]) { week } } }")
-    names = {hero["id"]: hero["name"] for hero in start["constants"]["heroes"] if hero.get("name")}
-    versions = merge_patches(start["constants"]["gameVersions"], opendota_patches())
+    constants = start.get("constants") or {}
+    names = {hero["id"]: hero["name"] for hero in constants.get("heroes") or [] if hero.get("name")}
+    versions = merge_patches(constants.get("gameVersions") or [], opendota_patches())
     patch = max(versions, key=lambda version: version["asOfDateTime"])
-    weeks = weeks_to_add_up([row["week"] for row in start["heroStats"]["winWeek"]], patch["asOfDateTime"], now)
+    win_weeks = (start.get("heroStats") or {}).get("winWeek") or []
+    weeks = weeks_to_add_up([row["week"] for row in win_weeks], patch["asOfDateTime"], now)
     if not weeks:
         sys.exit("STRATZ has no whole week of matches to add up")
+    two_weeks = weekly_pair(weeks)
 
     ranks, pairs, weekly = [], [], []
     heroes = None
@@ -1140,9 +1287,14 @@ def make(asker, now):
                 "{ heroStats { matchUp(bracketBasicIds:[%s], week:%d, take:500) { heroId "
                 "vs { heroId2 matchCount winCount } with { heroId2 matchCount winCount } } } }" % (pair, week)
             )
-            for of_hero in answer["heroStats"]["matchUp"]:
+            match_ups = (answer.get("heroStats") or {}).get("matchUp")
+            if not isinstance(match_ups, list):
+                continue
+            for of_hero in match_ups:
+                if not isinstance(of_hero, dict) or "heroId" not in of_hero:
+                    continue
                 hero = of_hero["heroId"]
-                for sums_of, rows in ((pairs_against, of_hero["vs"]), (pairs_with, of_hero["with"])):
+                for sums_of, rows in ((pairs_against, of_hero.get("vs")), (pairs_with, of_hero.get("with"))):
                     for row in rows or []:
                         sums = sums_of.setdefault((hero, row["heroId2"]), [0, 0])
                         sums[0] += row["matchCount"]
@@ -1161,13 +1313,13 @@ def make(asker, now):
                 "r%d: winWeek(bracketIds:[%s], positionIds:[%s], gameModeIds:[ALL_PICK_RANKED]) { week heroId matchCount winCount }" % (place, rank, role)
                 for place, role in enumerate(ROLES)
             )
-            answer = asker.ask("{ heroStats { %s } }" % parts)["heroStats"]
-            rows = [answer["r%d" % place] or [] for place in range(len(ROLES))]
+            answer = (asker.ask("{ heroStats { %s } }" % parts).get("heroStats") or {})
+            rows = [answer.get("r%d" % place) or [] for place in range(len(ROLES))]
             ranks.append(by_role(rows, heroes, weeks))
             print(f"  {rank}: {sum(map(sum, ranks[-1]['played'])):,} ranked matches of a hero with a role")
             # The same answer has every week by itself: the newest of those added up and the
             # week before it are kept apart, to say which heroes are rising and which falling.
-            weekly.append([by_role(rows, heroes, [week]) for week in (weeks[0], weeks[0] - WEEK)])
+            weekly.append([by_role(rows, heroes, [week]) for week in two_weeks])
 
     if heroes is None or len(heroes) < LEAST_HEROES:
         sys.exit("STRATZ named too few heroes: nothing was written")
@@ -1182,7 +1334,7 @@ def make(asker, now):
         "ranks": ranks,
         "pairs": pairs,
         "lanes": lanes,
-        "weekly": {"weeks": [weeks[0], weeks[0] - WEEK], "ranks": weekly},
+        "weekly": {"weeks": two_weeks, "ranks": weekly},
     }
     return numbers, heroes, patch
 
@@ -1271,17 +1423,17 @@ def lanes_of_a_pair(asker, pair, weeks, heroes):
                 "r%d: laneOutcome(isWith:%s, week:%d, bracketBasicIds:[%s], positionIds:[%s]) { %s }" % (place, "true" if is_with else "false", week, pair, role, fields)
                 for place, role in enumerate(ROLES)
             )
-            answer = asker.ask("{ heroStats { %s } }" % parts)["heroStats"]
+            answer = asker.ask("{ heroStats { %s } }" % parts).get("heroStats") or {}
             # The role is the one that was asked for: STRATZ's answer names another.
             for place in range(len(ROLES)):
-                rows = answer["r%d" % place] or []
+                rows = answer.get("r%d" % place) or []
                 if len(rows) >= LANE_ROWS_CUT:
                     # Perhaps cut short: that role is asked for again, a hero at a time.
                     print(f"  {len(rows)} rows for {ROLES[place]} in {pair}: asked again hero by hero")
                     rows = []
                     for hero in heroes:
                         one = "laneOutcome(heroId:%d, isWith:%s, week:%d, bracketBasicIds:[%s], positionIds:[%s]) { %s }" % (hero, "true" if is_with else "false", week, pair, ROLES[place], fields)
-                        rows += [row for row in asker.ask("{ heroStats { %s } }" % one)["heroStats"]["laneOutcome"] or [] if row["heroId1"] == hero]
+                        rows += [row for row in (asker.ask("{ heroStats { %s } }" % one).get("heroStats") or {}).get("laneOutcome") or [] if row["heroId1"] == hero]
                 for row in rows:
                     key = (row["heroId1"], row["heroId2"])
                     sums_of[place][key] = [mine + more for mine, more in zip(sums_of[place].get(key, [0, 0, 0]), lane_sums(row))]
@@ -1493,6 +1645,75 @@ def check():
     sql = pro_skills_sql(1_700_000_000, [145, 146])
     assert sql.index("FROM roled") < sql.index("hero_id IN (145,146)"), "filter must come after role assignment"
 
+    # Neutral SQL joins matches and match_patch directly inside newest CTE, and pro_builds filters NULL keys.
+    n_sql = neutral_sql(1_700_000_000)
+    newest_cte = n_sql.split("games AS")[0]
+    assert "FROM matches m JOIN match_patch mp USING (match_id)" in newest_cte, "newest CTE must join match_patch directly"
+    assert "WHERE mp.match_id =" not in newest_cte
+    pb_sql = pro_builds_sql(1_699_000_000, 1_700_000_000)
+    assert "p->>'key' IS NOT NULL" in pb_sql, "pro_builds must filter out NULL purchase_log keys"
+
+    # weekly_pair uses STRATZ's actual weeks[1] when available, falling back to weeks[0] - WEEK.
+    assert weekly_pair([10 * WEEK, 9 * WEEK + 3600, 8 * WEEK]) == [10 * WEEK, 9 * WEEK + 3600]
+    assert weekly_pair([10 * WEEK]) == [10 * WEEK, 9 * WEEK]
+
+    # collect_pro_heroes always keeps LOST_BY_STRATZ countable and skips unknown heroes before placing items.
+    table = NameTable()
+    pro_collected = collect_pro_heroes(
+        {
+            (1, 1): (20, [["item_bottle", 18, 2], ["item_tpscroll", 20, 1]]),
+            (999, 1): (20, [["item_bottle", 15, 2], ["item_blink", 15, 12]]),
+        },
+        counted_names={"item_blink"},
+        of_hero={1: []},
+        hero_names={1: "hero_one", 999: "hero_unknown"},
+        items=table,
+    )
+    assert pro_collected == {"hero_one": [[1, 20, [[0, 18, 2]]]]}, "Bottle kept despite empty STRATZ count, TP dropped, non-of_hero skipped"
+    assert table.names == ["item_bottle"], "items.place must not be called for skipped heroes"
+
+    # Retry loops catch HTTPException / OSError and guard non-dict / null data responses.
+    import io
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    orig_urlopen, orig_sleep = urllib.request.urlopen, time.sleep
+    try:
+        time.sleep = lambda _s: None
+
+        def _stepper(events):
+            it = iter(events)
+
+            def _open(req, timeout=0):
+                ev = next(it)
+                if isinstance(ev, BaseException):
+                    raise ev
+                return _FakeResp(ev)
+
+            return _open
+
+        urllib.request.urlopen = _stepper([
+            http.client.RemoteDisconnected("closed"),
+            OSError("ssl drop"),
+            b'{"rows": []}',
+        ])
+        assert fetch_json("https://example.invalid/test", 10, "test", tries=3) == {"rows": []}
+
+        urllib.request.urlopen = _stepper([
+            http.client.RemoteDisconnected("drop"),
+            b"null",
+            b'{"data": null}',
+            b'{"data": {"ok": 1}}',
+        ])
+        asker = Asker("tok")
+        assert asker.ask("{ ok }") == {"ok": 1}
+    finally:
+        urllib.request.urlopen, time.sleep = orig_urlopen, orig_sleep
+
     # Retry-After parsing: numeric seconds, RFC 9110 HTTP-date, and invalid fallback.
     assert retry_after_seconds("30") == 30.0
     assert retry_after_seconds("0") == 1.0
@@ -1501,28 +1722,65 @@ def check():
     assert retry_after_seconds("not-a-date", default=20.0) == 20.0
     assert retry_after_seconds(None, default=15.0) == 15.0
 
-    # --verify checks valid and rejects hollow/broken folders.
+    # --verify checks valid and rejects missing, hollow, or out-of-bounds folders.
+    def _expect_verify_fail(folder, needle):
+        try:
+            verify_folder(folder)
+            raise AssertionError(f"expected verify_folder to fail with {needle!r}")
+        except ValueError as err:
+            assert needle in str(err), f"expected {needle!r} in {err!r}"
+
     with tempfile.TemporaryDirectory() as tmp:
         n_heroes = LEAST_HEROES
         zero_roles = [[0] * n_heroes for _ in range(5)]
         zero_mat = [[0] * n_heroes for _ in range(n_heroes)]
+        valid_weekly = {
+            "weeks": [10 * WEEK, 9 * WEEK],
+            "ranks": [[{"played": zero_roles, "won": zero_roles}, {"played": zero_roles, "won": zero_roles}] for _ in range(8)],
+        }
         draft = {
             "format": 1, "made": 1, "heroes": [f"h{i}" for i in range(n_heroes)],
             "ranks": [{"played": zero_roles, "won": zero_roles} for _ in range(8)],
             "pairs": [{"against": zero_mat, "with": zero_mat} for _ in range(4)],
+            "weekly": valid_weekly,
         }
         write(tmp, "draft.json", draft)
-        verify_folder(tmp)
-        full_builds = {"format": 2, "made": 1, "items": ["a", "b"], "skills": ["s0", "s1", "s2"], **builds_of()}
+        _expect_verify_fail(tmp, "missing")
+
+        full_builds = {
+            "format": 2, "made": 1, "items": ["a", "b"], "skills": ["s0", "s1", "s2"],
+            **builds_of(),
+            "pros": {"source": "OpenDota", "matches": 10, "heroes": {"h0": [[0, 10, [[1, 8, 12]]]]}},
+            "neutrals": {"source": "OpenDota", "patch": "7.42", "matches": 10, "minutes": [9, 18, 27, 36], "names": ["item_n0"], "heroes": {"h0": [[ANY_ROLE, 10, [[1, 10, 0, [[0, 6]], []]]]]}},
+        }
         write(tmp, "builds.json", full_builds)
         verify_folder(tmp)
+
+        # Out-of-bounds / invalid weekly, orders, against, pros, neutrals must be rejected.
+        bad_draft = {**draft, "weekly": {"weeks": [10 * WEEK], "ranks": []}}
+        write(tmp, "draft.json", bad_draft)
+        _expect_verify_fail(tmp, "weekly")
+        write(tmp, "draft.json", draft)
+
+        bad_orders = {**full_builds, "orders": {"h0": [[0, 100, [99]]]}}
+        write(tmp, "builds.json", bad_orders)
+        _expect_verify_fail(tmp, "orders")
+
+        bad_against = {**full_builds, "against": {"h0": [[99, 150]]}}
+        write(tmp, "builds.json", bad_against)
+        _expect_verify_fail(tmp, "against")
+
+        bad_pros = {**full_builds, "pros": {"source": "OpenDota", "matches": 10, "heroes": {"h0": [[0, 10, [[99, 8, 12]]]]}}}
+        write(tmp, "builds.json", bad_pros)
+        _expect_verify_fail(tmp, "pros")
+
+        bad_neutrals = {**full_builds, "neutrals": {"source": "OpenDota", "patch": "7.42", "matches": 10, "names": ["item_n0"], "heroes": {"h0": [[ANY_ROLE, 10, [[1, 10, 0, [[5, 6]], []]]]]}}}
+        write(tmp, "builds.json", bad_neutrals)
+        _expect_verify_fail(tmp, "neutrals")
+
         bad_builds = {"format": 2, "made": 1, "items": ["a", "b"], "skills": ["s0", "s1", "s2"], **builds_of(talents=False)}
         write(tmp, "builds.json", bad_builds)
-        try:
-            verify_folder(tmp)
-            raise AssertionError("hollow builds must fail verify_folder")
-        except ValueError as err:
-            assert "hollow" in str(err)
+        _expect_verify_fail(tmp, "hollow")
 
     print("The sums are right.")
 

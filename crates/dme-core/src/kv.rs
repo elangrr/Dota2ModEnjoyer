@@ -186,6 +186,238 @@ pub fn validate(src: &[u8], what: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CursorVal<'a> {
+    Str(&'a [u8]),
+    Block,
+}
+
+pub(crate) struct Cursor<'a> {
+    src: &'a [u8],
+    pos: usize,
+    what: &'a str,
+    depth: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub fn new(src: &'a [u8], what: &'a str) -> Self {
+        let pos = if src.starts_with(BOM) { BOM.len() } else { 0 };
+        Self { src, pos, what, depth: 0 }
+    }
+
+    pub fn read_document(
+        &mut self,
+        mut on_entry: impl FnMut(&mut Self, &'a [u8], CursorVal<'a>) -> Result<()>,
+    ) -> Result<()> {
+        while let Some((key, val)) = self.next_in_block()? {
+            let before_depth = self.depth;
+            on_entry(self, key, val)?;
+            if self.depth == before_depth && matches!(val, CursorVal::Block) {
+                self.skip_block()?;
+            }
+        }
+        if self.depth != 0 {
+            return Err(Error::format(
+                self.what,
+                format!("{} opening brace(s) are never closed", self.depth),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn read_block(
+        &mut self,
+        mut on_entry: impl FnMut(&mut Self, &'a [u8], CursorVal<'a>) -> Result<()>,
+    ) -> Result<Block<'a>> {
+        let start = self.pos;
+        let target_depth = self.depth;
+        while let Some((key, val)) = self.next_in_block()? {
+            let before_depth = self.depth;
+            on_entry(self, key, val)?;
+            if self.depth == before_depth && matches!(val, CursorVal::Block) {
+                self.skip_block()?;
+            }
+        }
+        debug_assert_eq!(self.depth + 1, target_depth);
+        Ok(Block { src: self.src, start, end: self.pos - 1 })
+    }
+
+    pub fn skip_block(&mut self) -> Result<Block<'a>> {
+        let start = self.pos;
+        let close = self.scan_to_block_end(start)?;
+        self.pos = close + 1;
+        self.depth -= 1;
+        Ok(Block { src: self.src, start, end: close })
+    }
+
+    fn next_in_block(&mut self) -> Result<Option<(&'a [u8], CursorVal<'a>)>> {
+        let (src, end) = (self.src, self.src.len());
+        loop {
+            let start = skip_trivia(src, self.pos, end);
+            if start >= end {
+                self.pos = end;
+                if self.depth != 0 {
+                    return Err(Error::format(
+                        self.what,
+                        format!("{} opening brace(s) are never closed", self.depth),
+                    ));
+                }
+                return Ok(None);
+            }
+            match src[start] {
+                b'}' => {
+                    if self.depth == 0 {
+                        return Err(Error::format(
+                            self.what,
+                            format!("closing brace without an opening brace at byte {start}"),
+                        ));
+                    }
+                    self.pos = start + 1;
+                    self.depth -= 1;
+                    return Ok(None);
+                }
+                b'{' => {
+                    self.depth += 1;
+                    let close = self.scan_to_block_end(start + 1)?;
+                    self.pos = close + 1;
+                    self.depth -= 1;
+                    self.validate_tail_of_block()?;
+                    return Ok(None);
+                }
+                _ => {}
+            }
+            let (key, after_key) = self.read_string_checked(start)?;
+            let value_at = skip_trivia(src, after_key, end);
+            if value_at >= end {
+                self.pos = end;
+                if self.depth != 0 {
+                    return Err(Error::format(
+                        self.what,
+                        format!("{} opening brace(s) are never closed", self.depth),
+                    ));
+                }
+                return Ok(None);
+            }
+            match src[value_at] {
+                b'{' => {
+                    self.pos = value_at + 1;
+                    self.depth += 1;
+                    return Ok(Some((key, CursorVal::Block)));
+                }
+                b'}' => {
+                    self.pos = value_at;
+                    continue;
+                }
+                _ => {
+                    let (value, after_value) = self.read_string_checked(value_at)?;
+                    self.pos = after_value;
+                    return Ok(Some((key, CursorVal::Str(value))));
+                }
+            }
+        }
+    }
+
+    fn validate_tail_of_block(&mut self) -> Result<()> {
+        let (src, end) = (self.src, self.src.len());
+        let stop_depth = self.depth.saturating_sub(1);
+        let at_top = self.depth == 0;
+        loop {
+            self.pos = skip_trivia(src, self.pos, end);
+            if self.pos >= end {
+                if self.depth != 0 {
+                    return Err(Error::format(
+                        self.what,
+                        format!("{} opening brace(s) are never closed", self.depth),
+                    ));
+                }
+                return Ok(());
+            }
+            match src[self.pos] {
+                b'{' => {
+                    self.depth += 1;
+                    self.pos += 1;
+                }
+                b'}' => {
+                    if self.depth == 0 {
+                        return Err(Error::format(
+                            self.what,
+                            format!("closing brace without an opening brace at byte {}", self.pos),
+                        ));
+                    }
+                    self.depth -= 1;
+                    self.pos += 1;
+                    if !at_top && self.depth == stop_depth {
+                        return Ok(());
+                    }
+                }
+                b'"' => {
+                    let open = self.pos;
+                    self.pos = skip_quoted(src, open, end).ok_or_else(|| {
+                        Error::format(self.what, format!("text in quotes never ends, from byte {open}"))
+                    })?;
+                }
+                _ => self.pos = skip_bare(src, self.pos, end),
+            }
+        }
+    }
+
+    fn read_string_checked(&self, pos: usize) -> Result<(&'a [u8], usize)> {
+        let (src, end) = (self.src, self.src.len());
+        if src[pos] == b'"' {
+            let after = skip_quoted(src, pos, end).ok_or_else(|| {
+                Error::format(self.what, format!("text in quotes never ends, from byte {pos}"))
+            })?;
+            Ok((&src[pos + 1..after - 1], after))
+        } else {
+            let after = skip_bare(src, pos, end);
+            Ok((&src[pos..after], after))
+        }
+    }
+
+    fn scan_to_block_end(&self, mut pos: usize) -> Result<usize> {
+        let (src, end) = (self.src, self.src.len());
+        let mut nested = 1usize;
+        while pos < end {
+            let Some(rel) = memchr3(b'"', b'{', b'}', &src[pos..end]) else {
+                break;
+            };
+            let i = pos + rel;
+            if i - pos >= 2 && let Some(comment) = find_comment(src, pos, i) {
+                let line = pos + comment;
+                match memchr(b'\n', &src[line..end]) {
+                    Some(nl) => {
+                        pos = line + nl + 1;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            match src[i] {
+                b'"' => {
+                    pos = skip_quoted(src, i, end).ok_or_else(|| {
+                        Error::format(self.what, format!("text in quotes never ends, from byte {i}"))
+                    })?;
+                }
+                b'{' => {
+                    nested += 1;
+                    pos = i + 1;
+                }
+                _ => {
+                    nested -= 1;
+                    if nested == 0 {
+                        return Ok(i);
+                    }
+                    pos = i + 1;
+                }
+            }
+        }
+        Err(Error::format(
+            self.what,
+            format!("{} opening brace(s) are never closed", self.depth - 1 + nested),
+        ))
+    }
+}
+
 pub fn unescape(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     if !text.contains('\\') {
@@ -262,7 +494,7 @@ fn find_block_end(src: &[u8], mut pos: usize, end: usize) -> Option<usize> {
     let mut depth = 1usize;
     while pos < end {
         let i = pos + memchr3(b'"', b'{', b'}', &src[pos..end])?;
-        if let Some(comment) = find_comment(src, pos, i) {
+        if i - pos >= 2 && let Some(comment) = find_comment(src, pos, i) {
             let line = pos + comment;
             pos = line + memchr(b'\n', &src[line..end])? + 1;
             continue;
@@ -409,5 +641,50 @@ mod tests {
         let root = Block::document(src).block("root").unwrap();
         assert_eq!(root.block("a").unwrap().str("url").unwrap(), b"http://example.com/path");
         assert_eq!(root.str("b").unwrap(), b"ok");
+    }
+
+    #[test]
+    fn single_pass_cursor_matches_block_spans_and_rejects_broken_text() {
+        let src = SAMPLE.as_bytes();
+        let mut cursor = Cursor::new(src, "test");
+        let mut root_span = None;
+        let mut b_span = None;
+        let mut seen = Vec::new();
+        cursor
+            .read_document(|c, key, val| {
+                if key == b"root" && matches!(val, CursorVal::Block) {
+                    let span = c.read_block(|c, k, v| {
+                        match v {
+                            CursorVal::Str(s) => seen.push((text(k).to_string(), text(s).to_string())),
+                            CursorVal::Block => {
+                                let inner = c.skip_block()?;
+                                if k == b"b" {
+                                    b_span = Some(inner);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    root_span = Some(span);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let doc = Block::document(src);
+        let expected_root = doc.block("root").unwrap();
+        let expected_b = expected_root.block("b").unwrap();
+        assert_eq!((root_span.unwrap().start(), root_span.unwrap().end()), (expected_root.start(), expected_root.end()));
+        assert_eq!((b_span.unwrap().start(), b_span.unwrap().end()), (expected_b.start(), expected_b.end()));
+        assert_eq!(seen, [("a".into(), "1".into()), ("bare".into(), "word".into()), ("A".into(), "second a".into())]);
+
+        for bad in [
+            &b"\"a\" { \"b\" \"c\" "[..],
+            b"\"a\" { } }",
+            b"\"a\" \"never ends",
+            b"\"a\" { \"b\" \"unterminated }",
+        ] {
+            let mut c = Cursor::new(bad, "test");
+            assert!(c.read_document(|_, _, _| Ok(())).is_err(), "{bad:?}");
+        }
     }
 }

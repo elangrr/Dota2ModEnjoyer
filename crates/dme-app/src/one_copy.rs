@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const AFTER_AN_UPDATE: Duration = Duration::from_secs(15);
-pub const AT_A_START: Duration = Duration::from_secs(2);
+pub const AT_A_START: Duration = Duration::from_millis(300);
 
 pub enum Taken {
     Alone(Held),

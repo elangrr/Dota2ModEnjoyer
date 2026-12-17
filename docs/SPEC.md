@@ -42,12 +42,13 @@ Nothing else under the Dota folder is written. Our own files live in
 |---|---|
 | `picks.json` | What the player picked, and whether the picks are put away (3.12) |
 | `state.json` | What was last put in the game, for which game build (3.12) |
-| `settings.json` | What the app remembers about itself: that the notice was read, a Dota folder pointed out by hand, the mode for a low-end computer (3.18), the version whose news was last shown (4.2), that the window could not be made see-through on this computer (3.13), the rank and role chosen on the Draft page (5.3) |
+| `settings.json` | What the app remembers about itself: that the notice and tour were seen (`notice_accepted`, `tour_seen`), a Dota folder pointed out by hand (`dota_folder`), the last Dota folder found automatically (`last_found_dota`), the window look, language, plain-window switch, startup page and minimize-on-Play (`theme`, `language`, `no_glass`, `startup_tab`, `minimize_on_play`, 3.13, 3.28), launch options, graphics API, custom launch flags and low-end PC mode (`launch_map_dota`, `launch_novid`, `launch_high`, `launch_console`, `launch_nojoy`, `graphics_api`, `custom_launch`, `low_end`, 3.18), in-game shop builds (`shop_builds`, 6.6), automatic mending, automatic updates and the version whose news was last shown (`auto_mend`, `auto_update`, `seen_version`, 3.27, 4.2), and the Draft page choices (`draft_rank`, `draft_role`, `draft_style`, `draft_mode`, `draft_heroes`, `draft_all_heroes`, 5.3, 5.5, 5.9) |
 | `presets.json` | The picks a player kept under a name in the app (3.13) |
 | `crash.txt` | What made the app close, when something went wrong inside it; read and taken away at the next start (3.13) |
-| `trying-glass` | Written while starting with frosted glass and deleted on the first frame; if left behind by a native crash, the next start switches to a plain window (3.13) |
+| `trying-glass` | Written while starting with frosted glass and deleted on the second frame, once the first paint completes; if left behind by a native crash, the next start switches to a plain window (3.13) |
 | `draft.json` | The numbers of the draft helper as they were last fetched (5.4) |
 | `builds.json` | The builds of the build helper as they were last fetched (6.4) |
+| `catalog_<build>_<language>_v3.bin` | Cached catalogue for one game build and language, checked by archive size, timestamp, `CACHE_SCHEMA_FINGERPRINT` (`0x444D_4507` mixed with `CARGO_PKG_VERSION`) and CRC32 and rebuilt whenever the archive, rules or app version changes (3.11) |
 | `backup\<game build>\` | The two game files as Valve shipped them |
 
 One more file is written, and only when the player asks for it: the app's own program file,
@@ -135,7 +136,7 @@ tree, the archive MD5 section (one 28-byte record per 1 MB of each numbered data
 other MD5 section, with an empty embedded file data section and empty signature section; the file
 contents are streamed into 16-byte aligned numbered data files (`pak01_000.vpk` ..., split near
 100 MB), holding the item database and any rewritten models, sounds, effects, trees or map looks.
-All CRC32 and MD5 checksums are verified. Dota mounts it. **(to confirm in game)**
+All CRC32 and MD5 checksums are verified. Dota mounts it. **(confirmed in game)**
 
 ### 2.3 `dota.signatures`
 
@@ -521,7 +522,9 @@ them, which Dota players know in many colours. The files do not say which effect
 The `colors` section has, besides the colours of rarities (2.6), 42 colours for effects. Their
 ids start with `unusual_`; each has a `hex_color` and a `color_name` token, as in
 `unusual_ship`, `#191970`, "Ships in the Night". In Dota a colour comes as a gem too, the
-Prismatic gem (2.12). This tool once offered them and no longer does (3.15).
+Prismatic gem (2.12). This tool offers 16 official Valve Prismatic Gem colours
+(`trails::PRISMATIC_COLORS`, chosen via `Pick.style` `1` to `16`, with `0` as the signature default)
+for the 26 colorable walk trails (3.19) and the 34 colorable whole-hero special effects (3.15).
 
 An effect is told things through its control points, and the item database sets them with
 blocks of type `particle_control_point`, 128 of them on build 6973. What a point means is the
@@ -540,10 +543,18 @@ terrain colours the frame that is dragged around units like this:
 }
 ```
 
-followed by the same for point 16 with `1 0 0`. The effects that gems colour in Dota are taken
-to read the two points the same way; the files do not say so. They do show that such a block
-reaches an effect the item itself comes with: the 10th Anniversary Relic Sword (24609) sets
-point 16 of the effect it names in a `particle_create` block.
+followed by the same for point 16 with `1 0 0`. Disassembly of `client.dll` (build 7037,
+`CreateParticle` at `0x181b1af80..0x181b1bc5e`) confirms how these points run in both Demo and
+online matches: step 1 looks up the particle path in `attribute_controlled_attached_particles`
+(ACAP); step 2 applies `m_controlPointConfigurations` (`m_drivers`); step 4 applies all matching
+`particle_control_point` modifiers (`CP15` and `CP16`), overriding step 2 with no online, Demo or
+`item_quality` gates; and step 5 calls `C_DOTA_BaseNPC::ApplyColorGemToParticle` (`0x181a83000`)
+whenever step 1 matched ACAP (or `affected_by_color_gems` is set). Because step 5 unconditionally
+executes `SetControlPoint(idx, 16, Vec3(0, 0, 0))` whenever `hero->m_bHasColorGem == 0` (every
+online hero without a Valve server gem), stock ACAP paths have their `CP16` wiped online. Aliasing
+the compiled root `.vpcf_c` to a path outside ACAP (`particles/dme_trails/<id>.vpcf_c` or
+`particles/dme_fx/effect_<id>.vpcf_c`) skips step 5 completely so `CP15` and `CP16 = "1 0 0"` stick
+identically in Demo and online matches (3.15, 3.19).
 
 An event, such as a Battle Pass, changes common effects for whoever took part: a teleport, the
 use of a Blink Dagger, a hero's levelling up. The item database has one item for each event's
@@ -646,17 +657,26 @@ them, at most two in one item.
 The game's program files name what the game on a player's computer is told about each unit by
 the server it plays on. Among what every unit has are `m_bHasColorGem` and `m_colorGemColor`;
 Terrorblade has an `m_nArcanaColor` besides; and the messages that create a projectile carry a
-`colorgemcolor`. So the colour of a gem is worked out by the server, from the item the player
-really has, and sent to everybody. The game on the player's own computer does not work it out
-from its item database. All the item database has on the matter is the key
+`colorgemcolor`. So the colour of a socketed gem on a hero's body or on a stock ACAP particle is
+worked out by the server, from the item the player really has, and sent to everybody; when
+`m_bHasColorGem` is 0, `C_DOTA_BaseNPC::ApplyColorGemToParticle` (`0x181a83000`) clears `CP16` to
+`0 0 0` on every path listed in `attribute_controlled_attached_particles` (2.11). Aliasing a walk
+trail or whole-hero special effect to a path outside ACAP bypasses that reset so
+`particle_control_point` (`CP15` and `CP16 = "1 0 0"`) colours the effect in both Demo and online
+matches (3.15, 3.19). All the item database has on the matter is the key
 `affected_by_color_gems`, on one block each of two of Terrorblade's items.
 
 An arcana's level is decided in the same way: every unit has an `m_nArcanaLevel` that the
 server tells the game. Some blocks of an item's `visuals` name a level, as in
-`"required_arcana_level" "1"`. They show only for a player whose arcana has reached it. Build
-6973 has 38 such blocks; seven items that can be picked have some for a level above 0
-(Earthshaker's Arms of Deep Magma, Faceless Void's Bracers of Aeons and a few more). A block for
-level 0 shows for everybody; one for a higher level cannot show through a default item.
+`"required_arcana_level" "1"`, and two Earthshaker items (`18249` Pallbringer and `34308`
+Intergalactic Orbliterator) carry an `auto_style_rule` gated solely on `arcana_level`. Because a
+default item does not receive a player's server-sent `m_nArcanaLevel`, Play resolves
+`required_arcana_level` at build time: `apply::prepare_for` computes each hero's active arcana
+level from the hero's picked items and styles (for example, Planetfall style 0 gives level 1 and
+style 1 gives level 2), keeps the highest matching tier at or below the active level (falling back
+to level 1 when a style gives level 2 and the item only defines level 1), strips
+`"required_arcana_level"` so the resolved blocks apply on default items, and bakes pure
+`arcana_level` `auto_style_rule` items into their active `body_groups`.
 
 ### 2.13 What a compiled file names
 
@@ -677,6 +697,14 @@ such as a loading screen's, is named from inside `panorama/images/`: a material 
 `panorama/images/loadingscreens/x/loadingscreen.vtex_c`. Shaders (`.vfx`) are not files of the
 archives and are not looked for.
 
+Compiled models (`.vmdl_c`) can store multiple material groups in `m_materialGroups` (KV3 v2 to
+v5), and particle systems (`.vpcf_c`) can reference models with a specific `m_nSkin` inside
+`C_OP_RenderModels`. When checking whether an item or style is whole (`Wholeness::check_with_skin`
+and `check_batch_with_skins`), the checker propagates the active `visuals.skin` or style `skin` and
+walks only the material paths belonging to that skin instead of flagging unused skins' missing
+materials, falling back to the full `RERL` list whenever `m_materialGroups` is absent or the skin
+index is out of range.
+
 A few files are not where they are named, and are one folder name away. Tyrian Latticean
 Hierarchy (34620) names `particles/econ/items/nyx_assassin/nyx_ti9_immortal/nyx_ti9_tyrian_carapace_hit.vpcf`,
 and the archive has that file under `particles/_2econ/...`. Eminence of Ristul (12930) names
@@ -685,7 +713,11 @@ two models in the folder `tpl_shoulder_lvl1` that are in `tpl_shoulder_lvl2` and
 path differs from the named one in one folder name, and in nothing else, that file stands in
 for the named one: it counts as there, what it names is looked for in turn, and Play puts a
 copy of it in the package under the name it is asked for by (3.2). With two such files, or
-with one further away, nothing stands in. On build 6973 three files stand in.
+with one further away, nothing stands in. In addition, a small table of verified explicit
+stand-ins (`EXPLICIT_STAND_INS` in `resource.rs`) maps two Valve `heroes_staging` Mars textures
+referenced by Oracle (`34446`) and Wards of Dolfrat (`13123`) to their verified retail `.vtex_c`
+equivalents under `materials/models/heroes/mars/` (firing only when the target exists in the
+archive), and Play packs them the same way (`moved_files`).
 
 ### 2.14 Sound events
 
@@ -752,9 +784,13 @@ streams that are read side by side:
   file of the game's, as `m_ChildRef` does for a part of the effect;
 - `00 DD EE FF`.
 
-The header counts objects and arrays of every kind, those inside typed arrays too. `dme dev
-particles` reads every such file and writes it again: all 73,963 come out the same once
-unpacked.
+The header counts objects and arrays of every kind, those inside typed arrays too. Typed arrays
+in KV3 versions 2 to 5 can also carry a per-item mark when the top bit (`0x80`) is set on the
+array item kind (`Value::TypedMarked`, used in compiled model `.vmdl_c` `DATA` blocks for
+`m_materials` resource references), and `kv3::replace_strings` rewrites KV3 v2 to v5 string tables
+across variable-length replacements while keeping all value streams intact (used to rewrite
+embedded `MDAT` mesh material paths when baking skins, 3.26). `dme dev particles` reads every
+earlier-version particle file and writes it again: all 73,963 come out the same once unpacked.
 
 **What holds an effect.** A particle system is placed by its control points; the first, number
 0, is where the effect is. The file says in itself what holds each point, in
@@ -796,8 +832,8 @@ The input is a list of picks. A pick says to show this item, in this style, in t
 is a hero and one of its slots, or a world slot. Steps 2 and 3 here are about such picks. Other
 picks say something else and are worked in as their own sections describe: a pick for one of a
 hero's slots for ability effects (3.14), for the effect an event had for something (3.16), for an
-emblem (3.19), for other trees (3.17), for another look of the map (3.20) and for a persona
-(3.22). A pick for an item can also name an effect to put on the item (3.15).
+emblem or a walk trail (3.19), for other trees (3.17), for another look of the map (3.20) and for
+a persona (3.22). A pick for an item can also name an effect to put on the item (3.15).
 
 1. Read `scripts/items/items_game.txt` from the game archive.
 2. For each pick, find the slot's default item (section 2.6). Stop if the slot has none, if the
@@ -815,13 +851,16 @@ emblem (3.19), for other trees (3.17), for another look of the map (3.20) and fo
    and do not stop anything; Valve's own data names a few files the game never shipped. A
    file that another stands in for (2.13) is not missing.
 7. Put the picked models where the default items' own are (3.24): their files go in the
-   package under the defaults' names. Put the bodies the picked items give heroes where the
-   heroes' own are (3.26). Make the heroes' own sounds like those the picked items play in
-   their place (3.25).
-8. Write the result to `game\mod_enjoyer\pak01_dir.vpk`, with those models and sounds, and with other
-   trees or another look for the map where they are picked (3.17, 3.20), and with a copy of a
-   file that the picks name and that is one folder away from where it is named (2.13), under
-   the name it is asked for by.
+   package under the defaults' names, and synthesize zero-emit preload particles for unplaced
+   hero wearables (`bodies::build_preload_vpcf`). Put the bodies the picked items give heroes
+   where the heroes' own are (3.26), bake active hero bodygroups and hero-body skins into the
+   hero body `.vmdl_c` (`bodies::patch_vmdl_data`), and break self/reverse animation-include
+   cycles. Make the heroes' own sounds like those the picked items play in their place (3.25).
+8. Write the result to `game\mod_enjoyer\pak01_dir.vpk`, with those models, preloads, sounds,
+   emblem, walk trail and aliased colorable hero special effect particles (3.15, 3.19), other trees
+   or another look for the map where they are picked (3.17, 3.20), and a copy of any file that the
+   picks name and that is one folder away from where it is named (2.13), under the name it is asked
+   for by.
 
 Two heroes cannot both have a pick for a slot whose default item they share (2.6), because the one
 item can show one thing. Such picks are refused with a sentence that names both heroes.
@@ -837,18 +876,31 @@ The rewritten block of a default item holds, in this order:
 
 1. The default item's own pairs, except its looks. The looks are `model_player`,
    `model_player1` to `model_player3`, `visuals`, `portraits`, `particle_folder`,
-   `particle_snapshot`, `styles`, `match_cycle_to_parent`, `override_attack_attachments`,
+   `styles`, `match_cycle_to_parent`, `override_attack_attachments`,
    `disable_hero_portrait_override`, `set_parent_skin`, `courier_slots`, `image_inventory`,
    `item_name`, `item_description` and `item_type_name`.
-2. The picked item's pairs, except what it is and how it is traded. These are not copied: `name`,
-   `prefab`, `used_by_heroes`, `item_slot`, `baseitem`, `item_class`, `min_ilevel`, `max_ilevel`,
-   `player_loadout`, `is_dedicated_showcase_background`, `item_quality`, `item_rarity`,
-   `forced_item_quality`, `static_attributes`, `capabilities`, `price_info`, `tool`, `bundle`,
-   `tags`, `associated_item`, `equip_all_items_in_set`, `has_store_custom_item_details_panel`,
-   `hide_in_store`, `hide_tradecraftdelete`, `hide_in_purchase_popup`, `shards_purchase_price`,
+2. The picked item's pairs, except what it is, how it is traded, and server-only / unprecached
+   fields. These are not copied: `name`, `prefab`, `used_by_heroes`, `item_slot`, `baseitem`,
+   `item_class`, `min_ilevel`, `max_ilevel`, `player_loadout`, `is_dedicated_showcase_background`,
+   `particle_snapshot`, `item_quality`, `item_rarity`, `forced_item_quality`, `static_attributes`,
+   `capabilities`, `price_info`, `tool`, `bundle`, `tags`, `associated_item`,
+   `equip_all_items_in_set`, `has_store_custom_item_details_panel`, `hide_in_store`,
+   `hide_tradecraftdelete`, `hide_in_purchase_popup`, `shards_purchase_price`,
    `treasure_display_override`, `plus_auto_grant_yearly_pattern_start`,
    `plus_auto_grant_yearly_pattern_end`, `creation_date`, `expiration_date`, `event_id`,
    `branding` and `developer`.
+
+Inside `visuals`, server-only and unprecached modifiers (`portrait_background_model`, `pet`,
+`hex_model`, `model_skin_remap`, `custom_kill_effect`, `mvp_map_override`, `rubick_arcana`,
+`rubick_arcana_follower`, `particle_snapshot`, and `particle_create` blocks whose `asset` names a
+`.vmdl`) are stripped from looks, ability effects, and persona mirroring, and
+`"skip_model_combine" "1"` is set (creating `visuals` if absent, updating `"0"` to `"1"`) so
+Source 2 does not runtime-merge rewritten wearables into a single combined mesh. `buff_modifier` is
+preserved: `client.dll` has no `CBuffModifier` consumers (zero online risk), all 13 Valve
+`buff_modifier` items use precached assets, and keeping it restores native Demo C++ close/far
+modifiers such as `modifier_razor_arcana` and `modifier_queenofpain_arcana`. `"type" "activity"`
+visuals key replacement on `(kind, asset, modifier)` rather than `(kind, asset)` alone so
+ability-effect activity modifiers on `"ALL"` never wipe worn `"ALL"` activity modifiers.
 
 A key that is in neither list is kept from both; if both items have it, the picked item's wins.
 Pairs are copied exactly as the game's file writes them, nested blocks included. On build 6973
@@ -899,17 +951,18 @@ styles would show:
 - the style's `model_player` takes the place of the item's, or is added;
 - the icon that the style's `alternate_icon` points to becomes the item's `image_inventory`.
 
-Style 0 needs none of this, and the item is copied as written, unless the style names a model
-of its own: then it is worked in the same way, so that its model can be put where the default's
-own is (3.24). That the game would otherwise load a first style's model by its name is a guess,
-not seen. A style can also carry
-`body_groups`, `asset` or `entity_scale_flying` (20 styles in all on build 6973); those are not
-worked in.
+Style 0 of any styled item without `auto_style_rule` is baked the same way (stripping `styles` and
+all `style > 0` blocks) so unpicked styles and their models or modifiers never leak into the
+default item. Style-level `body_groups` and `entity_scale_flying` are preserved during baking, and
+`required_arcana_level` blocks are resolved against the hero's active arcana level (2.12).
 
-An item whose styles the game switches by itself (2.6) is always copied as written, whatever
-style a pick names, with all its styles, their rules and every block still marked for its
-style. The default item then goes through the same states the item does. **(confirmed in
-game)** with Profane Union in Lifestealer's back slot, which takes its rage look during Rage.
+An item whose styles the game switches by itself (`auto_style_rule`, 2.6) is copied unbaked,
+whatever style a pick names, with all its styles, their rules and every block still marked for its
+style, except for pure `arcana_level` `auto_style_rule` items, which bake into their active
+`body_groups` (2.12); during placement (3.24), unplaced `styles.*.model_player` `.vmdl` overrides
+are stripped so dynamic state transitions never ask the client to load an unprecached model. The
+default item then goes through the same states the item does. **(confirmed in game)** with
+Profane Union in Lifestealer's back slot, which takes its rage look during Rage.
 
 **(confirmed in game)** with a style that brings a model, skin and effects of its own (the second
 style of Invoker's Dark Artistry Hair).
@@ -1018,9 +1071,13 @@ The tool decides what state the game is in from the files alone:
 - Slots without a default item cannot be changed (section 2.6). What an item for four of them
   does can be had another way: `teleport_effect` and `blink_effect` (3.16), `emblem` (3.19) and
   `map_effect` (3.20).
-- The colour of a gem and the level of an arcana go by what the game's server says (2.12), so
-  a part of an item that needs either does not show through a default item. The catalogue
-  marks such items (3.11).
+- The colour of a socketed gem on a hero's body (such as Terrorblade's arcana) or on a stock ACAP
+  particle goes by what the game's server says (`m_bHasColorGem`, 2.12). For walk trails (3.19) and
+  whole-hero special effects (3.15), aliasing the particle file outside
+  `attribute_controlled_attached_particles` avoids the `CP16` wipe so 16 Prismatic Gem colours work
+  in both Demo and online matches. Blocks gated on `required_arcana_level` are resolved at build
+  time from the hero's picked arcana and style (2.12), so they work without needing a server-sent
+  level.
 - What is for every hero, the effects of events and an emblem, rides on default items, and so
   shows on whoever plays a hero that has them, not on the player's own hero alone. The game's
   files cannot tell the player's hero from the others (the `criteria` of a block go by a
@@ -1052,16 +1109,28 @@ the names and the list of files in the archive. Only what the tool can really sh
   persona's slot is called "Persona ..." unless its own name already differs from that of the
   hero's slot.
 - The items listed for a slot are those that fit it (2.6), by name. An item whose
-  `model_player` the game lacks is left out. Its name is the text of its `item_name`, or else
-  its internal `name`; its picture is its `image_inventory`.
+  `model_player` the game lacks is left out, and broken or empty items are hidden too: versus
+  screens missing their `.vxml_c`, loading screens missing their `.vtex_c`, empty non-default
+  couriers, and model-less hero wearables with no valid modifiers. Its name is the text of its
+  `item_name`, or else its internal `name`; its picture is its `image_inventory`. Valve's empty
+  placeholder `NO_PICTURE` (`econ/testitem_slot_empty`) is rejected so real fallbacks can take
+  over. When an `image_inventory` path ending in `1` is missing from the archive, `item_picture`
+  tries `<stem>_style1` and then `<stem>`. Loading screens without a valid `image_inventory` fall
+  back to resolving their `"type" "loading_screen"` modifier to its compiled `.vtex_c`
+  (`loading_screen_resolved_path`, trying omitted extensions and `_tga`, `_png`, `_psd` and `_jpg`
+  compiled forms). Default `persona_selector` slots fall back to the hero portrait
+  (`heroes/<hero>`), and default radiant and dire siege creeps fall back to
+  `spellicons/creep_siege`.
 - Styles are listed for an item that has more than one. A style above the first that names a
   model of its own which the game lacks is left out. A style's name is the text of its `name`, or
   else "Style N"; its picture is its `alternate_icon`, or else the item's. Styles that the game
   switches by itself (2.6) are not listed.
 - A set lists the pieces it stands for (3.2), less those whose model the game lacks and those
   for a slot the hero has no more. A set with no piece left is not listed. Its picture is the
-  small version of its `portrait_image`, or else the large one, or else the picture of its first
-  piece.
+  small version of its `portrait_image`, or else the large one; for bundle-derived sets without a
+  `portrait_image`, a snake-case slug of the set key (stripping any `"Aghs BP "` prefix via
+  `bundle_set_slug`) is looked up under `econ/sets/v2/<slug>_small` and
+  `econ/sets/v2/<slug>_style_1_small`, before falling back to the picture of its first piece.
 - Every hero with a slot or a set to pick from is listed, by name, with its portrait. A hero
   also goes by the short names in its file (2.10) and by the name in its id where that differs,
   such as `furion` for Nature's Prophet.
@@ -1077,36 +1146,58 @@ the names and the list of files in the archive. Only what the tool can really sh
   effects come after what the persona wears.
 - A slot lists the effects that can be put on what is picked there (3.15): for the courier, the
   43 effects the game has a name for, by name; for what a hero wears, the same 43, first the
-  eight not made for couriers and then the 35 that are, which on a hero are an experiment; for
-  other slots, none. An effect is left out if the game lacks its file.
+  eight not made for couriers and then the 35 that are; for other slots, none.
+  `Catalog::hero_effects` exposes the hero effect list directly for whole-hero special effects on
+  Whole sets (3.15), with `Effect.colorable` and `Effect.default_color` populated for the 34
+  colorable courier Ethereal effects (all 35 courier effects except Self-Made Aura, id 4) so they
+  can take any of the 16 Prismatic Gem colours via `Pick.style`. An effect is left out if the game
+  lacks its file.
 - An item, an ability's effects from an item, or an event's effect says what of it may not show
-  in Dota: a file it names, or one such a file is made of, that the game has in neither archive
-  (2.13); or blocks of its `visuals` for an arcana's level above 0 (2.12); or, for one map
-  effect, fog that shows checkered (3.20). On build 6973 that is 25 choices for missing files,
-  none of them effects of events, 7 for an arcana's level and 1 for checkered fog.
-  `dme dev catalog` lists the files that are gone.
-- After the game's own world slots comes the slot for an emblem (3.19), with the emblems that
-  have something to show on a hero and whose effect the game still has the file of. Where
-  nothing is picked it shows no emblem.
+  in Dota: a file it names, or one such a file is made of for its active skin (2.13), that the
+  game has in neither archive (skipping Valve's dead Reborn sentinel
+  `particles/reftononexistentsystem/`); or, for one map effect, fog that shows checkered (3.20).
+  `required_arcana_level` blocks are resolved at build time (2.12) and no longer trigger a warning.
+  On build 7035 that leaves 0 world file warnings, 0 arcana-level warnings, 8 hero file warnings
+  for files Valve deleted, and 1 checkered-fog warning. `dme dev catalog` lists the files that
+  are gone.
+- At the very top of World (`Group::HeroOverlays`, ahead of the game's own world slots in
+  `Group::Worn`) come the slot for walk trails (`trail`, `world[0]`, 3.19), with the 36 curated
+  Ethereal aura and hero fire or footprint trails whose compiled particle files the archive
+  contains (using `econ/sockets/gem_effect` when nothing is picked, and exposing 17 `StyleEntry`
+  colour choices with `StyleEntry.color` RGB swatches on the 26 colorable trails: style 0 for the
+  signature default and 1 to 16 for the 16 Prismatic Gem colours), followed immediately by the slot
+  for an emblem (`emblem`, `world[1]`, 3.19), with the emblems that have something to show on a
+  hero and whose effect the game still has the file of. Next come Valve's own world slots
+  (`announcer` through `roshan`).
 - Then comes one slot for each kind of effect that an event's effects can take the place of
   (3.16), with the events that have one for it. An event whose effect the game has no file for
   is left out; the levels of an event are listed the way styles are. Where nothing is picked,
   such a slot shows the Dota item whose effect it is.
 - Few of the events' items have a picture of their own. The others show the first of these that
   the game has:
-  1. the logo of the team whose effects they are, where the files of the effects name a team
+  1. the item's own `image_inventory` (remapping TI 2024 pack `30238` away from TI 2023's reused
+     icon to `econ/tools/ti2024_collectors_aegis` when present);
+  2. the logo of the team whose effects they are, where the files of the effects name a team
      by its number, as `teleport_start_ti9_team39.vpcf` does;
-  2. the picture of the event's pass: the item with the same `event_id` whose `tool` is of the
+  3. the picture of the event's pass: the item with the same `event_id` whose `tool` is of the
      type `compendium`, the one with the shortest name if there are several;
-  3. the picture of something else the event had: an emblem, before a treasure, before a key,
-     before a bundle, the one with the lowest id;
-  4. for effects that belong to no event, the picture of a brand (2.7) called what the files
+  4. a dedicated event fallback icon where an event had no compendium pass (`event_id_winter_2025`,
+     `event_id_monster_hunter`, `event_id_crownfall`), before searching `EVENT_KEEPSAKES`
+     (`emblem`, `treasure_chest`, `key`, `bundle`) by lowest id; hero-set bundles (those pointing
+     at `econ/sets/` or bundling hero wearables) are excluded from the `bundle` keepsake tier so
+     seasonal packs never pick up a hero cosmetic thumbnail, and generic `econ/tools/quartero_gold`
+     keys sort after specific keys;
+  5. for effects that belong to no event, the picture of a brand (2.7) called what the files
      of the effects end in after their last word with a number in it, as
      `teleport_start_ti6_lvl3_escape_gaming.vpcf` does: with its words apart, then together,
-     then with fewer of them, and never a name of one or two letters;
-  5. the picture of the Dota item whose effect it is.
+     then with fewer of them, and never a name of one or two letters, or a known pack fallback
+     such as `17528`;
+  6. the picture of the Dota item whose effect it is.
 
-  The levels of an event have no pictures of their own.
+  The levels of an event have no pictures of their own. Binary catalog caches (`catalog/cache.rs`)
+  embed `CACHE_SCHEMA_FINGERPRINT` (`0x444D_4507` mixed with `CARGO_PKG_VERSION`) in the 44-byte
+  header (encoding `StyleEntry.color`, `Effect.colorable`, and `Effect.default_color`) so any
+  thumbnail, colour swatch or catalog rule change invalidates older caches automatically.
 - Last come the two experiments: the slot for other trees (3.17), with the kinds the game has
   every material of, and the slot for another look of the map (3.20), with the map effects the
   game has the material of.
@@ -1146,12 +1237,17 @@ Two files keep apart what the player wants and what is in the game.
   heroes get the effects of events and an emblem where that is not every hero (3.21).
 - `state.json` is written when a package is. It holds the picks in the package, the game build it
   was made from, the number of the rewrite rules it was made by, which heroes got the effects
-  of events, and the tag of any in-game shop builds (`shop_builds_tag`, 6.6). The number goes up
-  whenever sections 3.3, 3.4, 3.14 to 3.26 or 6.6 change what is written
-  for the same picks; it is 17 now. The file is deleted before the first of the game's files is
-  written and written again after the last, so that a write that fails on the way leaves no
-  picks that pass for the ones in the game, and the next Play writes them all. Going back to
-  normal Dota deletes it too.
+  of events, the tag of any in-game shop builds (`shop_builds_tag`, 6.6), and the byte length and
+  modification timestamp in Unix seconds of Valve's `pak01_dir.vpk` (`pak01_dir_len`,
+  `pak01_dir_mtime`) when the package was built. Comparing `pak01_dir_len` and `pak01_dir_mtime`
+  invalidates `package_is_current` even on same-build Valve hotfixes that update `items_game.txt`
+  without bumping `ClientVersion` or resetting `gameinfo_branchspecific.gi`. The app's background
+  worker (`worker.rs`) also stamps all numbered `pak01_*.vpk` chunks under `game\mod_enjoyer` so
+  multi-chunk changes are always noticed. The rewrite-rules number goes up whenever sections 3.3,
+  3.4, 3.14 to 3.26 or 6.6 change what is written for the same picks; it is 25 now. The file is
+  deleted before the first of the game's files is written and written again after the last, so
+  that a write that fails on the way leaves no picks that pass for the ones in the game, and the
+  next Play writes them all. Going back to normal Dota deletes it too.
 
 A pick in `picks.json` is a slot, an item and, where they are not the plain ones, a style and
 an effect:
@@ -1159,21 +1255,26 @@ an effect:
 ```
 { "slot": "courier", "item": "10091", "effect": 15 }
 { "hero": "npc_dota_hero_axe", "slot": "head", "item": "9500", "style": 1 }
+{ "hero": "npc_dota_hero_axe", "slot": "hero_effect", "item": "15", "style": 1 }
 { "slot": "fx_teleport", "item": "17482", "style": 2 }
 { "slot": "emblem", "item": "12996" }
+{ "slot": "trail", "item": "ethereal_flame", "style": 1 }
 { "slot": "trees", "item": "autumn" }
 { "slot": "map_effect", "item": "18380" }
 ```
 
-A colour that an older version saved with a pick is read and left out.
+A legacy `color` field saved by version 0.1 is read and left out; Prismatic Gem colours on walk
+trails and colorable whole-hero special effects are stored in `style` (`0` for the signature
+default, `1` to `16` for `trails::PRISMATIC_COLORS`). Legacy walk trail ids `tb_crimson` and
+`tb_cyan` settle automatically to `tb_footprints` with style `0` and style `13` (Glacial Flow).
 
 Which heroes get the effects of events and an emblem is written beside the picks:
 `"effects_for": "picked"`, or `"effects_for": { "these": ["npc_dota_hero_axe"] }`; nothing for
 every hero.
 
 When the catalogue is read, each pick is settled against it: one whose item is gone is dropped,
-a style that is gone gives way to the item's first, and an effect that is gone, or that the
-slot cannot take, is left out.
+a style that is gone or not supported by a non-colorable trail or special effect gives way to the
+item's first (`0`), and an effect that is gone, or that the slot cannot take, is left out.
 
 If there is no `picks.json`, the picks in `state.json` count as the player's.
 
@@ -1239,11 +1340,11 @@ normal Dota" refuse to write then (3.9), and everything else only changes `picks
 ### 3.13 The app
 
 The app is one window. Down its left side are the logo and the names of its pages, each under
-a small drawing of what it is: Heroes, World and My picks at the top; Support, Settings and Help
-at the bottom, which open in front of the page. A bar along the bottom has a badge and one
+a small drawing of what it is: Heroes, World, My picks, Draft and Builds at the top; Support,
+Settings and Help at the bottom, which open in front of the page. A bar along the bottom has a badge and one
 sentence saying where things stand, "Back to normal Dota", and Play. The side and the bar are
 panels of frosted glass: sheets that let through what is behind them, a little lighter at the
-top, with a rim that catches the light. On Windows 11 what is behind the whole window is the
+top, with a rim that catches the light. On Windows 11 22H2 (build 22621) and newer with desktop composition on, what is behind the whole window is the
 desktop, blurred by Windows itself (the "acrylic" it draws for its own panels, asked for with
 `DWMWA_SYSTEMBACKDROP_TYPE`), darkened by night and lightened by day, under a faint veil of
 the look's colour that keeps text readable. Elsewhere it is the look's own plain colour. Either
@@ -1252,10 +1353,10 @@ a blurred desktop of the app's own making behind it, since Windows' is not in th
 A computer whose graphics cannot make a window see-through makes the window library give up
 as the window is being made. The app then notes that in `settings.json` (`"no_glass": true`)
 and starts itself again with `--no-glass`: the plain backdrop from then on. While starting with a
-see-through window the app also writes a marker file (`trying-glass`) and removes it once the
-first frame draws, so even a native driver or overlay crash before that frame switches the next
-start to a plain window automatically. Settings also offers a "Plain window (turn off frosted
-glass)" checkbox directly.
+see-through window the app also writes a marker file (`trying-glass`) and removes it on the
+second frame once the first paint completes, so even a native driver or overlay crash during
+startup or the first draw switches the next start to a plain window automatically. Settings also
+offers a "Plain window (turn off frosted glass)" checkbox directly.
 Nothing in the window scrolls under a panel. Play and the buttons like it are a calm shade of
 the app's colour; the page in view has a quiet sheet and a short mark of that colour beside its
 name. The app has two looks, Night and Day, and a switch with a sun and a moon at the
@@ -1263,23 +1364,32 @@ bottom of the side bar chooses one (`theme` in `settings.json`). A settings file
 0.2.1 offered, has the app follow Windows until the switch is clicked. Pictures of the game's stay on dark in
 both. Text is set in Inter (`assets/fonts`), titles in its heavier cut. The badge
 says in two or three words whether the game has the picks: "Mods on", "Not in the game yet",
-"Normal Dota", "Old picks in the game" or "Needs attention".
+"Normal Dota", "Old picks in the game", "Dota updating" or "Needs attention".
 
 - Heroes is a grid of heroes, each a card that is all picture with the name on it. Chips above it show only the heroes of one main attribute, which
   a hero's own file names with `AttributePrimary`, or only the heroes with picks. A hero's tile
   has a dot in the colour of its attribute. A hero's page has the list of its slots on the left, with a row
   for whole sets at the top, and on the right what can go in the row that is open. The first tile
-  is always the default. Styles of the picked item are chosen above the tiles. "Share", beside
+  is always the default. Styles of the picked item or whole set are chosen in a visual style bar
+  above the tiles with style thumbnails, previous and next arrows, horizontal scrolling, and
+  set-wide style syncing on Whole sets. "Share", beside
   "Reset hero", copies a share code of the hero's picks (3.23).
-- World is the same page for the world slots. Under the game's own slots, a few words say
-  where the effects begin that are for every hero: the emblem (3.19) and the effects of events
-  (3.16). Then come the experiments (3.17, 3.20). The page of each of these has a small "?"
-  beside its title, which says what a pick there does and when it shows while the pointer rests
-  on it. Where the effects of events and an emblem would go on no hero (3.21), the page of each
-  says so in the open, with a button that gives them to every hero, and the bar at the bottom
-  says "No hero gets your event effects or emblem yet" in the place of "ready" or "in the game".
-- My picks lists everything that is picked, the world's picks first and then each hero's. A
-  click on a pick opens its page, and its cross takes it off. Above the list are the presets:
+- World is the same page for the world slots. At the very top sit Hero trails & emblems
+  (`Group::HeroOverlays`: Walk trail first, then Emblem, 3.19), so opening World lands directly on
+  Walk trail with zero scrolling. Picking a colorable walk trail reveals a one-click Prismatic Gem
+  colour swatch strip (Default plus 16 circular colour chips with an active ring and colour name),
+  and switching between colorable trails preserves the chosen colour. Below Hero trails & emblems
+  come the game's own world slots (`Group::Worn`), then the effects of events (`Group::Events`,
+  3.16), and last the experiments (`Group::Experiments`, 3.17, 3.20). The page of each of these has
+  a small "?" beside its title, which says what a pick there does and when it shows while the
+  pointer rests on it. Where the effects of events, an emblem, or a walk trail would go on no hero
+  (3.21), the page of each says so in the open, with a button that gives them to every hero, and
+  the bar at the bottom says so in the place of "ready" or "in the game".
+- My picks lists everything that is picked, the world's picks first and then each hero's. Per-hero
+  whole-hero special effects (`hero_effect`) display under the localized Special effect label with
+  the effect name (and chosen Prismatic colour name when set), the hero portrait or gem icon, and a
+  click opens that hero's Whole sets view. A click on any pick opens its page, and its cross takes
+  it off. Above the list are the presets:
   picks kept under a name in `presets.json`, beside the app's settings. A click on a preset
   picks what it has in the place of what is picked now, which can be undone. Items a Dota
   update took away are left out and counted. The same name again takes the place of what was
@@ -1290,16 +1400,22 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
   first, whatever was clicked last. Escape empties it. On the grid of heroes the best fit comes
   first: a hero whose short name was typed in full or whose name starts with what was typed,
   then one with a word that starts with it, then one that has it anywhere (2.10). From the
-  third letter on, the grid also lists the items and sets that have what was typed in their
-  names, wherever they are: the world's first, then each hero's, 120 at most. A click on one
+  third letter on, the grid also lists the items, sets and world slots whose names match what was
+  typed (so typing "trail", "walk", "ethereal", or "emblem" surfaces Walk trail and Emblem right
+  away), wherever they are: the world's first, then each hero's, 120 at most. A click on one
   opens its page with its name typed in. Enter opens the first hero, or the first of those.
 - A tile of an item or a set shows a larger look while the pointer rests on it: the picture
   twice the size, the name in full, the rarity, the styles side by side or the pieces of the
   set, and what may not show.
-- Once an item is picked in a slot that has effects to put on it, a list above the tiles
-  chooses one, or none (3.15). On a hero, an effect made for couriers is marked "(courier)",
-  and a line under it says it is an experiment. Picking another item in the slot keeps the
-  effect.
+- Once an item is picked in a slot that has effects to put on it, or when Whole sets is open for
+  a hero, a searchable Special Effects browser above the tiles chooses an effect, or removes it
+  (3.15), with All, Hero and Courier category filters and vivid default-colour dots on colorable
+  Ethereal effects. When a colorable whole-hero special effect is active on Whole sets, an inline
+  one-click Prismatic Gem colour swatch row (Default plus 16 colour circles) lets the player pick
+  a colour and keeps it when switching between colorable effects. The Special Effects card also
+  shows a one-click Global trail shortcut straight to World's Walk trail slot. Picking another item
+  in a slot keeps its effect, and a whole-hero effect on Whole sets stays on when switching sets
+  or personas.
 - A tile of an item that has a part that may not show (3.11) has a small "!" in the corner of
   its picture, and says why when the pointer rests on it. Once it is picked, the same sentence
   shows above the tiles. A set has the mark where one of its pieces does, and names the piece.
@@ -1348,13 +1464,20 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
 - "Builds" on the left side opens the build helper (6). `--open builds:axe:offlane` shows
   the build of a hero in a role in a picture, and `--open builds` the page with no hero.
 - "Settings" on the left side opens the settings page, with: the language of the window (3.28);
-  which heroes get the effects of events
-  and an emblem (3.21), as every hero, the heroes picked for, or heroes chosen from a list;
-  Low-end PC mode (3.18); "Update automatically" (4.2), off by default; where Dota is and where
-  the app keeps the picks, its settings and the backups; and the version and license.
-  `--open settings` shows it in a picture.
+  "My Hero Pool" (5.5); which heroes get the effects of events and an emblem (3.21), as every
+  hero, the heroes picked for, or heroes chosen from a list; under Play and launch, In-game shop
+  builds (6.6), Dota launch options (`-map dota`, `-novid`, `-high`, `-console`, `-nojoy`,
+  Graphics API choice between Default, DirectX 11 and Vulkan, validated custom launch options,
+  and Low-end PC mode, 3.18); under Window and behavior, startup page (`Heroes`, `Draft` or
+  `Builds`), "Minimize window after Play" and "Plain window (turn off frosted glass)" (3.13);
+  under Updates, "Auto-mend after Dota updates" (3.27, on by default) and "Update automatically"
+  (4.2, off by default); under Files and maintenance, where Dota and the app data live, buttons
+  to open either folder in Windows Explorer, "Rebuild cache" (`catalog::clear_cache` plus a fresh
+  VPK and picture reload) and "Reset settings" with confirmation (preserving picks, presets,
+  Dota folder and language); and the version and license. `--open settings` shows it in a picture.
 
-The app reads the game's files on a thread of its own and pictures on three more. Only that first
+The app reads the game's files on a thread of its own and pictures on three to six more, based on
+the computer's CPU cores. Only that first
 thread ever writes to the game's files, and the window is not closed in the middle of a write.
 
 Something going wrong inside the app itself (a panic, a mistake in its code) does not leave the
@@ -1371,7 +1494,7 @@ window frozen or gone without a word (`crash.rs`):
 One copy of the app runs at a time for one data folder (`one_copy.rs`). Each copy reads the
 picks once and saves all of them at every change, so two copies would each take away what was
 picked in the other. A copy holds a mutex of Windows' named after its data folder
-(`Local\Dota2ModEnjoyer-` and a hash of the folder's path). A second copy waits 2 seconds for
+(`Local\Dota2ModEnjoyer-` and a hash of the folder's path). A second copy waits 300 ms for
 one that is closing, then brings the first one's window forward and closes. A copy that an
 update started waits up to 15 seconds, while the version it replaces closes. Windows lets the
 mutex go when a copy ends, however it ends.
@@ -1382,7 +1505,7 @@ meanwhile. Nobody's screen is captured.
 ```
 Dota2ModEnjoyer.exe --screenshot out.png [--size 1180x760] [--open hero:axe:weapon | world:courier | picks | draft | builds:axe | help | settings | support | share]
                     [--click X,Y] [--right-click X,Y] [--rest X,Y] [--type TEXT] [--scroll X,Y,DOWN] [--wait SECONDS] ...
-                    [--dota FOLDER] [--data-dir FOLDER] [--no-start] [--ignore-running]
+                    [--dota FOLDER] [--data-dir FOLDER] [--no-start] [--ignore-running] [--no-glass]
                     [--update-from MANIFEST] [--pretend-version VERSION] [--no-restart]
                     [--numbers-from FILE] [--game-language LANGUAGE]
 ```
@@ -1393,7 +1516,8 @@ go by, for what the app comes to do by itself meanwhile; the picture is taken af
 at the latest, whatever is still to do. A new version of the app that is coming does not hold
 the steps up, so that a picture can show how far it has come; the start of it does. `--no-start` does everything Play does except start
 Dota. `--ignore-running` writes even while Dota runs and only works together with `--dota`: it
-is for a copy of the game. `--update-from`, `--pretend-version` and `--no-restart` are for
+is for a copy of the game. `--no-glass` starts with a plain, non-transparent window without
+frosted glass, even if settings have frosted glass on. `--update-from`, `--pretend-version` and `--no-restart` are for
 trying the app's own updates (4.5). `--numbers-from` says where the Draft page fetches its
 numbers (5.4), and the Builds page its builds from beside them (6.4). `--game-language` names
 the game's language to take the names of heroes and items from, in the place of the window's
@@ -1511,12 +1635,60 @@ may sit lower or look smaller on a hero.
 
 A pick is refused if the game's list has no effect with that number.
 
-Version 0.1 also put a colour on an item's effects, as a Prismatic gem (2.12) in a socket of the
-default item and as settings of its effects (points 15 and 16, 2.11). In a match on Valve's
-servers the colour of a gem is what the server says, from what the player owns, so it never
-showed there; the first user saw it fail on Terrorblade's arcana. The colour was taken out. A
-colour saved with an older pick is left out (3.12), and `dme apply` refuses `color=` with a
-sentence that says why.
+**Whole-hero special effects (`apply::HERO_EFFECT_SLOT`) and Prismatic Gem colours.** A player can
+also attach one special effect to a hero as a whole (independent of individual slots, from Whole
+sets or via `dme apply <hero>.hero_effect=<id>` or `<hero>.hero_effect=<id>:<style>`), saved under
+the virtual per-hero slot `apply::HERO_EFFECT_SLOT` (`"hero_effect"`) with the
+`attribute_controlled_attached_particles` numeric id as `item` and an optional Prismatic Gem colour
+index (`0` for signature default, `1` to `16` for `trails::PRISMATIC_COLORS`) as `style`. In
+`Loadout`, a `hero_effect` pick and its Prismatic colour (`hero_effect_style`,
+`hero_effect_with_style`, `set_hero_effect_with_style`) survive switching sets and switching
+between normal slots and personas, are cleared by resetting the hero (`clear_owner`), and
+round-trip through share codes as `<hero>.hero_effect=<id>` or `<hero>.hero_effect=<id>:<style>`
+(3.23). When building the package, `Engine::apply_with` loads `HeroFiles` whenever any
+`hero_effect` pick is present, and `apply::prepare_for` attaches it via binary-aware carrier
+selection (`hero_effect_carrier`) into `Plan::extra_effects` (emitted even when `Plan::look` is
+`None`):
+
+- For courier ethereal auras (`effect.is_for_couriers()`, which attach to the hero via
+  `CP0:parent`), `hero_effect_carrier` reuses `emblem_carriers_with_personas` (3.19: preferring
+  live `ambient_effects`, then `model_player`-bearing picked or fewest-others non-bare slots).
+- For hero seasonal unusuals (`!effect.is_for_couriers()`, which bind `CP0:self` with
+  `C_INIT_CreateOnModel` and need a rendered mesh to spawn particles), `hero_effect_carrier`
+  selects a model-bearing non-bare slot, preferring non-shared and picked worn or active
+  persona-part slots in `MODEL_CARRIER_PRIORITY` order (`weapon`, `offhand_weapon`, `head`,
+  `back`, `armor`, `shoulder`, `arms`, `legs`, `belt`, `tail`, `mount`), then live default slots,
+  and falling back to `emblem_carriers_with_personas` only for model-less heroes.
+
+All 34 colorable courier Ethereal effects (`trails::is_colorable_attached_effect`, every courier
+effect except Self-Made Aura id `4`) support Prismatic Gem RGB colouring in both Demo and online
+matches through VPK path aliasing. Disassembly of `client.dll` (build 7037, `CreateParticle` at
+`0x181b1af80..0x181b1bc5e`) proved why version 0.1's Prismatic colour blocks failed online:
+`CreateParticle` applies `particle_control_point` (`CP15` and `CP16`) at step 4 with no online or
+Demo gates, but then step 5 calls `C_DOTA_BaseNPC::ApplyColorGemToParticle` (`0x181a83000`)
+whenever the particle path matches `attribute_controlled_attached_particles` (ACAP) or
+`affected_by_color_gems`, and unconditionally executes `SetControlPoint(idx, 16, Vec3(0, 0, 0))`
+whenever `hero->m_bHasColorGem == 0` (every online hero without a Valve server gem). That wiped
+`CP16`, turning Ethereal Flame and Resonant Energy black and resetting Trail of Burning Doom and
+Terrorblade Footprints.
+
+To avoid step 5 completely, `trails::hero_fx_files` aliases each colorable `hero_effect` root
+`.vpcf_c` into `particles/dme_fx/effect_<id>.vpcf_c` (not in ACAP, while leaving recursive `RERL`
+children at Valve's stock paths and patching `"feet"` hitbox child files in place for ids `15`
+Ethereal Flame, `16` Resonant Energy, and `31` Triumph of Champions). Before packing,
+`patch_particle` patches all entity-bound drivers (`CP0` and non-`WORLDORIGIN`/`CUSTOMORIGIN`
+secondary control points) to `m_entityName = "parent"`, strips `m_iAttachType` and
+`m_attachmentName` on `CP0` (preserving `attach_hitloc`) and `attach_eye_*` on secondary points,
+and sets `m_bShouldHitboxesFallbackToRenderBounds = true` using canonical KV3 booleans
+(`Value::Bool(true)` for KV3 v2/v3, `Value::Plain(13)` for KV3 v4/v5). `rewrite::trail_blocks` then
+removes any duplicate unaliased `particle_create`, emits `particle_create` for the aliased `.vpcf`,
+and writes `particle_control_point` `CP15 = "<r> <g> <b>"` and `CP16 = "1 0 0"` from
+`trails::color_for_attached(effect, style)` (style `0` chooses a bright non-black signature
+default, avoiding Valve's dim `default_color` on `73` Cursed Essence and `156` Spirit of Ember;
+styles `1` to `16` choose from `trails::PRISMATIC_COLORS`). Non-colorable effects keep
+`gem_blocks` and require style `0`. Legacy `color=` syntax from version 0.1 (which tried to colour
+stock ACAP paths and server-driven sockets) is still ignored in saved picks (3.12) and refused by
+`dme apply` in favour of `:style` or `:<color>` on `trail` and `hero_effect`.
 
 ### 3.16 The effect of an event
 
@@ -1526,20 +1698,29 @@ are put on the default items of every hero.
 
 A pick names a kind of effect, an event's item, and a level:
 
-- The kind is a world slot of this tool's own, `fx_teleport`, `fx_blink` and so on, 19 of
+- The kind is a world slot of this tool's own, `fx_teleport`, `fx_blink` and so on, 20 of
   them. Each stands for the effects of the game's that make up one thing, such as
   `teleport_start.vpcf`, `teleport_end.vpcf` and `teleport_origin.vpcf` for a teleport. That
   list is this tool's: the game's files only say which effect an item replaces by which.
   `fx_attack` is what an event put on a hero's attacks. The game has an empty effect for it,
   `particles/econ/attack/attack_modifier_empty.vpcf`, and seven events' items put theirs in its
   place (The International 2019, 10, 2023 and 2024, Spring and Aghanim's 2021, the Battle
-  Pass 2022), with five different looks between them.
+  Pass 2022), with five different looks between them. `fx_high_five` covers High Five effects
+  (modern `high_five_v2_{overhead,travel,impact}.vpcf` as well as legacy `plus`, `ti9` and `ti10`
+  `high_five_lvl1_overhead.vpcf`, `high_five_lvl1_travel.vpcf` and `high_five_impact.vpcf`).
 - The item is one that holds such blocks (2.11): the item of an event's effects, or one made
   for the slots `teleport_effect` and `blink_effect`.
 - The level, written where other picks have a style, counts from 0. The blocks of an item
   for one kind are grouped by what their `criteria` say, spaces and case aside, and the groups
   are put in the order of the lowest level they are for. Blocks without `criteria` are one
-  group.
+  group, identical `isbetween` level groups are collapsed, and no-op self-maps
+  (`asset == modifier`) are skipped. For Mekansm, `mekanism_recipient_subtle.vpcf` is included
+  and non-no-op `mekanism_recipient.vpcf` replacements are mirrored onto it; for High Five,
+  `effects::mirrored_asset` mirrors non-no-op legacy `high_five_lvl1_overhead.vpcf`,
+  `high_five_lvl1_travel.vpcf` and `high_five_impact.vpcf` replacements onto the corresponding
+  `high_five_v2_*` paths spawned by current Dota 2 builds; and for TI10 Teleport
+  level 1 (`17534`), the missing `teleport_start_ti10.vpcf` path is remapped to
+  `teleport_start_ti10_lvl1.vpcf`.
 
 The blocks of that group are added to the `visuals` of every default item of every hero, 829 of
 them on build 6973, or of the heroes chosen for it (3.21), each block without its `criteria`,
@@ -1584,7 +1765,7 @@ pictures by their own paths, so the copy works under another name.
 
 | Kind | Materials that get a stand-in | For example |
 |---|---|---|
-| `autumn` | 7: four of the oaks' leaves, the pines' fronds, two of the Dire's trees | `tree_oak_leaves_00` shows `tree_oak_autumn_leaves_00` |
+| `autumn` | 8: four of the oaks' leaves, the pines' fronds, the bamboo's leaves, two of the Dire's trees | `tree_oak_leaves_00` shows `tree_oak_autumn_leaves_00` |
 | `winter` | 12: the oaks' leaves and blossoms, the pines' fronds, the bamboo's leaves, two of the Dire's trees | `tree_pine_frond_00` shows `tree_pine_frond_snow_00b` |
 | `spring` | 6: four of the oaks' leaves, their red blossoms, one of the Dire's trees | `tree_oak_leaves_00` shows `tree_plumblossom_00` |
 
@@ -1606,17 +1787,35 @@ of the normal map's models. That did not show in the game, and was dropped.
 
 ### 3.18 Launch options and starting Dota for a low-end computer
 
-Settings offers one-click Dota launch options (`LaunchOptions` in `launch.rs`) passed to
-`steam.exe -applaunch 570` before any low-end settings, kept in `settings.json` (all off by
-default):
+Settings offers Dota launch options (`LaunchOptions` in `launch.rs`) passed to
+`steam.exe -applaunch 570` before any low-end settings, kept in `settings.json` (all off or
+Default unless chosen):
 
 - Preload map (`launch_map_dota`): `-map dota`
 - Skip intro video (`launch_novid`): `-novid`
 - High CPU priority (`launch_high`): `-high`
+- Developer console (`launch_console`): `-console`
+- Disable joystick (`launch_nojoy`): `-nojoy`
+- Graphics API (`graphics_api`, `launch::GraphicsApi`): `Default` (no flag), `Dx11` (`-dx11`) or
+  `Vulkan` (`-vulkan`)
+- Custom launch options (`custom_launch`): optional extra `-flag` and `+convar` tokens sanitized
+  by `launch::validate_custom_args`
 - Low-end PC mode (`low_end`): 17 of Dota's own video settings at their lightest (`+name value`)
 
+`validate_custom_args` splits whitespace into at most 24 printable ASCII tokens (64 bytes max
+each), accepting `-flag` or `+convar` tokens followed by at most one alphanumeric, dot, dash or
+underscore value token. Quotes, slashes, shell metacharacters, `..` path traversal, orphan
+values, duplicate flags, conflicting `-dx11` and `-vulkan` pairs, and Steam or VAC/mod-breaking
+flags in `BLOCKED_CUSTOM_FLAGS` (`-applaunch`, `-login`, `-insecure`, `-override_vpk`,
+`-enable_addons`, `-game`, `-language`, `-exec`, `+exec`, `-sv_cheats`, `+sv_cheats`, `-map`,
+`+map`, `-tools`, `-dev`, `-usercon`, `+rcon_password`, `-condebug`, `-conlogfile`,
+`-consolelog`, `-allowdebug`, and Steam client control flags) are rejected and reported in the
+Settings UI. Before spawning Steam, `launch_arguments_for` also deduplicates custom tokens
+against the structured checkboxes and `GraphicsApi` selection, placing validated custom arguments
+after the structured flags and before the `LOW_END` convars.
+
 ```
-steam.exe -applaunch 570 -map dota -novid -high +cl_globallight_shadow_mode 0 +dota_cheap_water 1 ...
+steam.exe -applaunch 570 -map dota -novid -high -console -nojoy -dx11 +fps_max 144 +cl_globallight_shadow_mode 0 ...
 ```
 
 Steam hands what follows the game's number on to Dota, where `-flag` sets a launch flag and
@@ -1627,8 +1826,8 @@ used by Valve's own `cfg/perftest.cfg`. Nothing is on the list that takes away w
 to see: the effects of spells and the size of the picture are left as they are.
 
 Nothing is written anywhere for this, neither a file of the game's nor one of the player's, such
-as an `autoexec.cfg`. These are settings of the app, not picks, and `dme play --low-end` does
-low-end mode from the command line.
+as an `autoexec.cfg`. These are settings of the app, not picks, and `dme play` accepts
+`--map-dota`, `--novid`, `--high` and `--low-end` from the command line.
 
 It is not known yet whether the game takes the `+` video values over the ones saved in its video
 settings, and whether it then saves them as the player's own. If it does, turning the mode off
@@ -1670,15 +1869,19 @@ effect that an item creates, so a hero that wears two items with it would show i
 item that carries it is the one the hero is surest to wear. Only a slot that the hero's own file
 lists (2.10) can carry it, and only one that is a part of how the hero itself looks. That leaves
 out a slot for an ability, for the units the hero summons, for its voice, a taunt or another
-shape, the slot that stands for the hero as a whole, and everything of a persona's. Among the
+shape, the slot that stands for the hero as a whole, everything of a persona's, and any slot
+cleared as `Plan::bare` for an active persona (`ambient_effects` is kept intact rather than
+cleared so emblems never ride on `prop_null.vmdl`). Among the
 slots that remain, the carrier is the default item of:
 
-1. a slot that nothing can be picked for, which the hero wears whatever the player owns (the
-   slot made for effects, `ambient_effects`, if it is one of them, or else the first);
-2. or else a slot that these picks have something for, since where that pick shows, the emblem
-   does (`ambient_effects` before the others here too);
+1. a slot that nothing can be picked for (`others == 0`), which the hero wears whatever the player
+   owns (preferring live `ambient_effects`, which is immune to Steam cosmetic shadowing on 57
+   heroes, then breaking ties toward a `model_player`-bearing default item, then the first);
+2. or else a slot that these picks have something for, since where that pick shows, the emblem or
+   walk trail does (`ambient_effects` first, then a `model_player`-bearing default, then the first);
 3. or else the slot with the fewest items to pick, which a player is the least likely to own
-   something for (of several with as few, the first).
+   something for (breaking ties first toward `ambient_effects`, then toward a `model_player`-bearing
+   default on the remaining 71 heroes without live `ambient_effects`, then the first).
 
 On build 6973 each of the 127 heroes has such an item. 65 of them wear it whatever the player
 owns, 55 of those in `ambient_effects`. The other 62 show the emblem only while one slot with
@@ -1716,6 +1919,59 @@ counts such a file as FAILED, and `dme dev particles` says what each emblem's fi
 An entry for the emblem's system in the list of 2.11 (`absorigin_follow`, `parent`) was tried
 first and changed nothing in a match; it was taken out again.
 
+**Walk trails (`trails.rs`, slot `trail`).** Placed at the very top of World (`world[0]` in
+`Group::HeroOverlays`, right above Emblem at `world[1]`), the Walk trail slot offers 36 curated
+permanent ground aura and footprint trails (`trails::TRAILS`) verified on build 7037 for zero
+missing recursive `RERL` dependencies, infinite duration, and valid VTEX thumbnails:
+
+- 26 iconic Ethereal courier and hero aura trails: Ethereal Flame, Trail of Burning Doom, Touch of
+  Flame, Touch of Midas, Touch of Frost, Ionic Vapor, Dark Moon, Jade Roshan, Trail of the Lotus
+  Blossom, Spirit of Ember, Spirit of Earth, Sunfire, Resonant Energy, Orbital Decay, Bleak
+  Hallucination, Champion's Aura 2012, Champion's Aura 2013, Champion's Aura 2014, Rubiline Sheen,
+  Divine Essence, Emerald Ectoplasm, Frostivus Frost, Diretide Corruption, Felicity's Blessing,
+  Crystal Rift, and Wyvern Hatchling Fire (25 colorable, with Wyvern Hatchling Fire fixed-colour).
+- 10 hero fire and footprint trails: Terrorblade Footprints (colorable), Shadow Fiend Fire Trail,
+  Hellfire Footprints, Arcane Blue Flame, Fiery Hoofprints, Burning Embers, Golden Embers, Molten
+  Lava Trail, Frost Footprints, and Grimstroke Ink Trail (9 fixed-colour).
+
+All 26 colorable trails support 16 official Valve Prismatic Gem colours (`trails::PRISMATIC_COLORS`,
+stored in `Pick.style` `1` to `16`, with `0` for the trail's signature default): Pyroclastic Flow
+(`1`), Ember Flame (`2`), Midas Gold (`3`), Diretide Orange (`4`), Reflection's Shade (`5`),
+Vermillion Renewal (`6`), Blossom Red (`7`), Plushy Shag (`8`), Rubiline (`9`), Champion's Purple
+(`10`), Bright Purple (`11`), Champion's Blue (`12`), Glacial Flow (`13`), Bright Green (`14`),
+Creator's Light (`15`), and Ships in the Night (`16`). Legacy saved trail ids `tb_crimson` and
+`tb_cyan` map seamlessly to `tb_footprints` style `0` and style `13` (Glacial Flow).
+
+A pick for `trail` (at most one per loadout; share code `.trail=<id>` or `.trail=<id>:<style>`,
+CLI `dme apply trail=ethereal_flame:1` or `dme apply trail=ethereal_flame:pyroclastic`) reuses
+`emblem_carriers_with_personas` (one always-worn non-bare default item per hero reached by
+`EffectsFor`, 3.21). To prevent `client.dll` `CreateParticle` step 5 (`ApplyColorGemToParticle`,
+2.11, 3.15) from wiping `CP16` to `0 0 0` online when `m_bHasColorGem == 0`, `Trail::files` aliases
+every trail's compiled root `.vpcf_c` into `particles/dme_trails/<id>.vpcf_c` (outside Valve's ACAP
+table), while keeping all recursive `RERL` children at Valve's original paths and patching `"feet"`
+hitbox child files in place (`courier_trail_01b.vpcf`, `courier_trail_02b.vpcf`,
+`terrorblade_feet_effects_b.vpcf`, `chaos_knight_feet_effects_c.vpcf`). Generated alias paths under
+`particles/dme_trails/` and `particles/dme_fx/` (alongside `particles/dme_preload/`) are recognized
+by `apply::is_generated_particle` and excluded from `Prepared::referenced_files` and
+`engine::missing_files`.
+
+When rewriting the carrier's `visuals`, `rewrite::trail_blocks` strips any existing unaliased
+`particle_create` for the trail's stock source path (such as Terrorblade default `540`'s
+`terrorblade_feet_effects.vpcf`, so it never double-renders alongside the aliased trail), emits
+`particle_create` for `particles/dme_trails/<id>.vpcf`, and for colorable trails emits
+`particle_control_point` `CP15 = "<r> <g> <b>"` and `CP16 = "1 0 0"` targeting that alias. Because
+`particle_create` blocks are additive and `particle_control_point` blocks key on `(type, asset#cp)`,
+a Walk Trail stacks cleanly with an Emblem, Event Effects (`fx_*`), Whole-Hero Special Effects
+(`hero_effect`), and worn cosmetics or personas. When packing the mod VPK, `patch_particle` decodes
+each `.vpcf_c` across KV3 versions 2 to 5 (`kv3::decode_block` and `encode_uncompressed`), patches
+all entity-bound control-point drivers (`CP0` and non-`WORLDORIGIN`/`CUSTOMORIGIN` secondary CPs) to
+`m_entityName = "parent"`, strips `m_iAttachType` and `m_attachmentName` on `CP0` (preserving
+`attach_hitloc`, inserting a `preview` configuration using `LONG_ARRAY` on v2/v3 and `SHORT_ARRAY`
+on v4/v5 when absent), strips `attach_eye_*` on secondary CPs (Roshan and TI2 ethereals), and sets
+`m_bShouldHitboxesFallbackToRenderBounds = true` using canonical KV3 booleans (`Value::Bool(true)`
+on v2/v3, `Value::Plain(13)` on v4/v5) on root and `"feet"` child systems when `fallback_bounds` is
+enabled so floating heroes without a `"feet"` hitbox set still emit trails.
+
 **(to confirm in game)**
 
 ### 3.20 Another look for the map (an experiment)
@@ -1752,23 +2008,47 @@ player cannot see is a part of what this material draws.
 
 Only the block whose `asset` is `map_shader` is used. Two of the items name one more material
 each: the first a `portrait_shader` for the picture of the hero, the last a
-`post_effect_shader` that lays the look of an old screen over everything. Those cannot be had
-this way and are left out.
+`post_effect_shader` that lays the look of an old screen over everything. The client only reads
+those extra slots when an item is equipped in `map_effect`, with no default fallback material, so
+they cannot be had this way and are left out.
 
 The item database is not touched by this pick. A pick is refused if the item is no map
 effect, if the game lacks either material, or if the slot is picked twice.
 
-In a match, Aghanim's Labyrinth's was seen to draw the fog as a checkered pattern until the
-video settings change. Its fog needs two pictures (`fow_nebula`, `fow_starfield`) that the map does
-not load at its start, since it loads what the game's own material needs. The catalogue marks
-that effect (`Checkered`, 3.11) and the app says so on its tile. The others are not known to
-have such a fault. Whether the game's own material and an event's are alike enough for one to
-stand in for the other is still **(to confirm in game)**.
+The 10th Anniversary Shader Effect (29301, `deferred_post_process_outlines.vmat_c`) ships with a
+Valve bug: at `S_SHADER_QUALITY = 1` (Medium and High settings), its pixel shaders sample
+`g_tFogModulationTexture` in every Fog of War combo, yet Valve compiled its `.vmat_c` with empty
+`RERL` and `m_textureParams` lists, making `materialsystem2.dll` bind the 32 by 32 magenta and
+black missing-texture checkerboard into Fog of War. When packing `29301`,
+`map_effect::patch_outlines_fog_texture` checks that Valve's stock fog modulation texture
+(`materials/models/effects/mist_00_color_psd_e168b78b.vtex`) exists in the archive, injects
+`g_tFogModulationTexture` pointing to it into both `RERL` (with its 64-bit `MurmurHash2B`
+resource id, seed `0xEDABCDEF`) and the KV3 v4 `DATA` block, and rebuilds the compiled resource
+with 16-byte-aligned blocks (`RERL`, `RED2`, `DATA`, `INSG`).
+
+In a match, Aghanim's Labyrinth's (18713, `deferred_post_process_aghanim_bp.vmat_c`) can draw the
+fog as a checkered pattern because of a Valve engine and shader bug, not missing or unpreloaded
+textures (`fow_nebula` and `fow_starfield` both exist and load via `RERL`). Whenever World
+Lighting (`r_deferred_simple_light`) or Specular and Light Blooms (`r_deferred_specular_bloom`) is
+enabled while Shadows, Specular, Additive Light Pass, SSAO, Depth of Field, and High Quality Water
+are off, Dota runs with `S_SHADER_QUALITY = 1` and `bRenderForward = 1` at the same time. In
+forward rendering (`bRenderForward = 1`), `CRenderingPipelineDota` skips binding `GBufferNormalWs`
+and sets `D_RENDER_FORWARD = 1`. Unlike the stock, Diretide 2020, Diretide 2022, and 10th
+Anniversary shaders, `deferred_post_process_aghanim` lacks a `D_RENDER_FORWARD` combo and
+unconditionally samples `GBufferNormalWs` in every Fog of War combo at `S_SHADER_QUALITY = 1`, so
+`materialsystem2.dll` substitutes the procedural 32 by 32 magenta and black checkerboard texture.
+Because `S_SHADER_QUALITY` is a system static combo and `GBufferNormalWs` is an engine-bound
+external texture, a `.vmat_c` file cannot fix it. Turning on Shadows or Specular (or choosing a
+Medium or High preset) disables forward rendering so `GBufferNormalWs` is bound, and Pure Low
+drops `S_SHADER_QUALITY` to `0` where the shader reconstructs normals with `ddx` and `ddy`. The
+catalogue marks `18713` (`Checkered`, 3.11) and the app explains that workaround on its tile. The
+other three map effects (Diretide 2020, Diretide 2022, and patched 10th Anniversary) have no
+missing textures or checkerboard bugs. **(to confirm in game)**
 
 ### 3.21 Which heroes get what is for every hero
 
-The effects of events (3.16) and an emblem (3.19) can go on default items of every hero. A
-player chooses which heroes get them. Left alone, it is the heroes picked for:
+The effects of events (3.16), an emblem, and a walk trail (3.19) can go on default items of every
+hero. A player chooses which heroes get them. Left alone, it is the heroes picked for:
 
 | Choice | Heroes | In `picks.json` |
 |---|---|---|
@@ -1791,7 +2071,7 @@ starts, before a hero is picked, and nothing in a block of `visuals` can say "th
 hero" (3.10). What is chosen shows on whoever plays one of those heroes, on the player's own
 screen.
 
-### 3.22 A persona on the hero's own items (an experiment)
+### 3.22 A persona on the hero's own items
 
 A persona is chosen in the slot `persona_selector`. Its item's `visuals` hold a block of type
 `persona`, `"persona" "1"`, which sends the game over to the persona's own slots
@@ -1815,10 +2095,13 @@ hero's model is (Juggernaut's, in `hero_base`, 3.3):
    which those are) gives its part: what is picked for the persona's slot, or else that slot's
    default item. The part goes on the default item of the hero's slot it stands in for, as
    `head_persona_1` does for `head`, looking like it (3.3). A part whose slot the hero has not
-   (Pudge's `armor_persona_1`) goes in the first slot of the hero's, in the game's order, that the
-   persona has no part for. Non-worn persona slots with a matching hero slot (`shapeshift_persona_N`,
-   `summon_persona_N`, `voice_persona_N`) carry onto the hero's corresponding default slot where
-   not shared across heroes and not separately picked.
+   (Pudge's `armor_persona_1`, or Automaton Persona slots) is routed in two passes: model-bearing
+   parts (`model_player` or active-style `model_player`) are assigned to model-bearing (`mp=True`)
+   free hero defaults first so they place cleanly at Valve's precached paths without unplaced
+   models (fixing Lifestealer `31136`, Tidehunter `31356`, and Sven `36258`), while model-less
+   parts prefer `mp=False` non-ambient defaults. Non-worn persona slots with a matching hero slot
+   (`shapeshift_persona_N`, `summon_persona_N`, `voice_persona_N`) carry onto the hero's
+   corresponding default slot where not shared across heroes and not separately picked.
 4. Every other slot the hero wears things in looks like nothing: its default item keeps its
    own pairs except its looks (3.3), has no model, and in 3.24 its default model file is replaced
    with Valve's empty model (`models/props_nature/prop_null.vmdl`) so adult pieces never clip over
@@ -1852,7 +2135,9 @@ there is one. A world slot has no name before the dot.
 @Axe
 axe.weapon=9040
 axe.head=8910:2
+axe.hero_effect=15:1
 .courier=10003:1+15
+.trail=ethereal_flame:1
 ```
 
 A first line that starts with `@` names the picks. Three picks of one hero with a name make a
@@ -1880,10 +2165,15 @@ game looks for the default's own:
 1. Each rewritten default item of a hero that names a model of its own (`model_player`, and
    `model_player1` to `3` where it has them) names that model again, in the place of the
    picked one. Per-hero `"type" "model"` refit swaps (such as Windranger Arcana refitting
-   `wr_arcana_shoulder_refit_legacy.vmdl` to `wr_arcana_shoulder.vmdl`, or Faceless Void Arcana
-   refitting default bracers/shoulders) are resolved at build time (up to 4 hops), the final
-   refitted model is placed at the default path, and runtime `"type" "model"` `.vmdl` swaps are
-   stripped from rewritten hero default items so the client never asks for unprecached refit paths.
+   `wr_arcana_shoulder_refit_legacy.vmdl` to `wr_arcana_shoulder.vmdl`, Faceless Void Arcana
+   refitting default bracers/shoulders, or Tidehunter Arcana `37143` refitting or hiding `mp=False`
+   head models with `prop_null.vmdl`) are resolved at build time (up to 4 hops) on both `mp=True`
+   and `mp=False`/shared rewritten defaults, placing the final refitted model at the default path
+   when possible or splicing it directly into `mp=False` defaults before stripping runtime
+   `"type" "model"` `.vmdl` swaps so the client never asks for unprecached refit paths.
+   `shared_and_dead_defaults` filters shared-model detection through `HeroFiles::has_slot` so
+   retired dead hero slots (such as Troll Warlord's retired `374`, `379`, and `380`) never block
+   live default slots (fixing all 7 Troll Warlord weapons on live `weapon` default `373`).
 2. The picked model's compiled file goes in the package under the default model's name:
    `models/heroes/dragon_knight/weapon.vmdl_c` holds the bytes of the picked sword's
    `.vmdl_c`. A compiled model names its materials and the rest by their full paths (2.13), so
@@ -1899,20 +2189,46 @@ game looks for the default's own:
    unprecached `additional_wearable` blocks that have no vanilla slot are stripped so they cannot
    spawn a red `ERROR`.
 4. Everything else of the rewrite stays: the picked item's effects, name, icon, portrait and
-   the skin of a style (3.4). The model of a style is the one that is put in place: 3.4 works
-   in the first style too where it names a model of its own (146 items on build 6975, 11 of
-   them another model than the item's), since the game would otherwise load it by its name.
+   the skin of a style (3.4). For `auto_style_rule` items, unplaced `styles.*.model_player` `.vmdl`
+   overrides are stripped so runtime state changes never load unprecached models.
+5. `"skip_model_combine" "1"` is set on every rewritten default item, every cleared `Plan::bare`
+   persona slot, every untouched refitted default, and every item (untouched defaults and all
+   non-default Valve wearables) of any hero whose base body, growth variant, or form `.vmdl_c` is
+   overwritten or that has an active persona. This stops Source 2's `CModelCombiner` /
+   `CFeModelCombiner` from crashing when combining other players' real cosmetics or bare default
+   slots against our overwritten body in a 10-player public match.
+
+After placement finishes, dead `particles/reftononexistentsystem/` particle blocks and non-vanilla
+missing-modifier `.vpcf` particle swaps are stripped during reconciliation, and stand-in files
+(`moved_files`, 2.13) are checked against the finalized post-placement item blocks so dead
+stripped `"type" "model"` refits are never packed.
+
+**Preloading unplaced hero models (`bodies::build_preload_vpcf`).** Online, when a rewritten
+default item still names an unprecached cosmetic `.vmdl` (for example on an `mp=False` hero slot
+such as Earthshaker's head or Morphling's neck, or Night Stalker's `model_player1`), `client.dll`
+`C_EconWearable::UpdateModel` calls non-blocking `FindResourceByName` and can insert a poisoned
+`error.vmdl` stub (`m_nFlags = 0x2`, status `NOT_RESIDENT`), causing `StartModelCombine` to skip
+JIT loading and render red `ERROR` (especially under `dota_combine_models 0` or when Versus
+preview is skipped). For every hero with remaining unplaced cosmetic `.vmdl` paths (excluding
+`prop_null.vmdl` and vanilla models), `Prepared::place_models_and_bodies` attaches a synthetic
+`particle_create` modifier naming `particles/dme_preload/<short>.vpcf` onto the hero's earliest
+always-worn carrier default item (`select_preload_carrier`), excludes `particles/dme_preload/`
+from `referenced_files` and `Change::files`, and `Engine` packs a synthesized zero-emit `.vpcf_c`
+(`bodies::build_preload_vpcf`: 16-byte-aligned `RERL` + `vpcf66` KV3 v5 `DATA` with
+`m_nMaxParticles = 0`, zero emitters, and a disabled `C_OP_RenderModels` holding strong `m_ModelList`
+handles). When `particles.dll` loads that system via `BlockingLoadResourceByName` and
+`LoadManifest`, every listed `.vmdl_c` is loaded synchronously from VPK and stays `RESIDENT`,
+healing even previously poisoned stubs.
 
 The result is read back: it has as many items and sets, and each default item names its own
 model where one was put.
 
 Left as 3.3 has it:
 
-- a default item without a model of its own: the picked model stays named. On build 6975 that
-  is 57 hero slots (Lion's head, Earthshaker's head, Morphling's...) whose look is part of the
-  hero's body; what is picked for them is not known to show online;
-- a model that more than one default item names, or one item under two keys (Troll Warlord's
-  four default weapons share one), since a file put there would show on each of them;
+- a default item without a model of its own: the picked (or refitted) model stays named and is
+  synchronously preloaded via `particles/dme_preload/<short>.vpcf`;
+- a model that more than one live default item names, or one live item under two keys, since a
+  file put there would show on each of them (retired dead slots excluded via `HeroFiles::has_slot`);
 - a model the game does not have, which stays named and does not show, as before;
 - world slots (handled by 3.26 for wards and couriers), and the models a style switches to by
   itself (2.6).
@@ -1938,20 +2254,40 @@ So the game is given the sound the server asks for, made like the item's. After 
 1. The swaps are those that the default items of heroes have in the rewritten item database and
    did not have in Valve's, each once, in the order of the items. Of a block marked for a style,
    only those for the first count, the style the game shows a default item in (3.4). Blocks for
-   ability effects count wherever they ride (3.14).
-2. A swap is made if both the event it swaps from and the event it swaps to live in the same
+   ability effects count wherever they ride (3.14). On top of those, `sounds::companion_edits`
+   adds companion swaps and extra sound layers (`sounds::Layer`) for cosmetic sounds that Valve
+   triggers from C++ server modifiers or omitted from `items_game.txt`, so they play consistently
+   in both Demo and online matches: Queen of Pain's Eminence of Ristul (`12930`:
+   `SonicWave.ArcanaLayer` layered onto `SonicWave`), Axe's Fists of Axe Unleashed (`12964`:
+   `JungleWeapon.Dunk` layered onto `Culling_Blade_Success` when worn or in `ability_effects_4`,
+   unless another item overrides `ability_effects_4`), Monkey King's Staff of Gun-Yu
+   (`Strike.Impact.EndPos` to `Strike.Impact.EndPos.Immortal`), and Magnus's Shock of the Anvil
+   (`ShockWave.Cast` to `ShockWave.Cast.Anvil`). Queen of Pain's close-range `ArcanaAttack` and
+   Razor's close-range `Attack.Melee` are NOT globally swapped onto `Attack` (which would play
+   close-range sounds during long-range attacks); in Demo they fire natively through preserved
+   `buff_modifier`, and online `Attack` matches the ranged attack animations. Explicit swaps from
+   `items_game.txt` always take precedence over companion swaps.
+2. A swap or layer is made if both its target event and its item event live in the same
    hero's file of sound events (`game_sounds_heroes/`). Cross-hero swaps are left alone because the
    target file lacks the other hero's `RERL` `.vsnd` dependencies. Events elsewhere are shared by
    every hero, such as Blink Dagger's and the teleport's: making one of them like an item's would
    give every hero that sound, and they are left alone (8 swaps of 4 items on build 6975, among
    them Zeus's and Earthshaker's arcanas for Blink Dagger and Tinker's Mecha Boots for the
    teleport). So are two of Disruptor's, whose event no file has.
-3. The event swapped from becomes a copy of the event swapped to, as the game has it. Where two
-   swaps are of the same event, the first is made. A swap whose event plays the hero's own event
-   along with it, through another event or not, is left alone, as the copy would play itself;
-   none does on build 6975 (Lifestealer's Dark Maw Inhibitor names its event only to count how
-   often it plays, and that is not playing it).
-4. Each hero's file with a swap in it goes in the package under its own path, with the same
+3. For a swap, the event swapped from becomes a copy of the event swapped to, as the game has it.
+   Where two swaps are of the same event, the first is made. For a layer, `add_sound_layer`
+   writes the item's event into the first free `soundevent_layer2` to `soundevent_layer4` slot of
+   a `dota_update_default` or `dota_src1_3d` event alongside `soundevent_layerN_on` as KV3
+   `DOUBLE_ONE` (kind `18`, matching Valve's `.vsndevts_c` files), and `dedupe_layered_event`
+   adds `soundevent_block` deduplication (`block_duration: 0.25`, `block_distance: DOUBLE_ZERO`,
+   plus `block_multiple_instances: DOUBLE_ONE` and `block_match_entity: DOUBLE_ZERO` on
+   `dota_src1_3d`) onto the layered event itself so Demo never double-plays when local `server.dll`
+   also fires it alongside our layer. Any swap or layer whose item event plays the hero's own event
+   along with it, through another event or through multi-hop chains formed by earlier accepted
+   edits (`plays_after_edits`), is left alone, as the result would play itself; none does on build
+   6975 (Lifestealer's Dark Maw Inhibitor names its event only to count how often it plays, and
+   that is not playing it).
+4. Each hero's file with a swap or layer in it goes in the package under its own path, with the same
    blocks before `DATA` and its events written again uncompressed (2.14, compression `0`, `nums[1]`
    `0`, packed sizes `0`, `TOTAL_PACKED == TOTAL`), matching Valve's own uncompressed sound event
    files. (0.4.0 to 0.5.0 wrote them as a single LZ4 block of literals with packed sizes larger
@@ -1982,32 +2318,77 @@ four kinds of blocks in `visuals`:
 - `entity_model` or `entity_clientside_model` whose `asset` is a hero summon/unit (`npc_dota_phoenix_sun`,
   `npc_dota_warlock_golem`, `npc_dota_visage_familiar`, `npc_dota_shadow_shaman_ward`, etc.) or
   world ward/creep/structure/Roshan (`npc_dota_observer_wards`, `npc_dota_sentry_wards`,
-  `radiant_creeps`, etc.), resolved to its precached default model via `scripts/npc/npc_units.txt`
-  (`UnitFiles`).
+  `radiant_creeps`, `dota_goodguys_tower4_top`, etc.), resolved to its precached default model via
+  `scripts/npc/npc_units.txt` (`UnitFiles` and `bodies::resolve_target`'s `lookup_unit_model`
+  fallback, normalizing `dota_*` to `npc_dota_*`, `_top`/`_mid`/`_bot` lane suffixes, and tiered
+  unit names so all Tier-4 tower blocks resolve and place).
 - `courier` and `courier_flying` on the world courier default item, placed at Valve's default
   courier paths (`models/props_gameplay/donkey*.vmdl`).
 
-After the rewrite and 3.24, `bodies::place_all` places each picked model at the server-precached
-default path (`models/heroes/`, `particles/models/heroes/`, or `models/props_gameplay/` /
-`models/creeps/` / `models/props_structures/` for world units) AND rewrites the block's
-`"modifier"` inside `items_game.txt` back to that default path so the client never asks for an
-unprecached `.vmdl`. If multiple blocks share the same default target (such as distinct observer and
-sentry ward models targeting `default_ward.vmdl`), later blocks still rewrite their `"modifier"` to
-that placed path; any non-vanilla `.vmdl` swap block that cannot be placed at a precached path (and
-non-vanilla world `additional_wearable`/`model` blocks) is stripped rather than left dangling. Swaps
-are left out where the target is outside those folders, where the model is swapped for itself, or
-where the game lacks the item's model.
+After the rewrite and 3.24, `bodies::place_all` (and `Prepared::place_models_and_bodies`) places
+each picked model at the server-precached default path (`models/heroes/`, `particles/models/heroes/`,
+or `models/props_gameplay/` / `models/creeps/` / `models/props_structures/` for world units) AND
+rewrites the block's `"modifier"` inside `items_game.txt` back to that default path so the client
+never asks for an unprecached `.vmdl`. Non-persona `hero_base` edits (such as Windranger Arcana
+`13806`) run before worn slots (such as Windranger Zinogre Mail `33641`), and `upgrade_placed_body`
+allows a worn slot's `.vmdl`-targeted `entity_model` (`wr_arcana_base.vmdl` to
+`wr_arcana_zinogre_mail.vmdl`) to upgrade that placed body cleanly without non-Arcana Zinogre
+hijacking the Arcana body; `persona_selector` / `persona_base` edits stay after worn slots so
+persona wearables like Anti-Mage Kirin (`35833`, `35843`) keep priority over the default persona
+body. For Rubick (`12451`), `bodies` restricts placement to `npc_dota_hero_rubick` /
+`models/heroes/rubick/` and strips all 18 cross-hero Spell Steal summon/transform swaps so other
+heroes' summons are never hijacked globally. Rewritten `entity_clientside_model` blocks also strip
+`"replace_animations"` so Source 2 does not remap animations from the overwritten model onto itself.
+If multiple blocks share the same default target (such as distinct observer and sentry ward models
+targeting `default_ward.vmdl`), later blocks still rewrite their `"modifier"` to that placed path;
+empty `modifier` strings are never treated as model paths, and any non-vanilla `.vmdl` swap block
+that cannot be placed at a precached path (including empty-modifier `.vmdl` assets and non-vanilla
+world `additional_wearable`/`model` blocks) is stripped rather than left dangling. Once all model
+and body placements are known, a second pass (`bodies::build_by_source` + `rewrite_asset_refs`)
+rewrites `bodygroup_visibility` and `default_idle_expression` `.vmdl` `asset` fields across edited
+defaults, untouched default/base items, AND non-default Valve wearables of body-swapped heroes
+(handling out-of-order wearable slots that precede `hero_base` or `persona_selector`, and leaving
+`.vcd` entries untouched). Swaps are left out where the target is outside those folders, where the
+model is swapped for itself, or where the game lacks the item's model.
+
+**Baking hero bodygroups and hero-body skins (`bodies::patch_vmdl_data`).** In online matches,
+`skip_model_combine "1"` (and `dota_combine_models 0`) bypasses `bodygroup_visibility` on networked
+heroes, and `"type" "model_skin"` lives behind `IsClientCreated()` in `client.dll` so Valve's
+server always networks `m_nSkin = 0` on the hero body. `Prepared::place_models_and_bodies` collects
+active hero-body `bodygroup_visibility` choices (`Prepared::bodygroups`, across both untouched and
+edited live non-bare defaults) and active non-zero `"type" "model_skin"` overrides
+(`Prepared::hero_skins`, respecting baked styles and ignoring `auto_style_rule` style > 0, asset,
+or criteria-gated blocks). Before cycle breaking, `Engine` runs `bodies::patch_vmdl_data` on each
+affected hero's body `.vmdl_c` (patching in-place in `placed_files` for swapped bodies, or reading
+and patching Valve's vanilla hero body from the archive for unswapped heroes like Techies Palico
+`34341`, Pudge `7756`, Lina `4794`, Legion Commander `5810`, Monkey King `9050`, and Diretide
+Shimmers):
+
+- For bodygroups, `patch_vmdl_data` parses ModelDoc `<group>_@<choice>_#&<label>` entries in
+  `m_meshGroups` (with bare exact-name fallback), clears all choices for `<group>`, and sets
+  `<choice>`'s bit on `m_nDefaultMeshGroupMask` (`UINT64`).
+- For hero-body skins (`target_skin > 0`), `patch_vmdl_data` copies
+  `m_materialGroups[target_skin].m_materials` onto `m_materialGroups[0].m_materials` (keeping
+  `m_name`, `TypedMarked` array encoding, and `m_materialGroups[target_skin]` intact so Demo and
+  Loadout stay consistent) and rewrites matching `.vmat` draw-call paths inside every embedded
+  `MDAT` block via `kv3::replace_strings` and `resource::replace_blocks_by_index`.
 
 Some cosmetic body/unit models (9 of 11 Tiny sets, 2021 and Crownfall lane creeps, Greeviled
 Roshan, and one Techies remote mine) inherit animations from the vanilla default `.vmdl` via
 `m_refAnimIncludeModels` (`RERL` + KV3 `DATA`). Placing such a model directly over the vanilla
 default creates a self-reference cycle in Source 2 and freezes the hero or unit's animations (or
-stalls the loader). Before packing, `bodies::break_reference_cycles` scans every placed `.vmdl_c`'s
-`RERL` against all placed targets (catching both direct and indirect cycles such as flagbearer ->
-melee creep), copies Valve's original vanilla target into the package under a same-byte-length
-alias path (`models/dme_hr/...`, `models/dme_cr/...`, etc.), and rewrites both the `RERL` entry
-(string + 64-bit `MurmurHash2B` resource ID with seed `0xEDABCDEF`) and the KV3 `DATA` string
-table (v2–v5, written uncompressed) to point at that alias.
+stalls the loader); likewise, in a 10-player public match, another player wearing a stock cosmetic
+that inherits from that vanilla default would inherit from our overwritten model instead (even if
+our own picked cosmetic has no self-references, such as Tiny's *Majesty of the Colossus*). Before
+packing, `bodies::break_reference_cycles_in_archive` scans every placed `.vmdl_c` AND scans scoped
+sibling/cosmetic directories in the game archive via 4 KB `RERL` prefix reads against all placed
+targets (catching direct cycles, indirect multi-hop cycles such as flagbearer -> melee creep, and
+cross-player reverse-references on other Tiny sets, 2021/Crownfall lane creeps, Greeviled Roshan,
+Alchemist's `crazy_experiment_back`, and Techies' `techies_mad_tex_arms`), copies Valve's original
+vanilla target into the package under a same-byte-length alias path (`models/dme_hr/...`,
+`models/dme_cr/...`, etc.), and rewrites both the `RERL` entry (string + 64-bit `MurmurHash2B`
+resource ID with seed `0xEDABCDEF`) and the KV3 `DATA` string table (v2 to v5, written uncompressed)
+to point at that alias.
 
 On build 6975, 145 items of heroes swap a body; `dme dev bodies` puts 150 of their 151 swaps in
 place, the one left being a model swapped for itself.
@@ -2016,11 +2397,21 @@ Left out on purpose: the models of a hex (`hex_model`), as the item database nam
 only as `hex` and the game's files do not say which model each hero's hex is, nor whether
 Scythe of Vyse uses it too.
 
-An arcana's body comes with its own animations. The game picks one by what the server says the
-hero does, and an arcana's body may have two that fit where the hero's own has one, so a loop
-such as standing still may start again on the other now and then. ArdysaModsTools' notes say
-so, and that it rebuilds such bodies with Valve's tools to avoid it; that is not done here.
-**(to confirm in a match)**
+An arcana's body comes with its own animations. In online matches, Valve's server picks one-shot
+animations (`ACT_DOTA_ATTACK`, `ACT_DOTA_CAST_ABILITY_*`, `ACT_DOTA_DIE`) on the hero's vanilla
+model, converts the chosen sequence to its 0-based `sequence_variant` index in `ASEQ` order, and
+sends it via `CDOTAUserMsg_TE_UnitAnimation`; `client.dll` `VariantToSeq` ignores activity
+modifiers and plays `cosmetic_seqs[activity][var]`. Where a cosmetic `.vmdl_c`'s earliest slots
+hold melee, injured, dive, or overkill sequences instead of normal ones, `aseq::align_model_for_online`
+(using `resource::replace_block` and standalone KV3 v2 to v5 uncompressed `ASEQ` encoding)
+permutes only the target activity's slots inside `m_localS1SeqDescArray` while leaving
+`m_localSequenceNameArray`, `RERL`, `ANIM`, and every `m_activityArray` modifier intact (so Demo
+`SelectWeightedSequence` keeps working identically): Razor Arcana (`23095`), Dragon Knight Persona
+(`18113`), Crystal Maiden Arcana (`7385`), Phantom Assassin Arcana (`7247`), Tidehunter Automaton
+(`31356`), Windranger Arcana (`13806`, both `wr_arcana_base.vmdl` and its Zinogre Mail body
+upgrade `wr_arcana_zinogre_mail.vmdl`), Rubick Arcana (`12451`), and Pudge Toy Butcher (`13786`).
+`dme dev aseq` round-trips every hero/item `ASEQ` block in the game archive and verifies all 9
+alignments. **(to confirm in a match)**
 
 ### 3.27 The picks put back in after a Dota update
 
@@ -2031,7 +2422,8 @@ is half undone, or that is not set up to load the package while `state.json` has
 for another build than the one in `steam.inf`. A game whose files Steam verified is of the
 build the picks were put in for, and is not taken for one: the player wanted normal Dota.
 
-Found so, the app puts the picks back in by itself (`Engine::mend`, `Job::Mend`), as soon as
+Found so, the app puts the picks back in by itself (`Engine::mend`, `Job::Mend`), when
+`settings.auto_mend` is on (true by default, toggleable under Settings, Updates) and as soon as
 all of this holds:
 
 - Dota is not running, and Steam is done with Dota's files (3.12). Both are looked at again by
@@ -2055,7 +2447,7 @@ Where the new build's files cannot be read, the game is put back to normal as in
 
 Until then the bar says what is going on: while Steam is busy, "Steam is updating Dota. Your
 picks go back in once it is done.", the badge "Dota updating", and Play waits; once it is done,
-that the picks go back in in a moment. A player who started Dota from Steam before the app could
+that the picks will be back in a moment. A player who started Dota from Steam before the app could
 put them back plays without them, half undone or not: nothing is written while Dota runs, the
 bar says to close it if it cannot find a match, and the app puts the picks back in once it is
 closed, so that the next start, from Steam or with Play, has them. The app has to be open for
@@ -2085,8 +2477,9 @@ lost or made up, and every place with another number of forms than the language 
 
 The engine knows nothing of the window. It says what happened in kinds, which
 `lang/words.rs` turns into words: an error as `Error::plain_kind` (a file another program
-holds, a full disk, Dota running, Dota not found, Steam not found, a game file changed by
-something else, missing models; anything else as the engine says it, in English), what going
+holds, a full disk, Dota running, Steam updating Dota, Dota not found, a folder that is not Dota,
+Steam not found, Dota could not be started, a game file changed by something else, missing models;
+anything else as the engine says it, in English), what going
 back to normal left as it was (`engine::Note`), why a text is not a share code, roles, ranks,
 attributes, and the words the catalog puts around the game's names (`catalog::Words`: "Persona
 Weapon", "Blade Fury effects", "Level 2", "No emblem").
@@ -2245,7 +2638,7 @@ file alike.
 
 ```
 dme dev update-key release.key
-dme dev release Dota2ModEnjoyer.exe --url https://... [--key release.key] [--notes "..."] [--version 0.2.0] [--out update.json] [--trial]
+dme dev release Dota2ModEnjoyer.exe --url https://... [--key release.key] [--notes "..." | --notes-file FILE] [--version 0.2.0] [--out update.json] [--trial]
 ```
 
 `update-key` makes a key. It writes the secret half to a file, which stays with whoever makes
@@ -2273,6 +2666,17 @@ Every release says what is new in it, in `CHANGELOG.md`: a heading with the vers
 understands. The app shows them after an update (4.2), and the release's page on GitHub lists
 them. A test fails while the version in `Cargo.toml` is newer than the newest one the file
 tells of, and `publish\release.ps1` stops on a version the file says nothing of.
+
+**Windows executable metadata, manifest and icon (`crates/winres.rs`, `publish/make_icons.py`).**
+On Windows GNU targets (`x86_64-pc-windows-gnu`), both binaries embed version info (`VERSIONINFO`),
+modern PE linker flags (`--tsaware`, OS and subsystem version `6.0`, and image version from
+`CARGO_PKG_VERSION`), and a single `RT_MANIFEST` resource (`asInvoker`, Windows 7 through 11
+`supportedOS` GUIDs, `longPathAware`, plus `PerMonitorV2` DPI awareness for the GUI app). To
+prevent a duplicate manifest clash with MinGW's built-in `default-manifest.o`, `crates/winres.rs`
+writes an empty 20-byte COFF `default-manifest.o` stub into `OUT_DIR` and passes `-B<OUT_DIR>` to
+the linker so only our manifest is linked. `publish/make_icons.py` generates `assets/icon.ico`
+with nine uncompressed 32-bit BGRA BMP/DIB frames (16, 20, 24, 32, 40, 48, 64, 128 and 256 px)
+and 1-bit AND masks rather than PNG-compressed ICO frames.
 
 ### 4.5 Trying it
 
@@ -2452,6 +2856,12 @@ from `lanes` in the pair the rank is in:
 Only heroes that are played in the role, as above, and that have lanes in it are listed. A
 whole draft is weighed by the whole match in both.
 
+For a single hero shown on the Builds page alongside an active draft (6.3),
+`Numbers::hero_matchup` returns a `draft::HeroMatchup` in O(enemies + lane) time: the hero's
+role `win_rate`, combined `vs_enemies` score and sorted `enemy_reasons` from `pairs.against`,
+plus optional `lane_points` and sorted `lane_reasons` from `lanes` weighted by
+`Role::lane_weight` and `PARTNER_WEIGHT` whenever a lane partner or lane opponent is seated.
+
 ### 5.3 The page
 
 The page has two lists to choose from, "My rank" and "My role", which are kept in
@@ -2499,7 +2909,12 @@ right end of the line of the two lists, over the teams. A bar is shared by the t
 their chances, with each team's percent on its part, and a few words stand before it where
 there is room. Two drafts within one percent of each other are called even. Under the teams
 is a large button, "Go to build", which names the player's own hero and opens its build
-(6.3). With no role chosen no hero is the player's own: the button cannot be pressed, and
+(6.3). Any drafted seat or suggestion row also offers a one-click jump straight to that hero's
+build in its role (including from either side of the draft). The page keeps an undo history
+(`Undo` button and `Ctrl+Z`), lets a player move a drafted hero to the other team from a seat's
+context menu, marks heroes from the player's Hero Pool with a star badge on suggestions, and
+shows structured enemy, ally and trend tooltips on hover. With no role chosen no hero is the
+player's own: the button cannot be pressed, and
 the words beside it say to choose "My role". The list says whose
 numbers it shows, of which patch and how old they are, and those words open stratz.com.
 
@@ -2508,7 +2923,9 @@ numbers it shows, of which patch and how old they are, and those words open stra
 Nothing is fetched before the Draft page is opened. The app then fetches the file the way it
 fetches updates (4.3), from an `https` address, and takes no more than 4 MB. It keeps the file
 as `draft.json` beside its settings and reads it from there at the next start. A kept file
-that is less than a day old is not fetched again, and the app looks once in a run.
+that is less than a day old is not fetched again; in a long-running session the app checks again
+once 24 hours have passed, and a refresh button (`↻`) beside the STRATZ and OpenDota credit
+fetches fresh numbers right away.
 
 A file that does not come, or that is not of the shape above, changes nothing. The numbers
 that are kept stay in use. Where there are none, the page says that they could not be fetched
@@ -2606,27 +3023,30 @@ message says what was copied and that it is pasted in Dota's chat with Ctrl+V.
 A switch beside "My rank" and "My role" chooses between **All Pick** and **Captain's Mode**
 (`draft_mode` in `settings.json`, All Pick by default).
 
-- **Popular first-phase supports (All Pick):** In All Pick, while the list is for a soft or hard
-  support in Team composition or Lane winning and no enemy hero has been picked yet (and no
-  teammate for synergy), the list ranks heroes by their pick count in that rank and role
-  (`Numbers::suggest_popular`), showing each hero's pick rate in percent and win rate in the
-  line under its name. Once a hero is picked on the other team, or for core roles, normal win
-  and counter scoring takes over.
-- **Captain's Mode (patch 7.40+ 24-step order):** Shows a "First pick: Us / Enemy" toggle,
-  groups each team's five pick slots as `1-3-1`, and adds a 7-slot ban row under each team
-  grouped `3-2-2` for first pick and `4-1-2` for second pick, following the live patch 7.40–7.42
-  24-step order (`CAPTAINS_STEPS` in `draft.rs`):
-  1. First ban phase (7): 1st, 1st, 2nd, 2nd, 1st, 2nd, 2nd.
-  2. First pick phase (2): 1st, 2nd.
-  3. Second ban phase (3): 1st, 1st, 2nd.
-  4. Second pick phase (6): 2nd, 1st, 1st, 2nd, 2nd, 1st.
-  5. Third ban phase (4): 1st, 2nd, 1st, 2nd.
-  6. Third pick phase (2): 1st, 2nd.
-  A banner above the list names the current step ("Ban 1 of 7 — Your team", "Pick 2 of 5 — Enemy"),
-  and filling any slot auto-advances to the next free step. During ban steps, the list shows
-  context-aware ban recommendations (`Numbers::to_ban_in_draft`) that weigh each hero's rank
-  strength, how hard it counters already-picked heroes on the banning team (or the hero pool
-  before picks exist), and how well it pairs with already-picked heroes on the opposing team.
+In All Pick, while the list is for a soft or hard support in Team composition or Lane winning and
+no enemy hero has been picked yet (and no teammate for synergy), the list ranks heroes by their
+pick count in that rank and role (`Numbers::suggest_popular`), showing each hero's pick rate in
+percent and win rate in the line under its name. Once a hero is picked on the other team, or for
+core roles, normal win and counter scoring takes over.
+
+Captain's Mode uses the patch 7.40+ 24-step order (`CAPTAINS_STEPS` in `draft.rs`). It shows a
+"First pick: Us / Enemy" toggle, groups each team's five pick slots as `1-3-1`, and adds a 7-slot
+ban row under each team grouped `3-2-2` for first pick and `4-1-2` for second pick, following the
+live patch 7.40 to 7.42 order:
+
+1. First ban phase (7): 1st, 1st, 2nd, 2nd, 1st, 2nd, 2nd.
+2. First pick phase (2): 1st, 2nd.
+3. Second ban phase (3): 1st, 1st, 2nd.
+4. Second pick phase (6): 2nd, 1st, 1st, 2nd, 2nd, 1st.
+5. Third ban phase (4): 1st, 2nd, 1st, 2nd.
+6. Third pick phase (2): 1st, 2nd.
+
+A banner above the list names the current step in the form `"Step {step} of 24 · {phase} · Your ban"`
+(such as `"Step 1 of 24 · 1st ban phase · Your ban"` or `"Step 9 of 24 · 1st pick phase · Enemy pick"`),
+and filling any slot auto-advances to the next free step. During ban steps, the list shows
+context-aware ban recommendations (`Numbers::to_ban_in_draft`) that weigh each hero's rank
+strength, how hard it counters already-picked heroes on the banning team (or the hero pool
+before picks exist), and how well it pairs with already-picked heroes on the opposing team.
 
 ## 6. The build helper
 
@@ -2790,11 +3210,19 @@ no talents of those two and has no single matches of them, so their builds have 
 skill points, and the talents line says "the numbers do not count them" and shows no shares
 in the place of 0 of 100.
 
-Which hero it is comes about in three ways. "Go to build" on the Draft page, which shows once
-all ten places have a hero, opens the build of the player's own hero in the role the player
-plays. That hero is the one in the place of the player's team with the player's role (5.3),
-so the button waits for a role to be chosen. Opening the page while no hero is chosen shows
-that same hero, if there is one. And typing a hero's name on the page finds any hero.
+Which hero it is comes about in four ways. Any seat or suggestion on the Draft page jumps
+straight to that hero's build in its role, and "Go to build" opens the build of the player's own
+hero once all ten places have a hero. Opening the page while no hero is chosen shows the player's
+drafted hero if there is one, or quick-pick chips from the current draft and the player's Hero
+Pool. Typing a hero's name on the page finds any hero. Above the build, one-click role pills let
+the player switch among the hero's played roles, a compact Draft and lane matchup bar powered by
+`Numbers::hero_matchup` (5.2) summarizes `vs Draft` and lane matchups with a quick `Draft` button
+to return, a `Copy build` button copies a plain-text summary of the build, and the `Default Guide`
+toggle shows whether the active rank's in-game shop builds are synced in Dota or waiting on Play.
+When the chosen role lacks a skill order of its own, `Builds::order_or_fallback` falls back to the
+hero's most-sampled role order in that rank (or overall) and labels the fallback role on the
+Skills line. Item tooltips also include the game's `ItemCost` gold price (with stack totals for
+repeated starting items), and Draft-counter items highlight their `Good vs` enemy summary clearly.
 
 The build is on one screen, in five lines, each with its name at the left edge.
 
@@ -2857,7 +3285,7 @@ from, and `builds.json` is fetched from beside it.
 
 What pros take of neutral items is in `builds.json` too, under a key of its own, `neutrals`.
 The file stays of format 2: the apps of 0.4.3 and before pass over a key they do not know, as
-the shape of the file that they read (`File` in `builds.rs`) does not refuse one. The app of
+the shape of the file that they read (`File` in `builds/mod.rs`) does not refuse one. The app of
 this version reads the part apart from the rest, and where it is not of the shape below, reads
 the file without it.
 
@@ -2912,6 +3340,25 @@ minute from `neutral_item_history` timestamps), so Tier 1 shows the real pro cra
 example around minute 9) instead of the game file's `0 min` when present; older files without
 `"minutes"` fall back to `neutral_items.txt`'s `start_time`.
 
+What the app shows of it goes by the game's own file of neutral items,
+`scripts/npc/neutral_items.txt`: its tiers (`neutral_tiers`), the minute each opens
+(`start_time`), its trinkets (under `item_pools`, in pools of three) and its enhancements
+(under `enhancements`, by the hero's attribute and for every hero). Of what pros took, only
+what the game has in that tier is shown: what a patch took out of a tier or moved to another
+is left out, and a tier with nothing left is not shown. Where the game's file cannot be read,
+nothing is. The names and pictures are those of items (6.2). The game has the names of some
+hundreds of items, the neutral items among them, under the name with `:n` after it, as
+`DOTA_Tooltip_Ability_item_pogo_stick:n`, "Tumbler's Toy": the app looks there too.
+
+On the page, the line "Neutral items" is between the other items and the skills. Under its
+name, how many pros and the patch, and "in any role" where the pros are of every role. For each
+tier, "Tier 2" and the minute it opens, then the trinkets most taken and the enhancement most
+taken, each with how many of 100 of those who got as far took it. Resting the pointer on them
+says how many pros, in which role and patch. Where the tiers do not fit, the pictures are
+smaller (6.3). A hero that too few pros played has no such line, and the page is as before.
+The page's foot names the pro matches they are from. `dme dev builds` says what of them the
+game has no name or picture for, and what is not in the tier the game has it in.
+
 For heroes whose skill orders or talents STRATZ does not report (such as Kez and Largo), the
 maker asks OpenDota's Explorer SQL (`pro_skills_and_talents`, last 90 days of pro matches using
 `ability_upgrades_arr` mapped via `constants/ability_ids`) to fill missing `orders` and
@@ -2937,23 +3384,4 @@ inside `game\mod_enjoyer\pak01_dir.vpk` so Source 2's `Game mod_enjoyer` search 
 the game's default guides. Shop builds work alongside cosmetic picks or on their own (with 0
 cosmetic picks, `items_game.txt` is left untouched). Turning the option off removes
 `game\mod_enjoyer\itembuilds\` on the next Play, and "Back to normal Dota" turns the option off
-and removes `game\mod_enjoyer` completely. **(to confirm in a bot match)**
-
-What the app shows of it goes by the game's own file of neutral items,
-`scripts/npc/neutral_items.txt`: its tiers (`neutral_tiers`), the minute each opens
-(`start_time`), its trinkets (under `item_pools`, in pools of three) and its enhancements
-(under `enhancements`, by the hero's attribute and for every hero). Of what pros took, only
-what the game has in that tier is shown: what a patch took out of a tier or moved to another
-is left out, and a tier with nothing left is not shown. Where the game's file cannot be read,
-nothing is. The names and pictures are those of items (6.2). The game has the names of some
-hundreds of items, the neutral items among them, under the name with `:n` after it, as
-`DOTA_Tooltip_Ability_item_pogo_stick:n`, "Tumbler's Toy": the app looks there too.
-
-On the page, the line "Neutral items" is between the other items and the skills. Under its
-name, how many pros and the patch, and "in any role" where the pros are of every role. For each
-tier, "Tier 2" and the minute it opens, then the trinkets most taken and the enhancement most
-taken, each with how many of 100 of those who got as far took it. Resting the pointer on them
-says how many pros, in which role and patch. Where the tiers do not fit, the pictures are
-smaller (6.3). A hero that too few pros played has no such line, and the page is as before.
-The page's foot names the pro matches they are from. `dme dev builds` says what of them the
-game has no name or picture for, and what is not in the tier the game has it in.
+and removes `game\mod_enjoyer` completely.

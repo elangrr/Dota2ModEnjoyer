@@ -35,6 +35,9 @@ pub fn since(before: &str, now: &str) -> Vec<Version> {
 }
 
 fn since_in(text: &str, before: &str, now: &str) -> Vec<Version> {
+    if update::is_version(before) && (before == now || !update::is_newer(now, before)) {
+        return Vec::new();
+    }
     let same = |one: &str, other: &str| !update::is_newer(one, other) && !update::is_newer(other, one);
     let wanted = |number: &str| match update::is_version(before) {
         true => update::is_newer(number, before) && !update::is_newer(number, now),
@@ -90,6 +93,9 @@ The end, which is no change.
         assert!(since_in(SAMPLE, "0.2.4", "0.2.3").is_empty(), "nor in going back to an older one");
         assert_eq!(numbers(&since_in(SAMPLE, "", "0.2.3")), ["0.2.3"]);
         assert!(since_in(SAMPLE, "", "0.2.5").is_empty(), "a version the changelog says nothing of");
+        assert!(since(env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_VERSION")).is_empty());
+        assert!(since_in(SAMPLE, "0.2.3", "0.2.3").is_empty());
+        assert!(since_in(SAMPLE, "0.3.0", "0.2.3").is_empty());
     }
 
     #[test]

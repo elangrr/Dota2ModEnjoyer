@@ -4,23 +4,66 @@ const LONGEST: usize = 6000;
 const PROFILE: &str = "%USERPROFILE%";
 
 pub fn address(title: &str, details: Option<&str>) -> String {
-    let start = format!("{}/issues/new?title={}&body=", support::REPOSITORY, encode(title));
-    let details = details.map(without_the_profile);
+    address_with_context(title, details, None, None)
+}
+
+pub fn address_with_context(title: &str, details: Option<&str>, language: Option<&str>, dota_build: Option<&str>) -> String {
+    address_with_profile(title, details, language, dota_build, std::env::var("USERPROFILE").ok().as_deref())
+}
+
+fn address_with_profile(title: &str, details: Option<&str>, language: Option<&str>, dota_build: Option<&str>, profile: Option<&str>) -> String {
+    let scrub = |text: &str| match profile {
+        Some(profile) => profile_out(text, profile),
+        None => text.to_string(),
+    };
+    let title = scrub(title);
+    let start = format!("{}/issues/new?title={}&body=", support::REPOSITORY, encode(&title));
+    let details = details.map(scrub);
     let mut lines: Vec<&str> = details.as_deref().map(|details| details.lines().collect()).unwrap_or_default();
     loop {
         let cut = details.as_deref().is_some_and(|details| lines.len() < details.lines().count());
-        let address = format!("{start}{}", encode(&body(&lines, cut)));
+        let address = format!("{start}{}", encode(&body(&lines, cut, language, dota_build)));
         if address.len() <= LONGEST || lines.is_empty() {
             return address;
         }
-        lines.truncate(lines.len().saturating_sub(5));
+        if lines.len() > 1 {
+            lines.truncate(lines.len().saturating_sub(5).max(1));
+        } else {
+            let line = lines[0];
+            let (mut lo, mut hi) = (0usize, line.len());
+            let mut best = None;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                let mut boundary = mid;
+                while boundary > lo && !line.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                if boundary == lo {
+                    break;
+                }
+                let candidate = format!("{start}{}", encode(&body(&[&line[..boundary]], true, language, dota_build)));
+                if candidate.len() <= LONGEST {
+                    best = Some(candidate);
+                    lo = boundary;
+                } else {
+                    hi = boundary - 1;
+                }
+            }
+            return best.unwrap_or_else(|| format!("{start}{}", encode(&body(&[], true, language, dota_build))));
+        }
     }
 }
 
-fn body(details: &[&str], cut: bool) -> String {
+fn body(details: &[&str], cut: bool, language: Option<&str>, dota_build: Option<&str>) -> String {
     let mut body = String::from("**What happened?**\nWrite here what you did, and what you saw.\n\n");
     if details.is_empty() {
         body.push_str(&format!("**Version:** {}\n", env!("CARGO_PKG_VERSION")));
+        if let Some(language) = language.filter(|lang| !lang.trim().is_empty()) {
+            body.push_str(&format!("**Language:** {language}\n"));
+        }
+        if let Some(build) = dota_build.filter(|build| !build.trim().is_empty()) {
+            body.push_str(&format!("**Dota build:** {build}\n"));
+        }
     } else {
         body.push_str("**Details from the app**\n```\n");
         body.push_str(&details.join("\n"));
@@ -39,18 +82,30 @@ pub fn without_the_profile(text: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+    Char(char),
+    Sep,
+}
+
 fn profile_out(text: &str, profile: &str) -> String {
     let profile = profile.trim_end_matches(['\\', '/']);
     if profile.len() < 4 {
         return text.to_string();
     }
+    let wanted: Vec<Token> = profile
+        .chars()
+        .flat_map(|ch| match ch {
+            '\\' | '/' => vec![Token::Sep],
+            other => other.to_lowercase().map(Token::Char).collect(),
+        })
+        .collect();
     let mut out = text.to_string();
-    for written in [profile.to_string(), profile.replace('\\', "/")] {
-        let wanted: Vec<char> = written.to_lowercase().chars().collect();
+    for doubled in [true, false] {
         let mut rest = out.as_str();
         let mut changed = String::with_capacity(out.len());
         while let Some(letter) = rest.chars().next() {
-            match starts_with(rest, &wanted) {
+            match starts_with_tokens(rest, &wanted, doubled) {
                 Some(bytes) => {
                     changed.push_str(PROFILE);
                     rest = &rest[bytes..];
@@ -66,21 +121,46 @@ fn profile_out(text: &str, profile: &str) -> String {
     out
 }
 
-fn starts_with(text: &str, wanted: &[char]) -> Option<usize> {
+fn starts_with_tokens(text: &str, wanted: &[Token], doubled_sep: bool) -> Option<usize> {
     let (mut found, mut bytes) = (0, 0);
-    for letter in text.chars() {
-        if found == wanted.len() {
-            break;
-        }
-        for lower in letter.to_lowercase() {
-            if wanted.get(found) != Some(&lower) {
-                return None;
+    while found < wanted.len() {
+        let rest = &text[bytes..];
+        match wanted[found] {
+            Token::Sep => {
+                if doubled_sep {
+                    if rest.starts_with("\\\\") {
+                        bytes += 2;
+                    } else if rest.starts_with('/') {
+                        bytes += 1;
+                    } else {
+                        return None;
+                    }
+                } else if rest.starts_with('\\') || rest.starts_with('/') {
+                    bytes += 1;
+                } else {
+                    return None;
+                }
+                found += 1;
             }
-            found += 1;
+            Token::Char(_) => {
+                let letter = rest.chars().next()?;
+                for lower in letter.to_lowercase() {
+                    if wanted.get(found) != Some(&Token::Char(lower)) {
+                        return None;
+                    }
+                    found += 1;
+                }
+                bytes += letter.len_utf8();
+            }
         }
-        bytes += letter.len_utf8();
     }
-    (found == wanted.len()).then_some(bytes)
+    Some(bytes)
+}
+
+#[cfg(test)]
+fn starts_with(text: &str, wanted: &[char]) -> Option<usize> {
+    let tokens: Vec<Token> = wanted.iter().map(|&ch| Token::Char(ch)).collect();
+    starts_with_tokens(text, &tokens, false)
 }
 
 fn encode(text: &str) -> String {
@@ -162,5 +242,47 @@ mod tests {
         assert_eq!(title_of("Dota 2 is running. Close it and try again."), "Dota 2 is running");
         let long = "a".repeat(200);
         assert_eq!(title_of(&long).chars().count(), 91);
+    }
+
+    #[test]
+    fn debug_doubled_backslashes_mixed_slashes_and_titles_never_leak_the_profile() {
+        let debug_error = format!(
+            "{:?}",
+            dme_core::Error::io(
+                "write",
+                std::path::Path::new(r"D:\People\Анна Smith\AppData\Local\Dota2ModEnjoyer\picks.json"),
+                std::io::Error::from_raw_os_error(5),
+            )
+        );
+        let scrubbed = profile_out(&debug_error, PROFILE_PATH);
+        assert!(scrubbed.contains("%USERPROFILE%"), "{scrubbed}");
+        assert!(!scrubbed.to_lowercase().contains("анна"), "Debug path leaked username: {scrubbed}");
+
+        let mixed = profile_out(r"D:\People/Анна Smith\Downloads and D:/People\Анна Smith/x", PROFILE_PATH);
+        assert_eq!(mixed, r"%USERPROFILE%\Downloads and %USERPROFILE%/x");
+
+        let url = address_with_profile(
+            r"could not write D:\People\Анна Smith\AppData\Local\picks.json: access denied",
+            Some(&debug_error),
+            None,
+            None,
+            Some(PROFILE_PATH),
+        );
+        assert!(url.contains(&encode("%USERPROFILE%")), "{url}");
+        assert!(!url.contains(&encode("Анна")), "title leaked username: {url}");
+        assert!(!url.contains(&encode("Smith")), "title leaked username: {url}");
+
+        let manual = address_with_profile("", None, Some("ru"), Some("7035"), Some(PROFILE_PATH));
+        assert!(manual.contains(&encode("**Language:** ru")));
+        assert!(manual.contains(&encode("**Dota build:** 7035")));
+    }
+
+    #[test]
+    fn a_single_oversized_detail_line_is_cut_at_a_utf8_boundary_instead_of_dropped() {
+        let single_line = "Ошибка_".repeat(800);
+        let url = address_with_profile("Single line failure", Some(&single_line), None, None, None);
+        assert!(url.len() <= LONGEST, "{}", url.len());
+        assert!(url.contains(&encode("Ошибка_")), "prefix of oversized single line is kept");
+        assert!(url.contains(&encode("cut short")), "truncation note is kept");
     }
 }

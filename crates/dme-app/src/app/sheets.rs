@@ -1,8 +1,11 @@
 use dme_core::apply::Pick;
+use dme_core::engine::ModState;
+use dme_core::launch;
 use dme_core::share::{self, LONGEST_NAME};
 use eframe::egui::{self, CornerRadius, RichText};
 
-use super::{App, Banner, ShareCached, ShareState, ShareTaken, Sheet, TITLE, VERSION, primary};
+use super::chrome::primary;
+use super::{App, Banner, ShareCached, ShareState, ShareTaken, Sheet, TITLE, VERSION};
 use crate::lang::{self, T};
 use crate::report;
 use crate::status::Tone;
@@ -15,7 +18,7 @@ const NOTICE: [T; 3] = [T::Notice1, T::Notice2, T::Notice3];
 
 const TOUR: [(T, T); 4] = [(T::Tour1, T::Tour1Text), (T::Tour2, T::Tour2Text), (T::Tour3, T::Tour3Text), (T::Tour4, T::Tour4Text)];
 
-const HELP: [(T, T); 18] = [
+const HELP: [(T, T); 19] = [
     (T::HelpFinding, T::HelpFindingText),
     (T::HelpPresets, T::HelpPresetsText),
     (T::HelpDraft, T::HelpDraftText),
@@ -29,6 +32,7 @@ const HELP: [(T, T); 18] = [
     (T::HelpPartMissing, T::HelpPartMissingText),
     (T::HelpVideo, T::HelpVideoText),
     (T::HelpExperiments, T::HelpExperimentsText),
+    (T::HelpSettings, T::HelpSettingsText),
     (T::HelpAfterUpdate, T::HelpAfterUpdateText),
     (T::HelpVac, T::HelpVacText),
     (T::HelpNotListed, T::HelpNotListedText),
@@ -51,9 +55,9 @@ impl App {
                     self.sheet = Some(Sheet::Support);
                 }
             }
-            Some(Sheet::Settings { mut pool, mut to_pool }) => {
-                if !self.settings_sheet(ctx, &mut pool, &mut to_pool) {
-                    self.sheet = Some(Sheet::Settings { pool, to_pool });
+            Some(Sheet::Settings { mut pool, mut to_pool, mut confirm_reset }) => {
+                if !self.settings_sheet(ctx, &mut pool, &mut to_pool, &mut confirm_reset) {
+                    self.sheet = Some(Sheet::Settings { pool, to_pool, confirm_reset });
                 }
             }
             Some(Sheet::Share(mut state)) => {
@@ -76,7 +80,7 @@ impl App {
         let (_, closed) = modal_sheet(ctx, "help", 540.0, tr!(GoodToKnow), tr!(Close), true, |ui| {
             ui.add_space(8.0);
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 for (heading, answer) in HELP.into_iter().chain(updates) {
                     egui::CollapsingHeader::new(RichText::new(lang::t(heading)).strong()).id_salt(heading).show(ui, |ui| {
                         ui.label(dim(lang::t(answer)));
@@ -94,7 +98,8 @@ impl App {
             ui.add_space(6.0);
         });
         if open_report {
-            self.open_page(&report::address("", None));
+            let build = self.read_at.as_deref().or_else(|| self.game.as_ref().map(|game| game.build.as_str()));
+            self.open_page(&report::address_with_context("", None, Some(lang::current().code), build));
         }
         closed
     }
@@ -106,7 +111,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(dim(tr!(SupportWhy, app = TITLE)));
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 views::settings::heading(ui, tr!(StarIt));
                 ui.label(dim(tr!(StarWhy)).small());
                 ui.add_space(4.0);
@@ -149,22 +154,50 @@ impl App {
         closed
     }
 
-    fn settings_sheet(&mut self, ctx: &egui::Context, pool_state: &mut views::settings::PoolState, to_pool: &mut bool) -> bool {
+    fn settings_sheet(
+        &mut self,
+        ctx: &egui::Context,
+        pool_state: &mut views::settings::PoolState,
+        to_pool: &mut bool,
+        confirm_reset: &mut bool,
+    ) -> bool {
         let looks = self.updater.is_some();
         let mut auto_update = self.settings.auto_update;
+        let before_auto_mend = self.settings.auto_mend;
+        let can_rebuild = !self.pending_load && self.busy.is_none() && self.worker.is_some();
+        let width = (ctx.content_rect().width() - 80.0).clamp(480.0, 600.0);
         let room = (ctx.content_rect().height() - 200.0).max(160.0);
-        let dota = self.engine.as_ref().map(|engine| engine.dota.root().display().to_string());
+        let dota_path = self.engine.as_ref().map(|engine| engine.dota.root().to_path_buf());
+        let dota = dota_path.as_ref().map(|path| path.display().to_string());
         let kept = self.data_dir.display().to_string();
         let catalog = self.catalog.clone();
         let current = self.loadout.effects_for().clone();
         let offered = self.offered_languages();
         let scroll_to_pool = std::mem::take(to_pool);
+        let shop_synced = self.current_shop_builds().is_some_and(|sb| {
+            self.game
+                .as_ref()
+                .is_some_and(|g| g.mods == ModState::On && g.package_is_current && !sb.tag.is_empty() && g.shop_builds_tag == sb.tag)
+        });
         let (mut language, mut pool, mut effects_for) = (None, None, None);
         let mut settings_changed = false;
+        let (mut open_dota, mut open_data, mut rebuild_cache, mut do_reset) = (false, false, false, false);
 
-        let (_, closed) = modal_sheet(ctx, "settings", 560.0, tr!(SettingsTitle), tr!(Close), true, |ui| {
+        if !egui::Popup::is_any_open(ctx) {
+            if pool_state.choosing.is_some()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                pool_state.close();
+            } else if *confirm_reset
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                *confirm_reset = false;
+            }
+        }
+
+        let (_, closed) = modal_sheet(ctx, "settings", width, tr!(SettingsTitle), tr!(Close), true, |ui| {
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 views::settings::heading(ui, tr!(Language));
                 language = views::settings::language(ui, &offered);
                 ui.label(dim(tr!(LanguageNote)).small());
@@ -184,19 +217,86 @@ impl App {
 
                 views::settings::heading(ui, tr!(PlayHeading));
                 settings_changed |= checkbox_row(ui, &mut self.settings.shop_builds, tr!(ShopBuilds), tr!(ShopBuildsHint));
+                if self.settings.shop_builds {
+                    let rank = lang::words::rank(self.settings.draft_rank);
+                    let role = self.settings.draft_role.map_or_else(|| tr!(MostPlayedRoleLabel), lang::words::role);
+                    let (status, color) = if shop_synced {
+                        (tr!(ShopBuildsSyncedTip, rank, role), theme::good())
+                    } else {
+                        (tr!(ShopBuildsPendingTip, rank, role), theme::text_dim())
+                    };
+                    ui.label(RichText::new(status).color(color).small());
+                }
                 ui.add_space(6.0);
-                settings_changed |= checkbox_row(ui, &mut self.settings.launch_map_dota, tr!(LaunchMapDota), tr!(LaunchMapDotaHint));
-                ui.add_space(4.0);
-                settings_changed |= checkbox_row(ui, &mut self.settings.launch_novid, tr!(LaunchNovid), tr!(LaunchNovidHint));
-                ui.add_space(4.0);
-                settings_changed |= checkbox_row(ui, &mut self.settings.launch_high, tr!(LaunchHigh), tr!(LaunchHighHint));
+                settings_card(ui, theme::line(), |ui| {
+                    ui.label(RichText::new(tr!(LaunchOptionsHeading)).strong());
+                    ui.add_space(6.0);
+                    let col_w = ((ui.available_width() - 16.0) / 2.0).max(160.0);
+                    egui::Grid::new("launch_flags_grid")
+                        .num_columns(2)
+                        .spacing(egui::vec2(16.0, 4.0))
+                        .min_col_width(col_w)
+                        .max_col_width(col_w)
+                        .show(ui, |ui| {
+                            settings_changed |= flag_checkbox(ui, &mut self.settings.launch_map_dota, tr!(LaunchMapDota), tr!(LaunchMapDotaHint));
+                            settings_changed |= flag_checkbox(ui, &mut self.settings.launch_novid, tr!(LaunchNovid), tr!(LaunchNovidHint));
+                            ui.end_row();
+                            settings_changed |= flag_checkbox(ui, &mut self.settings.launch_high, tr!(LaunchHigh), tr!(LaunchHighHint));
+                            settings_changed |= flag_checkbox(ui, &mut self.settings.launch_console, tr!(LaunchConsole), tr!(LaunchConsoleHint));
+                            ui.end_row();
+                            settings_changed |= flag_checkbox(ui, &mut self.settings.launch_nojoy, tr!(LaunchNojoy), tr!(LaunchNojoyHint));
+                            ui.label("");
+                            ui.end_row();
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(tr!(GraphicsApiLabel)).strong());
+                        ui.add_space(4.0);
+                        if let Some(api) = views::settings::graphics_api(ui, self.settings.graphics_api) {
+                            self.settings.graphics_api = api;
+                            settings_changed = true;
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(tr!(CustomLaunchLabel)).strong());
+                    ui.add_space(2.0);
+                    let custom_edit = egui::TextEdit::singleline(&mut self.settings.custom_launch)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("-noborder +fps_max 144")
+                        .char_limit(256)
+                        .desired_width(f32::INFINITY);
+                    if ui.add(custom_edit).changed() {
+                        settings_changed = true;
+                    }
+                    let (_, rejected) = launch::validate_custom_args(&self.settings.custom_launch);
+                    if !rejected.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(tr!(CustomLaunchIgnored, tokens = rejected.join(" "))).color(theme::warn()).small());
+                    } else {
+                        ui.label(dim(tr!(CustomLaunchHint)).small());
+                    }
+                });
                 ui.add_space(6.0);
                 settings_changed |= checkbox_row(ui, &mut self.settings.low_end, tr!(LowEnd), tr!(LowEndHint));
 
                 views::settings::heading(ui, tr!(WindowHeading));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tr!(StartupPageLabel)).strong());
+                    ui.add_space(6.0);
+                    if let Some(tab) = views::settings::startup_tab(ui, self.settings.startup_tab) {
+                        self.settings.startup_tab = tab;
+                        settings_changed = true;
+                    }
+                });
+                ui.label(dim(tr!(StartupPageHint)).small());
+                ui.add_space(6.0);
+                settings_changed |= checkbox_row(ui, &mut self.settings.minimize_on_play, tr!(MinimizeOnPlay), tr!(MinimizeOnPlayHint));
+                ui.add_space(6.0);
                 settings_changed |= checkbox_row(ui, &mut self.settings.no_glass, tr!(PlainWindow), tr!(PlainWindowHint));
 
                 views::settings::heading(ui, tr!(UpdatesHeading));
+                settings_changed |= checkbox_row(ui, &mut self.settings.auto_mend, tr!(AutoMend), tr!(AutoMendHint));
+                ui.add_space(6.0);
                 ui.add_enabled(looks, egui::Checkbox::new(&mut auto_update, RichText::new(tr!(AutoUpdate)).strong()));
                 ui.label(dim(if looks { tr!(AutoUpdateNote) } else { tr!(NoAutoUpdate) }).small());
 
@@ -205,6 +305,44 @@ impl App {
                     ui.label(dim(tr!(DotaIn, folder = dota)).small());
                 }
                 ui.label(dim(tr!(KeptIn, folder = kept)).small());
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(dota_path.is_some(), egui::Button::new(tr!(OpenDotaFolder))).clicked() {
+                        open_dota = true;
+                    }
+                    if ui.button(tr!(OpenDataFolder)).clicked() {
+                        open_data = true;
+                    }
+                    if ui
+                        .add_enabled(can_rebuild, egui::Button::new(tr!(RebuildCache)))
+                        .on_hover_text(tr!(RebuildCacheHint))
+                        .clicked()
+                    {
+                        rebuild_cache = true;
+                    }
+                    if ui.button(tr!(ResetSettings)).clicked() {
+                        *confirm_reset = !*confirm_reset;
+                    }
+                });
+                if *confirm_reset {
+                    ui.add_space(6.0);
+                    settings_card(ui, theme::warn(), |ui| {
+                        ui.label(tr!(ResetSettingsConfirm));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(RichText::new(tr!(ResetSettingsConfirmButton)).strong().color(theme::warn()))
+                                .clicked()
+                            {
+                                do_reset = true;
+                                *confirm_reset = false;
+                            }
+                            if ui.button(tr!(PoolCancel)).clicked() {
+                                *confirm_reset = false;
+                            }
+                        });
+                    });
+                }
 
                 views::settings::heading(ui, tr!(About));
                 ui.label(dim(tr!(AboutText, app = TITLE, version = VERSION)).small());
@@ -231,12 +369,30 @@ impl App {
                 self.update(ctx);
             }
         }
-        if settings_changed {
-            self.save_settings();
+        if open_dota
+            && let Some(path) = dota_path.as_deref()
+            && !self.open_folder(path)
+        {
+            self.banner = Some(Banner::new(Tone::Plain, tr!(FolderNotOpened, folder = path.display())));
         }
-        if pool_state.choosing.is_some() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            pool_state.close();
-            return false;
+        if open_data {
+            let path = self.data_dir.clone();
+            if !self.open_folder(&path) {
+                self.banner = Some(Banner::new(Tone::Plain, tr!(FolderNotOpened, folder = path.display())));
+            }
+        }
+        if rebuild_cache {
+            self.rebuild_cache();
+        }
+        if do_reset {
+            self.reset_settings(ctx);
+        } else {
+            if settings_changed {
+                self.save_settings();
+            }
+            if !before_auto_mend && self.settings.auto_mend {
+                self.mend_after_an_update();
+            }
         }
         closed
     }
@@ -249,7 +405,7 @@ impl App {
             ui.label(dim(tr!(WhatsNew)));
             ui.add_space(10.0);
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 for version in &news {
                     if news.len() > 1 {
                         ui.label(RichText::new(tr!(VersionNumber, version = version.number)).strong().color(theme::accent_text()));
@@ -286,6 +442,7 @@ impl App {
             });
             state.cached = Some(ShareCached { text: state.text.clone(), result });
         }
+        let preview_room = (ctx.content_rect().height() - 380.0).clamp(80.0, 220.0);
         let (mut use_them, mut keep) = (false, false);
         let (_, closed) = modal_sheet(ctx, "share", 520.0, tr!(UseCodeTitle), tr!(Close), true, |ui| {
             ui.add_space(4.0);
@@ -302,10 +459,16 @@ impl App {
                     ui.label(RichText::new(lang::words::not_a_code(*why)).color(theme::warn()));
                 }
                 Some(Ok(taken)) => {
-                    if let Some(name) = &taken.name {
-                        ui.label(RichText::new(format!("\"{name}\"")).strong());
-                    }
-                    ui.label(code_in_words(&taken.picks, taken.left_out, |hero| catalog.hero(hero).map(|hero| hero.name.clone())));
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::vertical().id_salt("share preview").max_height(preview_room).auto_shrink([false, true]).show(ui, |ui| {
+                        if let Some(name) = &taken.name {
+                            ui.label(RichText::new(tr!(QuotedName, name)).strong());
+                        }
+                        ui.label(code_in_words(&taken.picks, taken.left_out, |hero| {
+                            let name = views::hero_name_of(&catalog, hero);
+                            (name != hero).then_some(name)
+                        }));
+                    });
                     if !taken.picks.is_empty() {
                         ui.add_space(8.0);
                         use_them = ui.add(primary(tr!(UseThese))).on_hover_text(tr!(UseTheseHint)).clicked();
@@ -398,6 +561,24 @@ fn checkbox_row(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: &str) ->
     *value != before
 }
 
+fn flag_checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: &str) -> bool {
+    let before = *value;
+    ui.checkbox(value, label).on_hover_text(hint);
+    *value != before
+}
+
+fn settings_card(ui: &mut egui::Ui, border: egui::Color32, body: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(theme::card())
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui);
+        });
+}
+
 fn coin_words(coin: &str) -> String {
     if coin.starts_with("Solana") {
         tr!(WalletSolana).to_string()
@@ -416,7 +597,7 @@ fn sheet() -> egui::Frame {
         .inner_margin(egui::Margin::same(26))
 }
 
-fn code_in_words(picks: &[Pick], left_out: usize, name_of: impl Fn(&str) -> Option<String>) -> String {
+fn code_in_words<'a>(picks: &'a [Pick], left_out: usize, name_of: impl Fn(&'a str) -> Option<&'a str>) -> String {
     let mut owners: Vec<(Option<&str>, usize)> = Vec::new();
     for pick in picks {
         match owners.iter_mut().find(|(owner, _)| *owner == pick.hero.as_deref()) {
@@ -427,7 +608,7 @@ fn code_in_words(picks: &[Pick], left_out: usize, name_of: impl Fn(&str) -> Opti
     let named: Vec<String> = owners
         .iter()
         .map(|(owner, count)| {
-            let who = owner.map_or_else(|| tr!(CodeWorld).to_string(), |hero| name_of(hero).unwrap_or_else(|| dme_core::items::hero_short_name(hero).to_string()));
+            let who = owner.map_or_else(|| tr!(CodeWorld), |hero| name_of(hero).unwrap_or_else(|| dme_core::items::hero_short_name(hero)));
             tr!(CodeOwner, who, count)
         })
         .collect();
@@ -455,7 +636,7 @@ mod tests {
 
     #[test]
     fn what_a_share_code_has_is_said_in_words() {
-        let name_of = |hero: &str| (hero == "npc_dota_hero_axe").then(|| "Axe".to_string());
+        let name_of = |hero: &str| (hero == "npc_dota_hero_axe").then_some("Axe");
         let picks = [
             Pick::hero("npc_dota_hero_axe", "weapon", "1"),
             Pick::world("courier", "2"),

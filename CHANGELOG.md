@@ -2,6 +2,28 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 1.0.0
+
+- Added 36 Walk Trails at the top of World beside Emblems (26 Ethereal auras like Ethereal Flame and Trail of Burning Doom plus 10 hero fire and footprint trails) that stack with Emblems and Special Effects in Demo and online matches.
+- Added 16 one-click Prismatic Gem colors for Walk Trails and hero Special Effects, a Global trail shortcut on hero pages, search matching for World slots, and clean My Picks display for hero Special Effects.
+- Fixed online red ERROR models on Troll Warlord, Automaton Personas, empty hero slots, and refits, fixed clipping body parts and Style 1/2 hero body skins, fixed Windranger Arcana with Zinogre and Rubick summons, and detected same-build Dota hotfixes.
+- Fixed crashes and broken models in 10-player public matches with Personas, Arcanas, Tiny, creeps, and mixed cosmetics, including Pugna, Axe, Tidehunter, and Faceless Void fixes. Press Play once after updating to rebuild your picks.
+- Restored 30 missing hero sound swaps in matches and kept styled items from breaking when switching styles.
+- Fixed missing custom sounds in Demo and online matches for Queen of Pain Arcana (close-range whip and Sonic Wave), Razor Arcana (close-range strike), Axe Unleashed (Culling Blade dunk), Monkey King's Staff of Gun-Yu, and Magnus's Shock of the Anvil.
+- Fixed broken attack, cast, and death animations on Razor Arcana, Queen of Pain Arcana, Dragon Knight Persona, Crystal Maiden Arcana, Phantom Assassin Arcana, Tidehunter Automaton, Windranger Arcana, Rubick Arcana, and Pudge Toy Butcher, plus stacked ability activity tags.
+- Fixed checkered fog on the 10th Anniversary map effect, restored Mekansm, TI10 Teleport level 1, Autumn bamboo trees, and Tier-4 towers, fixed Arcana-level items and false "!" warnings, hid broken empty Valve items, and gave an accurate Aghanim's Labyrinth fog tip.
+- Fixed startup crashes and blank windows on Windows 10, older Windows versions, Intel and AMD graphics, and PCs with screen overlays, with safe recovery to a plain window after the first frame draws.
+- Protected startup against damaged Windows fonts, recovered cleanly when antivirus software or read-only flags lock a file, and added support for long Windows folder paths.
+- Made the app start up faster, load pictures and scroll more smoothly with no idle GPU redraws, build your picks much faster when you press Play, and shrink the download size.
+- Polished the English and Russian interface, fixed Russian plurals and clipped text in narrow windows, made Day mode scrollbars clearly visible, and added a dark title bar in Night mode for Windows 10 and plain windows.
+- Made automatic rebuilding after Dota updates wait for In-game shop builds, stopped first-phase support pick rates on Draft from turning red, and removed Windows account names from bug report titles as well as details.
+- Added whole-hero Special Effects on Whole sets that stay on across set changes, High Five event effects (14 packs, including Dark Carnival and Monster Hunter), a scrollable visual Style selector with thumbnails and set-wide sync, and a searchable Special Effects browser.
+- Fixed mismatched and missing thumbnails across the catalog, including Seasonal Reward Line Winter 2025 effects no longer showing a Shadow Fiend set, Monster Hunter and 2026 seasonal packs, Aghs Battle Pass bundles, and several hero and ability icons.
+- Expanded Settings with DirectX 11 and Vulkan options, -console, -nojoy, validated custom launch options, a startup page choice, minimize after Play, an auto-mend toggle, buttons to open Dota and data folders, rebuild cache, and reset settings.
+- Added one-click jump from any Draft seat or suggestion straight to Builds with a live draft and lane matchup bar and Back to Draft, plus Draft Undo (Ctrl+Z), moving a hero to the other team, and hero pool star badges.
+- Upgraded Builds with one-click played-role pills, item gold costs, clearer Draft counter highlights, Default Guide sync status, a Copy build button, and quick-pick chips from your draft and hero pool.
+- Updated the Windows executable manifest, PE headers, and uncompressed BMP icon frames for cleaner Windows integration and antivirus scans.
+
 ## 0.6.3
 
 - Made the app open faster with a local catalog cache, smoothed out scrolling and frame times on Draft and Builds, sped up Play, and enabled gzip compression for faster data downloads.

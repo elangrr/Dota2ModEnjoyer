@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use crate::hash;
+use crate::kv::{Cursor, CursorVal};
 
-use crate::kv::{self, Block};
+const EMPTY_BUCKET: u32 = u32::MAX;
 
 #[derive(Default)]
 pub struct Names {
-    tokens: HashMap<String, String>,
+    arena: String,
+    entries: Vec<(u32, u32, u32, u32)>,
+    buckets: Vec<(u64, u32)>,
 }
 
 impl Names {
@@ -15,49 +18,216 @@ impl Names {
     }
 
     pub fn parse_into(&mut self, bytes: &[u8]) {
-        let Some(tokens) = Block::document(bytes)
-            .pairs()
-            .find_map(|pair| pair.value.as_block())
-            .and_then(|lang| lang.block("Tokens"))
-        else {
+        if bytes.is_empty() {
             return;
-        };
-        for pair in tokens.pairs() {
-            let (Ok(key), Some(raw)) = (std::str::from_utf8(pair.key), pair.value.as_str()) else { continue };
-            let key = key.to_ascii_lowercase();
-            self.tokens.entry(key).or_insert_with(|| kv::unescape(raw));
         }
+        if self.entries.is_empty() {
+            let est = (bytes.len() / 56).max(16);
+            self.arena.reserve(bytes.len());
+            self.entries.reserve(est);
+            self.ensure_capacity(est);
+        }
+        let mut cursor = Cursor::new(bytes, "localization");
+        let mut found_lang = false;
+        let _ = cursor.read_document(|cursor, _, val| {
+            if !found_lang && matches!(val, CursorVal::Block) {
+                found_lang = true;
+                let mut found_tokens = false;
+                cursor.read_block(|cursor, key, val| {
+                    if !found_tokens && key.eq_ignore_ascii_case(b"Tokens") && matches!(val, CursorVal::Block) {
+                        found_tokens = true;
+                        cursor.read_block(|_, tk, tv| {
+                            if let CursorVal::Str(raw) = tv
+                                && let Ok(key) = std::str::from_utf8(tk)
+                            {
+                                self.insert_raw(key, raw);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        });
     }
 
     pub fn extend(&mut self, other: Names) {
-        for (token, text) in other.tokens {
-            self.tokens.entry(token).or_insert(text);
+        if other.entries.is_empty() {
+            return;
+        }
+        if self.entries.is_empty() {
+            *self = other;
+            return;
+        }
+        for &(ks, kl, vs, vl) in &other.entries {
+            let key = slice(&other.arena, ks, kl);
+            let val = slice(&other.arena, vs, vl);
+            self.insert_unescaped(key, val);
         }
     }
 
     pub fn len(&self) -> usize {
-        self.tokens.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn get(&self, token: &str) -> Option<&str> {
-        let key = token.strip_prefix('#').unwrap_or(token).to_ascii_lowercase();
-        self.tokens.get(&key).map(String::as_str)
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let key = token.strip_prefix('#').unwrap_or(token);
+        let h = hash::fnv1a_lower(key.as_bytes());
+        let mask = self.buckets.len() - 1;
+        let mut slot = bucket_slot(h, mask);
+        loop {
+            let (bh, idx) = self.buckets[slot];
+            if idx == EMPTY_BUCKET {
+                return None;
+            }
+            if bh == h {
+                let (ks, kl, vs, vl) = self.entries[idx as usize];
+                let stored = slice(&self.arena, ks, kl);
+                if stored.eq_ignore_ascii_case(key) {
+                    return Some(slice(&self.arena, vs, vl));
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     pub fn search(&self, part: &str) -> Vec<(&str, &str)> {
         let part = part.to_ascii_lowercase();
         let mut found: Vec<(&str, &str)> = self
-            .tokens
+            .entries
             .iter()
-            .filter(|(token, _)| token.contains(&part))
-            .map(|(token, text)| (token.as_str(), text.as_str()))
+            .filter_map(|&(ks, kl, vs, vl)| {
+                let token = slice(&self.arena, ks, kl);
+                token.contains(&part).then(|| (token, slice(&self.arena, vs, vl)))
+            })
             .collect();
         found.sort_unstable();
         found
+    }
+
+    fn insert_raw(&mut self, key: &str, raw_value: &[u8]) {
+        let h = hash::fnv1a_lower(key.as_bytes());
+        if self.contains_hashed(key, h) {
+            return;
+        }
+        let Ok(k_start) = u32::try_from(self.arena.len()) else { return };
+        hash::with_ascii_lower(key, |lower| self.arena.push_str(lower));
+        let Ok(k_len) = u32::try_from(self.arena.len() - k_start as usize) else { return };
+        let Ok(v_start) = u32::try_from(self.arena.len()) else { return };
+        unescape_into(&mut self.arena, raw_value);
+        let Ok(v_len) = u32::try_from(self.arena.len() - v_start as usize) else { return };
+        self.push_entry(h, (k_start, k_len, v_start, v_len));
+    }
+
+    fn insert_unescaped(&mut self, key: &str, value: &str) {
+        let h = hash::fnv1a_lower(key.as_bytes());
+        if self.contains_hashed(key, h) {
+            return;
+        }
+        let Ok(k_start) = u32::try_from(self.arena.len()) else { return };
+        hash::with_ascii_lower(key, |lower| self.arena.push_str(lower));
+        let Ok(k_len) = u32::try_from(self.arena.len() - k_start as usize) else { return };
+        let Ok(v_start) = u32::try_from(self.arena.len()) else { return };
+        self.arena.push_str(value);
+        let Ok(v_len) = u32::try_from(self.arena.len() - v_start as usize) else { return };
+        self.push_entry(h, (k_start, k_len, v_start, v_len));
+    }
+
+    fn contains_hashed(&self, key: &str, h: u64) -> bool {
+        if self.buckets.is_empty() {
+            return false;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = bucket_slot(h, mask);
+        loop {
+            let (bh, idx) = self.buckets[slot];
+            if idx == EMPTY_BUCKET {
+                return false;
+            }
+            if bh == h {
+                let (ks, kl, _, _) = self.entries[idx as usize];
+                if slice(&self.arena, ks, kl).eq_ignore_ascii_case(key) {
+                    return true;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn push_entry(&mut self, h: u64, span: (u32, u32, u32, u32)) {
+        let Ok(idx) = u32::try_from(self.entries.len()) else { return };
+        if idx == EMPTY_BUCKET {
+            return;
+        }
+        self.ensure_capacity(self.entries.len() + 1);
+        self.entries.push(span);
+        let mask = self.buckets.len() - 1;
+        let mut slot = bucket_slot(h, mask);
+        while self.buckets[slot].1 != EMPTY_BUCKET {
+            slot = (slot + 1) & mask;
+        }
+        self.buckets[slot] = (h, idx);
+    }
+
+    fn ensure_capacity(&mut self, needed_entries: usize) {
+        let min_buckets = needed_entries.saturating_mul(2).max(16);
+        if self.buckets.len() >= min_buckets {
+            return;
+        }
+        let new_cap = min_buckets.next_power_of_two();
+        let mask = new_cap - 1;
+        let mut next = vec![(0u64, EMPTY_BUCKET); new_cap];
+        for &(h, idx) in &self.buckets {
+            if idx == EMPTY_BUCKET {
+                continue;
+            }
+            let mut slot = bucket_slot(h, mask);
+            while next[slot].1 != EMPTY_BUCKET {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = (h, idx);
+        }
+        self.buckets = next;
+    }
+}
+
+#[inline]
+fn slice(arena: &str, start: u32, len: u32) -> &str {
+    let start = start as usize;
+    &arena[start..start + len as usize]
+}
+
+#[inline]
+fn bucket_slot(h: u64, mask: usize) -> usize {
+    ((h ^ (h >> 32)) as usize) & mask
+}
+
+fn unescape_into(out: &mut String, raw: &[u8]) {
+    let text = String::from_utf8_lossy(raw);
+    if memchr::memchr(b'\\', text.as_bytes()).is_none() {
+        out.push_str(&text);
+        return;
+    }
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
     }
 }
 
@@ -96,5 +266,19 @@ mod tests {
         assert!(Names::parse(b"").is_empty());
         assert!(Names::parse(b"\"lang\" { \"Language\" \"English\" }").is_empty());
         assert!(Names::parse(&[0xFF, 0x00, 0x7B]).is_empty());
+    }
+
+    #[test]
+    fn growing_past_initial_bucket_table_preserves_every_token() {
+        let mut body = String::from("\"lang\" { \"Tokens\" { ");
+        for i in 0..200 {
+            body.push_str(&format!("\"Token_{i}\" \"Value \\\"#{i}\\\"\" "));
+        }
+        body.push_str("} }");
+        let names = Names::parse(body.as_bytes());
+        assert_eq!(names.len(), 200);
+        assert_eq!(names.get("#token_0"), Some("Value \"#0\""));
+        assert_eq!(names.get("TOKEN_199"), Some("Value \"#199\""));
+        assert_eq!(names.get("token_200"), None);
     }
 }

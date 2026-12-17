@@ -1,10 +1,12 @@
 use dme_core::apply::EffectsFor;
-use dme_core::catalog::{Catalog, Hero};
-use eframe::egui::text::LayoutJob;
+use dme_core::catalog::Catalog;
+use dme_core::launch::GraphicsApi;
 use eframe::egui::{self, Align2, CornerRadius, CursorIcon, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use super::{dim, tiles};
+use super::{HeroSearchCache, dim, hash_strings, tiles, widgets};
+use crate::lang::words;
 use crate::pictures::Pictures;
+use crate::settings::StartupTab;
 use crate::theme;
 
 pub fn effects_for(ui: &mut Ui, catalog: Option<&Catalog>, current: &EffectsFor) -> Option<EffectsFor> {
@@ -22,9 +24,8 @@ pub fn effects_for(ui: &mut Ui, catalog: Option<&Catalog>, current: &EffectsFor)
     if let (EffectsFor::These(heroes), Some(catalog)) = (current, catalog) {
         ui.indent("chosen heroes", |ui| {
             ui.horizontal_wrapped(|ui| {
-                let name_of = |hero: &str| catalog.every_hero.iter().find(|(id, _)| id.eq_ignore_ascii_case(hero)).map(|(_, name)| name.clone());
                 for hero in heroes {
-                    let name = name_of(hero).unwrap_or_else(|| hero.clone());
+                    let name = catalog.every_hero.iter().find(|(id, _)| id.eq_ignore_ascii_case(hero)).map_or(hero.as_str(), |(_, name)| name.as_str());
                     let chip = ui.button(format!("{name}  ×")).on_hover_text(tr!(TakeOffList));
                     if chip.clicked() {
                         chosen = Some(EffectsFor::These(heroes.iter().filter(|other| *other != hero).cloned().collect()));
@@ -62,6 +63,63 @@ pub fn language(ui: &mut Ui, offered: &[&'static crate::lang::Language]) -> Opti
     chosen
 }
 
+pub fn graphics_api(ui: &mut Ui, current: GraphicsApi) -> Option<GraphicsApi> {
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("graphics_api")
+        .selected_text(words::graphics_api(current))
+        .width(185.0)
+        .show_ui(ui, |ui| {
+            for api in [GraphicsApi::Default, GraphicsApi::Dx11, GraphicsApi::Vulkan] {
+                if ui.selectable_label(current == api, words::graphics_api(api)).clicked() && current != api {
+                    chosen = Some(api);
+                }
+            }
+        });
+    chosen
+}
+
+pub fn startup_tab(ui: &mut Ui, current: StartupTab) -> Option<StartupTab> {
+    const HIGH: f32 = 28.0;
+    let options = [
+        (StartupTab::Heroes, tr!(NavHeroes)),
+        (StartupTab::Draft, tr!(NavDraft)),
+        (StartupTab::Builds, tr!(NavBuilds)),
+    ];
+    let font = FontId::proportional(theme::SMALL + 0.5);
+    let galleys = options.map(|(_, label)| ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::text()));
+    let widths = [galleys[0].size().x + 24.0, galleys[1].size().x + 24.0, galleys[2].size().x + 24.0];
+    let total_w = widths[0] + widths[1] + widths[2] + 4.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, HIGH), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let round = CornerRadius::same(theme::ROUND);
+        ui.painter().rect_filled(rect, round, theme::card());
+        ui.painter().rect_stroke(rect, round, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
+    }
+    let mut asked = None;
+    let mut left = rect.left() + 2.0;
+    for (index, galley) in galleys.into_iter().enumerate() {
+        let (tab, _) = options[index];
+        let seg = Rect::from_min_size(pos2(left, rect.top() + 2.0), vec2(widths[index], HIGH - 4.0));
+        left += widths[index];
+        let response = ui.interact(seg, egui::Id::unique("startup_tab").with(index), Sense::click());
+        let chosen = tab == current;
+        if ui.is_rect_visible(seg) {
+            if chosen {
+                ui.painter().rect_filled(seg, CornerRadius::same(7), theme::accent().gamma_multiply(if theme::is_day() { 0.18 } else { 0.26 }));
+            } else if response.hovered() {
+                ui.painter().rect_filled(seg, CornerRadius::same(7), theme::text().gamma_multiply(0.08));
+            }
+            let ink = if chosen { theme::accent_text() } else { theme::text() };
+            let pos = seg.center() - galley.size() / 2.0;
+            ui.painter().galley_with_override_text_color(pos, galley, ink);
+        }
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !chosen {
+            asked = Some(tab);
+        }
+    }
+    asked
+}
+
 pub fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(10.0);
     ui.label(crate::theme::title(text, 17.0));
@@ -71,13 +129,22 @@ pub fn heading(ui: &mut Ui, text: &str) {
 pub const POOL_LEAST: usize = 3;
 pub const POOL_MOST: usize = 10;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct PoolState {
     pub extra: usize,
     pub choosing: Option<usize>,
     pub search: String,
     focus: bool,
+    search_cache: HeroSearchCache,
 }
+
+impl PartialEq for PoolState {
+    fn eq(&self, other: &Self) -> bool {
+        self.extra == other.extra && self.choosing == other.choosing && self.search == other.search && self.focus == other.focus
+    }
+}
+
+impl Eq for PoolState {}
 
 impl PoolState {
     pub fn places(&self, heroes: usize) -> usize {
@@ -159,10 +226,7 @@ pub fn hero_pool(ui: &mut Ui, catalog: Option<&Catalog>, pictures: &mut Pictures
                     Some(id) => {
                         tiles::fill_with(painter, pictures, hero.and_then(|hero| hero.picture.as_deref()), picture.shrink(1.0), 7, 1.0);
                         let name = hero.map_or(id.as_str(), |hero| hero.name.as_str());
-                        let mut job = LayoutJob::simple(name.to_string(), font, theme::text(), PLACE.x - 10.0);
-                        job.wrap.max_rows = 1;
-                        job.wrap.overflow_character = Some('…');
-                        let galley = painter.layout_job(job);
+                        let galley = widgets::ellipsized_galley(painter, name, font, theme::text(), PLACE.x - 10.0, 1);
                         painter.galley(name_at - galley.size() / 2.0, galley, theme::text());
                     }
                     None => {
@@ -231,8 +295,7 @@ pub fn hero_pool(ui: &mut Ui, catalog: Option<&Catalog>, pictures: &mut Pictures
     if state.choosing.is_none() {
         return changed;
     }
-    let wanted = state.search.trim().to_lowercase();
-    let found: Vec<&Hero> = super::heroes::found(catalog.all_heroes(), &wanted).into_iter().filter(|hero| !pool.contains(&hero.id)).collect();
+    let found = state.search_cache.get(catalog, &state.search, hash_strings(pool), |hero| !pool.contains(&hero.id));
     if found.is_empty() {
         ui.label(dim(tr!(NoHeroNamed)).small());
     }

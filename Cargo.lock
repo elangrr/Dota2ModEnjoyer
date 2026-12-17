@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "dme-app"
-version = "0.6.3"
+version = "1.0.0"
 dependencies = [
  "dme-core",
  "eframe",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "dme-cli"
-version = "0.6.3"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "dme-core"
-version = "0.6.3"
+version = "1.0.0"
 dependencies = [
  "crc32fast",
  "ed25519-compact",
@@ -704,7 +704,6 @@ dependencies = [
  "bytemuck",
  "ecolor",
  "emath",
- "epaint_default_fonts",
  "font-types",
  "harfrust",
  "log",
@@ -719,12 +718,6 @@ dependencies = [
  "unicode-segmentation",
  "vello_cpu",
 ]
-
-[[package]]
-name = "epaint_default_fonts"
-version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfc1cc505827f4c23eedc297975a0fd038268d41293f389dd8ff3b574aefab19"
 
 [[package]]
 name = "equivalent"

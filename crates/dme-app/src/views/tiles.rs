@@ -1,10 +1,11 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 
-use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
+
+use super::widgets;
 
 use crate::pictures::Pictures;
 use crate::theme;
@@ -120,7 +121,7 @@ fn draw_tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>, 
         painter.rect_filled(rect, CornerRadius::same(theme::ROUND), fill);
 
         let well = Rect::from_min_size(rect.min + vec2(PAD, PAD), look.picture);
-        painter.rect_filled(well, CornerRadius::same(5), theme::well());
+        paint_well(&painter, well, 5, tile.picture.is_some());
         if let Some((texture, size)) = tile.picture.and_then(|path| pictures.get(path)) {
             let tint = if tile.faint { Color32::from_gray(150) } else { Color32::WHITE };
             painter.image(texture, fit(size, well), WHOLE, tint);
@@ -145,9 +146,7 @@ fn draw_tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>, 
         }
 
         let color = if tile.faint { theme::text_dim() } else { theme::text() };
-        let mut name = LayoutJob::simple(tile.name.to_string(), FontId::proportional(NAME_SIZE), color, look.picture.x);
-        name.wrap.max_rows = look.name_lines;
-        name.wrap.overflow_character = Some('…');
+        let mut name = widgets::ellipsized_job(tile.name, FontId::proportional(NAME_SIZE), color, look.picture.x, look.name_lines);
         name.halign = Align::Center;
         let name = painter.layout_job(name);
         name_cut_short = name.elided;
@@ -165,14 +164,37 @@ fn draw_tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>, 
     (response.on_hover_cursor(CursorIcon::PointingHand), name_cut_short)
 }
 
-pub fn fill_with(painter: &egui::Painter, pictures: &mut Pictures, picture: Option<&str>, room: Rect, round: u8, closer: f32) {
+pub fn well_for(has_picture: bool) -> Color32 {
+    if has_picture || !theme::is_day() { theme::well() } else { theme::background() }
+}
+
+pub fn paint_well(painter: &egui::Painter, rect: Rect, round: u8, has_picture: bool) {
     let corners = CornerRadius::same(round);
-    painter.rect_filled(room, corners, theme::well());
-    if let Some((texture, size)) = picture.and_then(|path| pictures.get(path)) {
-        let (wide, high) = (room.width() / size.x.max(1.0), room.height() / size.y.max(1.0));
-        let fill = wide.max(high) * closer;
-        let part = Rect::from_center_size(pos2(0.5, 0.5), vec2(wide / fill, high / fill));
-        painter.add(egui::epaint::RectShape::filled(room, corners, Color32::WHITE).with_texture(texture, part));
+    painter.rect_filled(rect, corners, well_for(has_picture));
+    if !has_picture {
+        let alpha = if theme::is_day() { 0.8 } else { 0.45 };
+        painter.rect_stroke(rect, corners, Stroke::new(1.0, theme::line().gamma_multiply(alpha)), StrokeKind::Inside);
+    }
+}
+
+fn cover_uv(room: Rect, size: Vec2, closer: f32) -> Option<Rect> {
+    if !(room.width() > 0.0 && room.height() > 0.0 && closer > 0.0 && room.width().is_finite() && room.height().is_finite() && closer.is_finite()) {
+        return None;
+    }
+    let (wide, high) = (room.width() / size.x.max(1.0), room.height() / size.y.max(1.0));
+    let fill = wide.max(high) * closer;
+    if !(fill > 0.0 && fill.is_finite()) {
+        return None;
+    }
+    Some(Rect::from_center_size(pos2(0.5, 0.5), vec2(wide / fill, high / fill)))
+}
+
+pub fn fill_with(painter: &egui::Painter, pictures: &mut Pictures, picture: Option<&str>, room: Rect, round: u8, closer: f32) {
+    paint_well(painter, room, round, picture.is_some());
+    if let Some((texture, size)) = picture.and_then(|path| pictures.get(path))
+        && let Some(part) = cover_uv(room, size, closer)
+    {
+        painter.add(egui::epaint::RectShape::filled(room, CornerRadius::same(round), Color32::WHITE).with_texture(texture, part));
     }
 }
 
@@ -187,20 +209,11 @@ fn card(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>) -> Re
         let dark = Color32::from_black_alpha(215);
         let top = rect.bottom() - rect.height() * 0.55;
         let flat = rect.bottom() - f32::from(ROUND);
-        let mut shade = egui::Mesh::default();
-        shade.colored_vertex(pos2(rect.left(), top), Color32::TRANSPARENT);
-        shade.colored_vertex(pos2(rect.right(), top), Color32::TRANSPARENT);
-        shade.colored_vertex(pos2(rect.right(), flat), dark);
-        shade.colored_vertex(pos2(rect.left(), flat), dark);
-        shade.add_triangle(0, 1, 2);
-        shade.add_triangle(0, 2, 3);
-        painter.add(egui::Shape::mesh(shade));
+        let shade_rect = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), flat));
+        painter.add(egui::Shape::mesh(gradient_mesh(shade_rect, Color32::TRANSPARENT, dark)));
         painter.rect_filled(Rect::from_min_max(pos2(rect.left(), flat), rect.max), CornerRadius { nw: 0, ne: 0, sw: ROUND, se: ROUND }, dark);
 
-        let mut name = LayoutJob::simple(tile.name.to_string(), theme::heavy(14.0), Color32::WHITE, rect.width() - 20.0);
-        name.wrap.max_rows = 1;
-        name.wrap.overflow_character = Some('…');
-        let name = painter.layout_job(name);
+        let name = widgets::ellipsized_galley(&painter, tile.name, theme::heavy(14.0), Color32::WHITE, rect.width() - 20.0, 1);
         painter.galley(pos2(rect.left() + 10.0, rect.bottom() - 8.0 - name.size().y), name, Color32::WHITE);
 
         if let Some(color) = tile.mark {
@@ -227,7 +240,7 @@ fn larger_look(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>
     let room = look.picture * LARGER;
     ui.set_max_width(room.x.max(STYLE_PICTURE.x * 3.0 + 16.0));
     let (well, _) = ui.allocate_exact_size(room, Sense::hover());
-    ui.painter().rect_filled(well, CornerRadius::same(6), theme::well());
+    paint_well(ui.painter(), well, 6, tile.picture.is_some());
     if let Some((texture, size)) = tile.picture.and_then(|path| pictures.get(path)) {
         ui.painter().image(texture, fit(size, well), WHOLE, Color32::WHITE);
     }
@@ -250,7 +263,7 @@ fn larger_look(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>
                 ui.vertical(|ui| {
                     ui.set_width(STYLE_PICTURE.x);
                     let (well, _) = ui.allocate_exact_size(STYLE_PICTURE, Sense::hover());
-                    ui.painter().rect_filled(well, CornerRadius::same(4), theme::well());
+                    paint_well(ui.painter(), well, 4, picture.is_some());
                     if let Some((texture, size)) = picture.and_then(|path| pictures.get(path)) {
                         ui.painter().image(texture, fit(size, well), WHOLE, Color32::WHITE);
                     }
@@ -284,18 +297,23 @@ pub fn warning_mark(painter: &egui::Painter, at: egui::Pos2) {
     painter.text(at, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), theme::well());
 }
 
+fn gradient_mesh(rect: Rect, top: Color32, bottom: Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(4);
+    mesh.indices.reserve(6);
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
 pub fn rarity_band(painter: &egui::Painter, picture: Rect, color: Color32, round: u8) {
     let band = Rect::from_min_max(pos2(picture.left(), picture.bottom() - BAND), picture.max);
     let glow = Rect::from_min_max(pos2(picture.left(), picture.bottom() - picture.height() * 0.3), band.right_top());
-    let mut mesh = egui::Mesh::default();
-    let (clear, tinted) = (Color32::TRANSPARENT, color.gamma_multiply(0.38));
-    mesh.colored_vertex(glow.left_top(), clear);
-    mesh.colored_vertex(glow.right_top(), clear);
-    mesh.colored_vertex(glow.right_bottom(), tinted);
-    mesh.colored_vertex(glow.left_bottom(), tinted);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::mesh(gradient_mesh(glow, Color32::TRANSPARENT, color.gamma_multiply(0.38))));
     painter.rect_filled(band, CornerRadius { nw: 0, ne: 0, sw: round, se: round }, color);
 }
 
@@ -367,5 +385,26 @@ mod tests {
         let (columns, widest) = look.to_fill(260.0);
         assert_eq!(columns, 1);
         assert_eq!(widest.picture.x, 150.0 * MOST_STRETCH);
+    }
+
+    #[test]
+    fn fill_with_uv_guards_zero_and_invalid_rectangles() {
+        let zero = Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 0.0));
+        let flat = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 0.0));
+        let thin = Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 100.0));
+        let ok = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 60.0));
+
+        assert_eq!(cover_uv(zero, vec2(256.0, 144.0), 1.0), None);
+        assert_eq!(cover_uv(flat, vec2(256.0, 144.0), 1.0), None);
+        assert_eq!(cover_uv(thin, vec2(256.0, 144.0), 1.0), None);
+        assert_eq!(cover_uv(ok, vec2(256.0, 144.0), 0.0), None);
+        assert_eq!(cover_uv(ok, vec2(256.0, 144.0), -1.0), None);
+        assert_eq!(cover_uv(ok, vec2(256.0, 144.0), f32::NAN), None);
+
+        let uv = cover_uv(ok, vec2(120.0, 60.0), 1.0).unwrap();
+        assert_eq!(uv, WHOLE);
+        let zoomed = cover_uv(ok, vec2(120.0, 60.0), 2.0).unwrap();
+        assert!((zoomed.width() - 0.5).abs() < 0.001 && (zoomed.height() - 0.5).abs() < 0.001);
+        assert_eq!(zoomed.center(), pos2(0.5, 0.5));
     }
 }

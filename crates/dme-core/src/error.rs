@@ -42,7 +42,7 @@ pub enum Error {
     #[error("gameinfo_branchspecific.gi is not the file Valve shipped, so something else has changed it. {VERIFY_HINT}")]
     NotValves,
 
-    #[error("this copy of Dota does not have the models these picks need: {}", .0.join(", "))]
+    #[error("This copy of Dota does not have the models these picks need: {}", .0.join(", "))]
     MissingModels(Vec<String>),
 }
 
@@ -63,6 +63,7 @@ pub enum Plain<'a> {
     SteamBusy,
     DotaNotFound(&'a [String]),
     NotDota(&'a Path),
+    Launch(&'a str),
     NoSteam,
     NotValves,
     MissingModels(&'a [String]),
@@ -98,17 +99,46 @@ impl Error {
 
     pub fn plain_kind(&self, dota: &Path) -> Plain<'_> {
         match self {
-            Error::Io { path, source, .. } if crate::fsutil::is_held(source) => Plain::Held { dota: path.starts_with(dota) },
+            Error::Io { path, source, .. } if crate::fsutil::is_held(source) => Plain::Held { dota: is_under(path, dota) },
             Error::Io { source, .. } if crate::fsutil::is_disk_full(source) => Plain::DiskFull,
             Error::DotaRunning => Plain::DotaRunning,
             Error::SteamBusy => Plain::SteamBusy,
             Error::DotaNotFound(folders) => Plain::DotaNotFound(folders),
             Error::NotDota(folder) => Plain::NotDota(folder),
+            Error::Launch(reason) => Plain::Launch(reason),
             Error::NoSteam => Plain::NoSteam,
             Error::NotValves => Plain::NotValves,
             Error::MissingModels(models) => Plain::MissingModels(models),
             other => Plain::Other(other.to_string()),
         }
+    }
+}
+
+fn is_under(path: &Path, root: &Path) -> bool {
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let mut root_parts = root.components();
+        let mut path_parts = path.components();
+        loop {
+            match (root_parts.next(), path_parts.next()) {
+                (None, _) => return true,
+                (Some(_), None) => return false,
+                (Some(r), Some(p)) => {
+                    if r.as_os_str() != p.as_os_str()
+                        && r.as_os_str().to_string_lossy().to_lowercase() != p.as_os_str().to_string_lossy().to_lowercase()
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
     }
 }
 
@@ -140,5 +170,20 @@ mod tests {
         assert_eq!(missing.plain_kind(dota), Plain::Other(missing.to_string()));
         assert_eq!(Error::DotaNotFound(Vec::new()).to_string(), "Dota 2 was not found. Steam itself was not found on this computer.");
         assert_eq!(Error::DotaNotFound(vec![r"D:\a".into(), r"E:\b".into()]).to_string(), r"Dota 2 was not found. Looked in: D:\a; E:\b");
+        assert_eq!(Error::Launch("access denied.".into()).plain_kind(dota), Plain::Launch("access denied."));
+        assert!(Error::MissingModels(vec!["a.vmdl".into()]).to_string().starts_with("This copy of Dota"));
+    }
+
+    #[test]
+    fn held_files_match_dota_folder_case_insensitively_and_never_on_an_empty_path() {
+        let dota = Path::new(r"C:\Steam\steamapps\common\dota 2 beta");
+        let io = |path: &Path| Error::io("write", path, std::io::Error::from_raw_os_error(32));
+        assert_eq!(io(Path::new(r"D:\data\settings.json")).plain_kind(Path::new("")), Plain::Held { dota: false });
+        assert_eq!(io(Path::new(r"C:\Steam\steamapps\common\dota 2 beta extra\game")).plain_kind(dota), Plain::Held { dota: false });
+        #[cfg(windows)]
+        assert_eq!(
+            io(Path::new(r"c:\steam\STEAMAPPS\common\DOTA 2 BETA\game\bin\win64\dota.signatures")).plain_kind(dota),
+            Plain::Held { dota: true },
+        );
     }
 }

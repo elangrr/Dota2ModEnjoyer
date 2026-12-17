@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use dme_core::engine::ModState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,17 +31,18 @@ pub struct Facts {
     pub undone: bool,
     pub steam_busy: bool,
     pub shop_builds: bool,
+    pub shop_builds_loading: bool,
 }
 
 impl Facts {
     fn has_mods(&self) -> bool {
-        self.picks > 0 || self.shop_builds
+        self.picks > 0 || self.shop_builds || self.shop_builds_loading
     }
 
-    pub fn sentence(&self) -> (Tone, String) {
-        let plain = |text: &str| (Tone::Plain, text.to_string());
-        let good = |text: &str| (Tone::Good, text.to_string());
-        let warn = |text: &str| (Tone::Warn, text.to_string());
+    pub fn sentence(&self) -> (Tone, Cow<'static, str>) {
+        let plain = |text: &'static str| (Tone::Plain, Cow::Borrowed(text));
+        let good = |text: &'static str| (Tone::Good, Cow::Borrowed(text));
+        let warn = |text: &'static str| (Tone::Warn, Cow::Borrowed(text));
 
         match self.busy {
             Some(Busy::Playing) if !self.has_mods() => return plain(tr!(GettingNormalReady)),
@@ -82,6 +85,9 @@ impl Facts {
         if self.steam_busy {
             return plain(tr!(SteamUpdating));
         }
+        if self.shop_builds_loading {
+            return plain(tr!(GettingBuilds));
+        }
         if !self.has_mods() {
             return match (self.away, ours_in_game) {
                 (true, false) => plain(tr!(BackToNormalAway)),
@@ -99,11 +105,11 @@ impl Facts {
         if self.in_game {
             return good(tr!(PicksInGame));
         }
-        (Tone::Plain, tr!(PicksReady, count = self.picks))
+        (Tone::Plain, Cow::Owned(tr!(PicksReady, count = self.picks)))
     }
 
     pub fn badge(&self) -> Option<(Tone, &'static str)> {
-        if !self.loaded || self.busy.is_some() || self.starting {
+        if !self.loaded || self.busy.is_some() || self.starting || self.shop_builds_loading {
             return None;
         }
         let ours_in_game = matches!(self.mods, ModState::On | ModState::NeedsRepair(_));
@@ -124,7 +130,7 @@ impl Facts {
     }
 
     pub fn working(&self) -> bool {
-        self.busy.is_some() || !(self.loaded || self.load_failed)
+        self.busy.is_some() || !(self.loaded || self.load_failed) || self.shop_builds_loading
     }
 
     fn updating(&self) -> bool {
@@ -132,11 +138,11 @@ impl Facts {
     }
 
     pub fn can_play(&self) -> bool {
-        self.loaded && self.busy.is_none() && !self.starting && !self.running && !self.updating()
+        self.loaded && self.busy.is_none() && !self.starting && !self.running && !self.updating() && !self.shop_builds_loading
     }
 
     pub fn play_label(&self) -> &'static str {
-        if self.busy == Some(Busy::Playing) {
+        if self.busy == Some(Busy::Playing) || self.shop_builds_loading {
             tr!(PlayWorking)
         } else if self.starting {
             tr!(PlayStarting)
@@ -150,7 +156,7 @@ impl Facts {
     }
 
     pub fn brings_back(&self) -> bool {
-        self.away && self.picks == 0
+        self.away && !self.has_mods()
     }
 
     pub fn switch_label(&self) -> &'static str {
@@ -158,7 +164,7 @@ impl Facts {
     }
 
     pub fn can_switch(&self) -> bool {
-        if self.busy.is_some() || self.starting {
+        if self.busy.is_some() || self.starting || self.shop_builds_loading {
             false
         } else if self.brings_back() {
             true
@@ -172,7 +178,7 @@ impl Facts {
             tr!(NoSwitchRunning)
         } else if self.starting {
             tr!(NoSwitchStarting)
-        } else if self.busy.is_some() {
+        } else if self.busy.is_some() || self.shop_builds_loading {
             tr!(NoSwitchBusy)
         } else if self.updating() {
             tr!(NoSwitchUpdating)
@@ -202,6 +208,7 @@ mod tests {
             undone: false,
             steam_busy: false,
             shop_builds: false,
+            shop_builds_loading: false,
         }
     }
 
@@ -209,7 +216,7 @@ mod tests {
     fn dota_running_with_what_an_update_left_half_undone_is_told_to_close() {
         let half = ModState::NeedsRepair(dme_core::engine::UNDECLARED.to_string());
         let running = Facts { running: true, picks: 3, mods: half.clone(), half_undone: true, ..facts() };
-        assert_eq!(running.sentence(), (Tone::Warn, tr!(HalfUndone).to_string()));
+        assert_eq!(running.sentence(), (Tone::Warn, Cow::Borrowed(tr!(HalfUndone))));
         assert_eq!(running.badge(), Some((Tone::Warn, "Needs attention")));
         assert!(!running.can_play() && !running.can_switch(), "nothing is written while Dota runs");
         let closed = Facts { running: false, ..running };
@@ -222,24 +229,24 @@ mod tests {
         let half = ModState::NeedsRepair(dme_core::engine::UNDECLARED.to_string());
         let undone = Facts { picks: 3, mods: half, half_undone: true, undone: true, ..facts() };
         let running = Facts { running: true, ..undone.clone() };
-        assert_eq!(running.sentence(), (Tone::Warn, tr!(HalfUndonePutBack).to_string()));
+        assert_eq!(running.sentence(), (Tone::Warn, Cow::Borrowed(tr!(HalfUndonePutBack))));
         assert_eq!(running.badge(), Some((Tone::Warn, "Needs attention")));
         assert!(!running.can_play() && !running.can_switch());
         let whole = Facts { mods: ModState::NeedsRepair("x".into()), half_undone: false, ..running };
-        assert_eq!(whole.sentence(), (Tone::Warn, tr!(UndoneRunning).to_string()));
+        assert_eq!(whole.sentence(), (Tone::Warn, Cow::Borrowed(tr!(UndoneRunning))));
         let updating = Facts { steam_busy: true, ..undone.clone() };
-        assert_eq!(updating.sentence(), (Tone::Plain, tr!(Updating).to_string()));
+        assert_eq!(updating.sentence(), (Tone::Plain, Cow::Borrowed(tr!(Updating))));
         assert_eq!(updating.badge(), Some((Tone::Plain, "Dota updating")));
         assert!(!updating.can_play() && updating.play_label() == "Steam is updating");
         assert!(!updating.can_switch() && updating.why_no_switch() == "Wait until Steam has updated Dota.");
-        assert_eq!(undone.sentence(), (Tone::Plain, tr!(PuttingBack).to_string()));
+        assert_eq!(undone.sentence(), (Tone::Plain, Cow::Borrowed(tr!(PuttingBack))));
         assert!(undone.can_play());
         assert_eq!(Facts { busy: Some(Busy::Playing), ..undone.clone() }.sentence().1, "Putting your picks in the game…");
         let away = Facts { picks: 0, away: true, running: true, ..undone };
-        assert_eq!(away.sentence(), (Tone::Warn, tr!(HalfUndone).to_string()));
+        assert_eq!(away.sentence(), (Tone::Warn, Cow::Borrowed(tr!(HalfUndone))));
 
         let steam_busy = Facts { picks: 2, mods: ModState::On, steam_busy: true, ..facts() };
-        assert_eq!(steam_busy.sentence(), (Tone::Plain, tr!(SteamUpdating).to_string()));
+        assert_eq!(steam_busy.sentence(), (Tone::Plain, Cow::Borrowed(tr!(SteamUpdating))));
         assert_eq!(steam_busy.badge(), Some((Tone::Plain, "Dota updating")));
         assert!(!steam_busy.can_play() && !steam_busy.can_switch());
         assert_eq!(steam_busy.play_label(), "Steam is updating");
@@ -250,8 +257,8 @@ mod tests {
     #[test]
     fn effects_that_go_on_no_hero_are_not_called_ready() {
         let nobody = Facts { picks: 2, reach_nobody: true, ..facts() };
-        assert_eq!(nobody.sentence(), (Tone::Warn, tr!(ReachNobody).to_string()));
-        assert_eq!(Facts { in_game: true, mods: ModState::On, ..nobody.clone() }.sentence(), (Tone::Warn, tr!(ReachNobody).to_string()));
+        assert_eq!(nobody.sentence(), (Tone::Warn, Cow::Borrowed(tr!(ReachNobody))));
+        assert_eq!(Facts { in_game: true, mods: ModState::On, ..nobody.clone() }.sentence(), (Tone::Warn, Cow::Borrowed(tr!(ReachNobody))));
         assert!(nobody.can_play(), "Play still puts the rest in the game");
         assert_eq!(nobody.tip(), None, "unequipping an item of one's own would not help");
         assert_eq!(Facts { busy: Some(Busy::Playing), ..nobody.clone() }.sentence().1, "Putting your picks in the game…");
@@ -275,11 +282,11 @@ mod tests {
     #[test]
     fn waiting_is_told_apart_from_having_failed() {
         let reading = Facts { loaded: false, ..facts() };
-        assert_eq!(reading.sentence(), (Tone::Plain, "Reading your game's files…".to_string()));
+        assert_eq!(reading.sentence(), (Tone::Plain, Cow::Borrowed("Reading your game's files…")));
         assert!(reading.working() && !reading.can_play());
 
         let failed = Facts { loaded: false, load_failed: true, ..facts() };
-        assert_eq!(failed.sentence(), (Tone::Warn, "Your game's files could not be read.".to_string()));
+        assert_eq!(failed.sentence(), (Tone::Warn, Cow::Borrowed("Your game's files could not be read.")));
         assert!(!failed.working() && !failed.can_play());
 
         assert!(!facts().working());
@@ -304,7 +311,7 @@ mod tests {
     #[test]
     fn after_going_back_to_normal_dota_nothing_is_picked_and_the_picks_can_be_brought_back() {
         let away = Facts { away: true, ..facts() };
-        assert_eq!(away.sentence(), (Tone::Plain, "Dota 2 is back to normal. Your picks are put away.".to_string()));
+        assert_eq!(away.sentence(), (Tone::Plain, Cow::Borrowed("Dota 2 is back to normal. Your picks are put away.")));
         assert_eq!(away.play_label(), "Play");
         assert_eq!(away.switch_label(), "Bring back my picks");
         assert!(away.can_play() && away.can_switch());
@@ -328,16 +335,16 @@ mod tests {
     #[test]
     fn a_running_game_is_never_written_to() {
         let running = Facts { running: true, picks: 2, mods: ModState::On, ..facts() };
-        assert_eq!(running.sentence(), (Tone::Warn, "Dota 2 is running. Close it, then press Play to use your new picks.".to_string()));
+        assert_eq!(running.sentence(), (Tone::Warn, Cow::Borrowed("Dota 2 is running. Close it, then press Play to use your new picks.")));
         assert!(!running.can_play() && !running.can_switch());
         assert_eq!(running.why_no_switch(), "Close Dota 2 first.");
         assert_eq!(running.play_label(), "Dota is running");
 
         let with_picks = Facts { in_game: true, ..running.clone() };
-        assert_eq!(with_picks.sentence(), (Tone::Good, "Dota 2 is running with your picks.".to_string()));
+        assert_eq!(with_picks.sentence(), (Tone::Good, Cow::Borrowed("Dota 2 is running with your picks.")));
 
         let taken_off = Facts { picks: 0, ..running };
-        assert_eq!(taken_off.sentence(), (Tone::Warn, "Dota 2 is running. Close it, then press Play for normal Dota.".to_string()));
+        assert_eq!(taken_off.sentence(), (Tone::Warn, Cow::Borrowed("Dota 2 is running. Close it, then press Play for normal Dota.")));
         assert!(!taken_off.can_switch());
         assert_eq!(Facts { running: true, ..facts() }.sentence().1, "Dota 2 is running.");
     }
@@ -398,7 +405,19 @@ mod tests {
         assert!(ready.can_switch());
         assert_eq!(
             ready.sentence(),
-            (Tone::Plain, "In-game shop builds are ready. Press Play to put them in Dota.".into()),
+            (Tone::Plain, Cow::Borrowed("In-game shop builds are ready. Press Play to put them in Dota.")),
         );
+        assert!(matches!(facts().sentence().1, Cow::Borrowed(_)));
+        assert!(matches!(Facts { picks: 2, ..facts() }.sentence().1, Cow::Owned(_)));
+
+        let away_with_shop = Facts { away: true, shop_builds: true, ..facts() };
+        assert!(!away_with_shop.brings_back());
+        assert_eq!(away_with_shop.switch_label(), "Back to normal Dota");
+
+        let loading = Facts { shop_builds_loading: true, mods: ModState::On, ..facts() };
+        assert!(loading.working() && !loading.can_play() && !loading.can_switch());
+        assert_eq!(loading.play_label(), "Working…");
+        assert_eq!(loading.badge(), None);
+        assert_eq!(loading.sentence(), (Tone::Plain, Cow::Borrowed(tr!(GettingBuilds))));
     }
 }

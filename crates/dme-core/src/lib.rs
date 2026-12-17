@@ -1,4 +1,5 @@
 pub mod apply;
+pub mod aseq;
 pub mod bodies;
 pub mod builds;
 pub mod catalog;
@@ -25,6 +26,7 @@ pub mod share;
 pub mod shop_builds;
 pub mod signatures;
 pub mod sounds;
+pub mod trails;
 pub mod trees;
 pub mod update;
 pub mod vpk;

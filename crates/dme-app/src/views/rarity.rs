@@ -15,19 +15,94 @@ pub fn named(rarities: &[Rarity], place: Option<usize>) -> Option<(&str, Color32
     Some((rarities.get(place?)?.name.as_str(), color(rarities, place)?))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RarityMask {
+    low: u64,
+    high: Vec<usize>,
+}
+
+impl RarityMask {
+    pub fn insert(&mut self, place: usize) {
+        if place < 64 {
+            self.low |= 1u64 << place;
+        } else if let Err(at) = self.high.binary_search(&place) {
+            self.high.insert(at, place);
+        }
+    }
+
+    pub fn contains(&self, place: usize) -> bool {
+        if place < 64 { (self.low & (1u64 << place)) != 0 } else { self.high.binary_search(&place).is_ok() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.low == 0 && self.high.is_empty()
+    }
+
+    pub fn from_set(set: &BTreeSet<usize>) -> RarityMask {
+        let mut mask = RarityMask::default();
+        for &place in set {
+            mask.insert(place);
+        }
+        mask
+    }
+
+    pub fn union(&self, other: &RarityMask) -> RarityMask {
+        let mut merged = RarityMask { low: self.low | other.low, high: Vec::new() };
+        if !self.high.is_empty() || !other.high.is_empty() {
+            merged.high.reserve(self.high.len() + other.high.len());
+            merged.high.extend_from_slice(&self.high);
+            for &place in &other.high {
+                if let Err(at) = merged.high.binary_search(&place) {
+                    merged.high.insert(at, place);
+                }
+            }
+        }
+        merged
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut bits = self.low;
+        let low_iter = std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let place = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(place)
+        });
+        low_iter.chain(self.high.iter().copied())
+    }
+}
+
+impl FromIterator<usize> for RarityMask {
+    fn from_iter<T: IntoIterator<Item = usize>>(iter: T) -> Self {
+        let mut mask = RarityMask::default();
+        for place in iter {
+            mask.insert(place);
+        }
+        mask
+    }
+}
+
+#[cfg(test)]
 pub fn wanted(asked: &BTreeSet<usize>, place: Option<usize>) -> bool {
     asked.is_empty() || place.is_some_and(|place| asked.contains(&place))
 }
 
-pub fn chips(ui: &mut Ui, rarities: &[Rarity], present: &BTreeSet<usize>, asked: &mut BTreeSet<usize>) {
-    let shown: Vec<usize> = present.union(asked).copied().filter(|&place| place < rarities.len()).collect();
-    if shown.len() < 2 && asked.is_empty() {
+pub fn wanted_mask(asked: &RarityMask, place: Option<usize>) -> bool {
+    asked.is_empty() || place.is_some_and(|place| asked.contains(place))
+}
+
+pub fn chips(ui: &mut Ui, rarities: &[Rarity], present: &RarityMask, asked: &mut BTreeSet<usize>) {
+    let asked_mask = RarityMask::from_set(asked);
+    let shown = present.union(&asked_mask);
+    if shown.iter().filter(|&place| place < rarities.len()).take(2).count() < 2 && asked.is_empty() {
         return;
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for place in shown {
-            let on = asked.contains(&place);
+        for place in shown.iter().filter(|&place| place < rarities.len()) {
+            let on = asked_mask.contains(place);
             if chip(ui, &rarities[place], on).clicked() {
                 match on {
                     true => asked.remove(&place),
@@ -96,5 +171,16 @@ mod tests {
         assert_eq!(color(&rarities, Some(1)), Some(Color32::from_rgb(0x88, 0x47, 0xff)));
         assert_eq!(color(&rarities, None), None);
         assert_eq!(color(&rarities, Some(9)), None, "a place that is not in the list");
+    }
+
+    #[test]
+    fn rarity_bitmask_handles_low_and_overflow_indices_in_order() {
+        let a: RarityMask = [3, 0, 63, 70, 64, 70].into_iter().collect();
+        let b: RarityMask = [1, 63, 65].into_iter().collect();
+        assert_eq!(a.iter().collect::<Vec<_>>(), [0, 3, 63, 64, 70]);
+        assert_eq!(a.union(&b).iter().collect::<Vec<_>>(), [0, 1, 3, 63, 64, 65, 70]);
+        assert!(wanted_mask(&RarityMask::default(), None));
+        assert!(wanted_mask(&a, Some(0)) && wanted_mask(&a, Some(70)));
+        assert!(!wanted_mask(&a, Some(1)) && !wanted_mask(&a, None));
     }
 }

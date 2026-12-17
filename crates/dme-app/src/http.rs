@@ -6,8 +6,12 @@ use dme_core::update;
 pub(crate) const TRIAL_STEPS: u64 = 20;
 const TRIAL_STEP: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(250) };
 
-pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().name(name.to_string()).spawn(work).expect("a thread can be started");
+pub(crate) fn try_spawn(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new().name(name.to_string()).spawn(work).map(|_| ())
+}
+
+pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
+    try_spawn(name, work).is_ok()
 }
 
 pub(crate) fn fetch(address: &str, limit: usize, testing: bool) -> Result<Vec<u8>, String> {
@@ -42,17 +46,58 @@ fn too_large(limit: usize) -> String {
     format!("what came is larger than the {limit} bytes it could be at most")
 }
 
+#[cfg(any(windows, test))]
+const MAX_ZERO_READS: u8 = 2;
+
+#[cfg(any(windows, test))]
+fn read_chunks(
+    limit: usize,
+    mut query: impl FnMut() -> Result<u32, String>,
+    mut read: impl FnMut(&mut [u8]) -> Result<u32, String>,
+    come: &mut dyn FnMut(u64),
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut zero_reads: u8 = 0;
+    loop {
+        let coming = query()?;
+        if coming == 0 {
+            return Ok(body);
+        }
+        let have = body.len();
+        let Some(next_len) = have.checked_add(coming as usize) else {
+            return Err(too_large(limit));
+        };
+        if next_len > limit {
+            return Err(too_large(limit));
+        }
+        body.resize(next_len, 0);
+        let got = read(&mut body[have..])?;
+        let got = (got as usize).min(coming as usize);
+        body.truncate(have + got);
+        if got == 0 {
+            zero_reads += 1;
+            if zero_reads > MAX_ZERO_READS {
+                return Err("the connection closed before the server finished sending".to_string());
+            }
+            continue;
+        }
+        zero_reads = 0;
+        come(body.len() as u64);
+    }
+}
+
 #[cfg(windows)]
 fn get(address: &str, limit: usize, come: &mut dyn FnMut(u64)) -> Result<Vec<u8>, String> {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError};
     use windows_sys::Win32::Networking::WinHttp::{
-        URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DECOMPRESSION_FLAG_DEFLATE, WINHTTP_DECOMPRESSION_FLAG_GZIP,
-        WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
+        WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPTION_DECOMPRESSION,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts,
     };
 
     const PATIENCE: i32 = 20_000;
@@ -95,7 +140,11 @@ fn get(address: &str, limit: usize, come: &mut dyn FnMut(u64)) -> Result<Vec<u8>
 
     let agent = wide(concat!("Dota2ModEnjoyer/", env!("CARGO_PKG_VERSION")));
     unsafe {
-        let session = Handle::of(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0), "getting ready to reach the internet")?;
+        let mut raw_session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+        if raw_session.is_null() && GetLastError() == ERROR_INVALID_PARAMETER {
+            raw_session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null(), null(), 0);
+        }
+        let session = Handle::of(raw_session, "getting ready to reach the internet")?;
         WinHttpSetTimeouts(session.0, PATIENCE, PATIENCE, PATIENCE, PATIENCE);
         let connection = Handle::of(WinHttpConnect(session.0, host.as_ptr(), parts.nPort, 0), "reaching the server")?;
         let request = Handle::of(WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), object.as_ptr(), null(), null(), null(), secure), "asking the server")?;
@@ -115,30 +164,27 @@ fn get(address: &str, limit: usize, come: &mut dyn FnMut(u64)) -> Result<Vec<u8>
         if status != 200 {
             return Err(format!("the server answered {status} where 200 says that all is well"));
         }
-        let mut body = Vec::new();
-        loop {
-            let mut coming = 0u32;
-            if WinHttpQueryDataAvailable(request.0, &mut coming) == 0 {
-                return Err(failed("receiving"));
-            }
-            if coming == 0 {
-                return Ok(body);
-            }
-            let have = body.len();
-            if have + coming as usize > limit {
-                return Err(too_large(limit));
-            }
-            body.resize(have + coming as usize, 0);
-            let mut got = 0u32;
-            if WinHttpReadData(request.0, body[have..].as_mut_ptr().cast(), coming, &mut got) == 0 {
-                return Err(failed("receiving"));
-            }
-            body.truncate(have + got as usize);
-            if got == 0 {
-                return Err("the connection closed before the server finished sending".to_string());
-            }
-            come(body.len() as u64);
-        }
+        let handle = request.0;
+        read_chunks(
+            limit,
+            || {
+                let mut coming = 0u32;
+                if WinHttpQueryDataAvailable(handle, &mut coming) == 0 {
+                    Err(failed("receiving"))
+                } else {
+                    Ok(coming)
+                }
+            },
+            |buf| {
+                let mut got = 0u32;
+                if WinHttpReadData(handle, buf.as_mut_ptr().cast(), buf.len() as u32, &mut got) == 0 {
+                    Err(failed("receiving"))
+                } else {
+                    Ok(got)
+                }
+            },
+            come,
+        )
     }
 }
 
@@ -163,5 +209,46 @@ mod tests {
         assert!(fetch(&address, 64, false).unwrap_err().contains("not an https address"));
         assert!(fetch("http://127.0.0.1:1/update.json", 64, false).unwrap_err().contains("not an https address"), "nothing is asked of the network");
         assert!(fetch(&dir.path().join("missing.json").to_string_lossy(), 64, true).is_err());
+    }
+
+    #[test]
+    fn gzip_trailing_zero_reads_succeed_while_repeated_stalls_fail() {
+        use std::cell::Cell;
+
+        let run_script = |steps: &[(u32, &[u8])]| -> (Result<Vec<u8>, String>, Vec<u64>) {
+            let mut iter = steps.iter().copied();
+            let pending = Cell::new(b"".as_slice());
+            let mut progress = Vec::new();
+            let out = read_chunks(
+                64,
+                || {
+                    let (coming, data) = iter.next().unwrap();
+                    pending.set(data);
+                    Ok(coming)
+                },
+                |buf| {
+                    let data = pending.get();
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(n as u32)
+                },
+                &mut |bytes| progress.push(bytes),
+            );
+            (out, progress)
+        };
+
+        let (out, progress) = run_script(&[(5, b"hello"), (8, b""), (0, b"")]);
+        assert_eq!(out.unwrap(), b"hello");
+        assert_eq!(progress, [5]);
+
+        let (out, _) = run_script(&[(4, b"ok"), (8, b""), (4, b""), (0, b"")]);
+        assert_eq!(out.unwrap(), b"ok");
+
+        let (err, _) = run_script(&[(8, b""), (8, b""), (8, b""), (0, b"")]);
+        let err = err.unwrap_err();
+        assert!(err.contains("connection closed"), "{err}");
+
+        let (out, _) = run_script(&[(8, b""), (8, b""), (2, b"ab"), (8, b""), (8, b""), (0, b"")]);
+        assert_eq!(out.unwrap(), b"ab");
     }
 }

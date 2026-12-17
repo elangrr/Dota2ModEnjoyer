@@ -161,52 +161,77 @@ fn is_gone(deleted: std::io::Result<()>) -> bool {
 
 fn make_room(app: &Path) -> std::io::Result<()> {
     let outgoing = beside(app, OUTGOING);
-    let error = match fs::remove_file(&outgoing) {
+    let error = match fsutil::remove_file_patiently(&outgoing) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => error,
         _ => return Ok(()),
     };
-    let moved = (1..=MOST_ASIDE).map(|number| further_aside(app, number)).any(|further| is_gone(fs::remove_file(&further)) && fs::rename(&outgoing, &further).is_ok());
+    let outgoing_io = fsutil::long_path(&outgoing);
+    let moved = (1..=MOST_ASIDE).map(|number| further_aside(app, number)).any(|further| {
+        let further_io = fsutil::long_path(&further);
+        is_gone(fs::remove_file(further_io.as_ref())) && fs::rename(outgoing_io.as_ref(), further_io.as_ref()).is_ok()
+    });
     if moved { Ok(()) } else { Err(error) }
 }
 
 pub fn install(app: &Path, new: &[u8]) -> Result<()> {
     let (incoming, outgoing) = (beside(app, INCOMING), beside(app, OUTGOING));
-    let written = (|| {
-        let mut file = fs::File::create(&incoming)?;
+    let incoming_io = fsutil::long_path(&incoming);
+    let written = fsutil::patiently(|| {
+        let mut file = fs::File::create(incoming_io.as_ref())?;
         file.write_all(new)?;
         file.sync_all()
-    })();
+    });
     if let Err(error) = written {
-        let _ = fs::remove_file(&incoming);
+        let _ = fsutil::remove_file_patiently(&incoming);
         return Err(Error::io("write", &incoming, error));
     }
     let give_up = |action: &'static str, path: &Path, error: std::io::Error| {
-        let _ = fs::remove_file(&incoming);
+        let _ = fsutil::remove_file_patiently(&incoming);
         Err(Error::io(action, path, error))
     };
     if let Err(error) = make_room(app) {
         return give_up("delete", &outgoing, error);
     }
-    if let Err(error) = fsutil::patiently(|| fs::rename(app, &outgoing)) {
+    if let Err(error) = fsutil::rename_patiently(app, &outgoing) {
         return give_up("move aside", app, error);
     }
-    if let Err(error) = fsutil::patiently(|| fs::rename(&incoming, app)) {
-        let _ = fs::rename(&outgoing, app);
-        return give_up("replace", app, error);
+    replace_executable(&incoming, &outgoing, app)
+}
+
+fn replace_executable(incoming: &Path, outgoing: &Path, app: &Path) -> Result<()> {
+    if let Err(error) = fsutil::rename_patiently(incoming, app) {
+        let rollback = rollback_outgoing(outgoing, app);
+        let _ = fsutil::remove_file_patiently(incoming);
+        if let Err(rollback_err) = rollback {
+            return Err(Error::Refused(format!(
+                "could not replace {} ({error}), and could not put the previous version back ({rollback_err}); your previous app is still at {} — rename it back to {}",
+                app.display(),
+                outgoing.display(),
+                app.file_name().unwrap_or_default().to_string_lossy(),
+            )));
+        }
+        return Err(Error::io("replace", app, error));
     }
     Ok(())
 }
 
+fn rollback_outgoing(outgoing: &Path, app: &Path) -> std::io::Result<()> {
+    fsutil::rename_patiently(outgoing, app)
+}
+
 pub fn clean_up(app: &Path) -> bool {
-    let _ = fs::remove_file(beside(app, INCOMING));
+    let incoming = beside(app, INCOMING);
+    let _ = fs::remove_file(fsutil::long_path(&incoming).as_ref());
     for number in 1..=MOST_ASIDE {
-        let _ = fs::remove_file(further_aside(app, number));
+        let further = further_aside(app, number);
+        let _ = fs::remove_file(fsutil::long_path(&further).as_ref());
     }
     clear_replaced(app)
 }
 
 pub fn clear_replaced(app: &Path) -> bool {
-    is_gone(fs::remove_file(beside(app, OUTGOING)))
+    let outgoing = beside(app, OUTGOING);
+    is_gone(fs::remove_file(fsutil::long_path(&outgoing).as_ref()))
 }
 
 #[cfg(test)]
@@ -416,5 +441,61 @@ mod tests {
         assert!(matches!(install(&app, b"version four"), Err(Error::Io { .. })));
         assert_eq!(fs::read(&app).unwrap(), b"version three");
         assert!(!new.exists() && old.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_and_rollback_wait_when_another_program_briefly_holds_a_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        const FILE_SHARE_READ: u32 = 1;
+        let hold = |path: &Path, ms: u64| {
+            let file = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                drop(file);
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Dota2ModEnjoyer.exe");
+        let incoming = beside(&app, INCOMING);
+        let outgoing = beside(&app, OUTGOING);
+        fs::write(&app, b"version one").unwrap();
+        fs::write(&incoming, b"stale download").unwrap();
+
+        let held = hold(&incoming, 350);
+        install(&app, b"version two").unwrap();
+        held.join().unwrap();
+        assert_eq!(fs::read(&app).unwrap(), b"version two");
+        assert_eq!(fs::read(&outgoing).unwrap(), b"version one");
+
+        fs::remove_file(&app).unwrap();
+        let held = hold(&outgoing, 350);
+        rollback_outgoing(&outgoing, &app).unwrap();
+        held.join().unwrap();
+        assert_eq!(fs::read(&app).unwrap(), b"version one");
+        assert!(!outgoing.exists());
+    }
+
+    #[test]
+    fn failed_replace_surfaces_rollback_failure_with_old_path_and_recovers_when_possible() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Dota2ModEnjoyer.exe");
+        let incoming = beside(&app, INCOMING);
+        let outgoing = beside(&app, OUTGOING);
+
+        fs::write(&outgoing, b"previous").unwrap();
+        let err = replace_executable(&incoming, &outgoing, &app).unwrap_err();
+        assert!(matches!(err, Error::Io { action: "replace", .. }), "got {err:?}");
+        assert_eq!(fs::read(&app).unwrap(), b"previous");
+        assert!(!outgoing.exists());
+
+        fs::remove_file(&app).unwrap();
+        let err = replace_executable(&incoming, &outgoing, &app).unwrap_err();
+        let Error::Refused(msg) = err else { panic!("expected Refused on rollback failure, got {err:?}") };
+        assert!(msg.contains(".old"), "error should tell user about .old: {msg}");
+        assert!(msg.contains("Dota2ModEnjoyer.exe"), "error should name app executable: {msg}");
     }
 }

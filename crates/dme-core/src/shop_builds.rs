@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crate::builds::{Build, Builds, GameTexts};
 use crate::draft::{Rank, Role};
 use crate::items;
@@ -51,16 +49,22 @@ fn format_hero_file(builds: &Builds, texts: &GameTexts, hero: &str, build: &Buil
         }
     }
 
-    let mut core_entries: Vec<(&str, u32)> = build.core(texts).into_iter().map(|item| (item.item.as_str(), item.minute)).collect();
-    core_entries.extend(builds.pro_core(hero, build, texts).into_iter().map(|pro| (pro.item.as_str(), pro.minute)));
+    let (core, non_core) = build.partition_items(texts);
+    let pro_core = builds.pro_core_with(hero, build.role, &core, texts);
+
+    let mut core_entries: Vec<(&str, u32)> = Vec::with_capacity(core.len() + pro_core.len());
+    core_entries.extend(core.iter().map(|item| (item.item.as_str(), item.minute)));
+    core_entries.extend(pro_core.iter().map(|pro| (pro.item.as_str(), pro.minute)));
     core_entries.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(b.0)));
 
-    let mut seen_core: HashSet<String> = HashSet::new();
+    let others = builds.others_with(build, &non_core, &pro_core, &[]);
+    let mut seen_core: Vec<&str> = Vec::with_capacity(core_entries.len() + others.len());
     let (mut early, mut mid, mut late) = (Vec::new(), Vec::new(), Vec::new());
     for (item, minute) in core_entries {
-        if !seen_core.insert(item.to_ascii_lowercase()) {
+        if seen_core.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
             continue;
         }
+        seen_core.push(item);
         if minute < EARLY_BEFORE_MIN {
             early.push(item);
         } else if minute <= LATE_AFTER_MIN {
@@ -70,13 +74,13 @@ fn format_hero_file(builds: &Builds, texts: &GameTexts, hero: &str, build: &Buil
         }
     }
 
-    let others = builds.others(hero, build, texts, &[]);
     let mut other_items: Vec<&str> = Vec::new();
     for other in &others {
         let item = other.item.item.as_str();
-        if !seen_core.insert(item.to_ascii_lowercase()) {
+        if seen_core.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
             continue;
         }
+        seen_core.push(item);
         if late.len() < MOST_PROMOTED_LATE && other.item.minute > LATE_AFTER_MIN {
             late.push(item);
         } else if other_items.len() < MOST_OTHER_ITEMS {
@@ -84,13 +88,16 @@ fn format_hero_file(builds: &Builds, texts: &GameTexts, hero: &str, build: &Buil
         }
     }
 
-    let title = format!("{} - {} (Dota 2 Mod Enjoyer)", build.role.name(), rank.name());
     let mut out = String::with_capacity(1024);
     out.push_str("\"itembuilds\"\r\n{\r\n");
     out.push_str("\t\"author\"\t\t\"Dota 2 Mod Enjoyer\"\r\n");
-    out.push_str(&format!("\t\"hero\"\t\t\t\"{}\"\r\n", escape(hero)));
-    out.push_str(&format!("\t\"Title\"\t\t\t\"{}\"\r\n", escape(&title)));
-    out.push_str("\r\n\t\"Items\"\r\n\t{\r\n");
+    out.push_str("\t\"hero\"\t\t\t\"");
+    escape_into(&mut out, hero);
+    out.push_str("\"\r\n\t\"Title\"\t\t\t\"");
+    escape_into(&mut out, build.role.name());
+    out.push_str(" - ");
+    escape_into(&mut out, rank.name());
+    out.push_str(" (Dota 2 Mod Enjoyer)\"\r\n\r\n\t\"Items\"\r\n\t{\r\n");
     write_section(&mut out, "#DOTA_Item_Build_Starting_Items", &starting);
     write_section(&mut out, "#DOTA_Item_Build_Early_Game", &early);
     write_section(&mut out, "#DOTA_Item_Build_Mid_Items", &mid);
@@ -101,15 +108,28 @@ fn format_hero_file(builds: &Builds, texts: &GameTexts, hero: &str, build: &Buil
 }
 
 fn write_section(out: &mut String, heading: &str, items: &[&str]) {
-    out.push_str(&format!("\t\t\"{heading}\"\r\n\t\t{{\r\n"));
+    out.push_str("\t\t\"");
+    out.push_str(heading);
+    out.push_str("\"\r\n\t\t{\r\n");
     for item in items {
-        out.push_str(&format!("\t\t\t\"item\"\t\t\"{}\"\r\n", escape(item)));
+        out.push_str("\t\t\t\"item\"\t\t\"");
+        escape_into(out, item);
+        out.push_str("\"\r\n");
     }
     out.push_str("\t\t}\r\n");
 }
 
-fn escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
+fn escape_into(out: &mut String, text: &str) {
+    if !text.as_bytes().iter().any(|&b| b == b'\\' || b == b'"') {
+        out.push_str(text);
+        return;
+    }
+    for ch in text.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
 }
 
 #[cfg(test)]
@@ -205,5 +225,88 @@ mod tests {
         assert!(mid_text.contains("\"item_bottle\""), "pro core item included in early game: {mid_text}");
         let fallback_text = std::str::from_utf8(&carry.files[0].1).unwrap();
         assert!(fallback_text.contains("Carry - Archon"), "falls back to most played role when offlane has no build");
+    }
+
+    #[test]
+    fn generated_shop_build_output_is_byte_for_byte_stable() {
+        let (builds, texts) = sample_builds();
+        let generated = generate(&builds, &texts, Rank::Archon, None);
+        assert_eq!(generated.tag, "v1:1700000000:7.42:3:9");
+        let expected = concat!(
+            "\"itembuilds\"\r\n",
+            "{\r\n",
+            "\t\"author\"\t\t\"Dota 2 Mod Enjoyer\"\r\n",
+            "\t\"hero\"\t\t\t\"npc_dota_hero_phantom_assassin\"\r\n",
+            "\t\"Title\"\t\t\t\"Carry - Archon (Dota 2 Mod Enjoyer)\"\r\n",
+            "\r\n",
+            "\t\"Items\"\r\n",
+            "\t{\r\n",
+            "\t\t\"#DOTA_Item_Build_Starting_Items\"\r\n",
+            "\t\t{\r\n",
+            "\t\t\t\"item\"\t\t\"item_tango\"\r\n",
+            "\t\t\t\"item\"\t\t\"item_branches\"\r\n",
+            "\t\t\t\"item\"\t\t\"item_branches\"\r\n",
+            "\t\t\t\"item\"\t\t\"item_branches\"\r\n",
+            "\t\t}\r\n",
+            "\t\t\"#DOTA_Item_Build_Early_Game\"\r\n",
+            "\t\t{\r\n",
+            "\t\t\t\"item\"\t\t\"item_power_treads\"\r\n",
+            "\t\t}\r\n",
+            "\t\t\"#DOTA_Item_Build_Mid_Items\"\r\n",
+            "\t\t{\r\n",
+            "\t\t\t\"item\"\t\t\"item_bfury\"\r\n",
+            "\t\t\t\"item\"\t\t\"item_bkb\"\r\n",
+            "\t\t}\r\n",
+            "\t\t\"#DOTA_Item_Build_Late_Items\"\r\n",
+            "\t\t{\r\n",
+            "\t\t\t\"item\"\t\t\"item_abyssal_blade\"\r\n",
+            "\t\t\t\"item\"\t\t\"item_monkey_king_bar\"\r\n",
+            "\t\t}\r\n",
+            "\t\t\"#DOTA_Item_Build_Other_Items\"\r\n",
+            "\t\t{\r\n",
+            "\t\t}\r\n",
+            "\t}\r\n",
+            "}\r\n",
+        );
+        assert_eq!(std::str::from_utf8(&generated.files[0].1).unwrap(), expected);
+    }
+
+    #[test]
+    fn late_situational_items_promote_up_to_cap_and_duplicates_stay_out() {
+        let mut out = String::new();
+        escape_into(&mut out, r#"a"b\c"#);
+        assert_eq!(out, r#"a\"b\\c"#);
+
+        let file = json!({
+            "format": 2, "made": 1_700_000_000, "source": "STRATZ", "patch": "7.42", "sampled": 500,
+            "items": ["item_boots", "item_a", "item_b", "item_c", "item_d", "item_e", "item_f"],
+            "skills": [],
+            "heroes": {
+                "npc_dota_hero_axe": [{
+                    "role": 2, "pair": 1, "matches": 1000,
+                    "start": [],
+                    "items": [
+                        [0, 6, 900, 450],
+                        [1, 30, 250, 130],
+                        [2, 31, 240, 120],
+                        [3, 32, 230, 115],
+                        [4, 33, 220, 110],
+                        [5, 34, 210, 105],
+                        [6, 18, 200, 100]
+                    ],
+                    "talents": []
+                }]
+            }
+        });
+        let builds = Builds::parse(file.to_string().as_bytes()).unwrap();
+        let generated = generate(&builds, &GameTexts::default(), Rank::Archon, None);
+        let root = Block::document(&generated.files[0].1).block("itembuilds").unwrap();
+        let items = root.block("Items").unwrap();
+        let list = |section: &str| -> Vec<String> {
+            items.block(section).unwrap().pairs().filter_map(|p| p.value.as_str().map(|v| String::from_utf8_lossy(v).into_owned())).collect()
+        };
+        assert_eq!(list("#DOTA_Item_Build_Early_Game"), ["item_boots"]);
+        assert_eq!(list("#DOTA_Item_Build_Late_Items"), ["item_a", "item_b", "item_c"]);
+        assert_eq!(list("#DOTA_Item_Build_Other_Items"), ["item_d", "item_e", "item_f"]);
     }
 }

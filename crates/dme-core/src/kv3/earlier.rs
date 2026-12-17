@@ -1,10 +1,9 @@
-use super::{MAX_DEPTH, MAX_PREALLOC, StringTable, TRAILER, Value, align, checked_take, kind, lz4, read_c_strings, u32_at_what};
+use super::{KIND_MASK, MARK, MAX_DEPTH, MAX_PREALLOC, SUBTYPE, StringTable, TRAILER, Value, align, checked_take, kind, lz4, read_c_strings, u32_at_what};
 use crate::error::{Error, Result};
 
 const WHAT: &str = "a compiled particle file";
 
-const LONG_ARRAY: u8 = 10;
-const MARK: u8 = 0x80;
+const LONG_ARRAY: u8 = kind::LONG_ARRAY;
 
 mod at {
     pub const COMPRESSION: usize = 20;
@@ -85,7 +84,8 @@ pub fn read(block: &[u8]) -> Result<Document> {
         return Err(Error::format(WHAT, "its values do not end where they should"));
     }
 
-    let mut reader = Reader { strings: Vec::new(), bytes, ints, eights, kinds: &[], at: [0; 4] };
+    let nodes_left = buffer.len().saturating_mul(16).max(65_536);
+    let mut reader = Reader { strings: Vec::new(), bytes, ints, eights, kinds: &[], at: [0; 4], nodes_left };
     let count = usize::try_from(reader.int()?).map_err(|_| Error::format(WHAT, "it has fewer than no strings"))?;
     let (strings, kinds) = read_c_strings(rest, count, WHAT)?;
     reader.strings = strings;
@@ -104,6 +104,7 @@ struct Reader<'b> {
     eights: &'b [u8],
     kinds: &'b [u8],
     at: [usize; 4],
+    nodes_left: usize,
 }
 
 const BYTES: usize = 0;
@@ -147,15 +148,31 @@ impl<'b> Reader<'b> {
         if depth >= MAX_DEPTH {
             return Err(Error::format(WHAT, "its values are nested too deeply"));
         }
+        if self.nodes_left == 0 {
+            return Err(Error::format(WHAT, "it has too many values for its size"));
+        }
+        self.nodes_left -= 1;
         let (of, mark) = match of {
             Some(of) => (of, None),
-            None => match self.next(KINDS, 1)?[0] {
-                marked if marked & MARK != 0 => (marked & !MARK, Some(self.next(KINDS, 1)?[0])),
-                plain => (plain, None),
-            },
+            None => {
+                let raw = self.next(KINDS, 1)?[0];
+                if raw & SUBTYPE != 0 {
+                    return Err(Error::format(WHAT, "a value carries a subtype flag, which this tool does not know"));
+                }
+                let mark = if raw & MARK != 0 { Some(self.next(KINDS, 1)?[0]) } else { None };
+                (raw & KIND_MASK, mark)
+            }
         };
         let value = match of {
-            kind::NULL | kind::TRUE | kind::FALSE | kind::INT_ZERO | kind::INT_ONE | kind::DOUBLE_ZERO | kind::DOUBLE_ONE => Value::Plain(of),
+            kind::NULL
+            | kind::TRUE
+            | kind::FALSE
+            | kind::INT_ZERO
+            | kind::INT_ONE
+            | kind::DOUBLE_ZERO
+            | kind::DOUBLE_ONE
+            | kind::UINT64_ZERO
+            | kind::UINT64_ONE => Value::Plain(of),
             kind::BOOL => match self.next(BYTES, 1)?[0] {
                 byte @ (0 | 1) => Value::Bool(byte == 1),
                 _ => return Err(Error::format(WHAT, "a yes or no is neither")),
@@ -178,22 +195,27 @@ impl<'b> Reader<'b> {
                 let len = self.len()?;
                 let mut members = Vec::with_capacity(len.min(MAX_PREALLOC));
                 for _ in 0..len {
-                    let name = self.string()?.ok_or_else(|| Error::format(WHAT, "a member has no name"))?;
+                    let name = self.string()?.unwrap_or_default();
                     members.push((name, self.value(None, depth + 1)?));
                 }
                 Value::Object(members)
             }
             LONG_ARRAY | kind::SHORT_ARRAY => {
                 let len = if of == LONG_ARRAY { self.len()? } else { usize::from(self.next(BYTES, 1)?[0]) };
-                let items = self.next(KINDS, 1)?[0];
-                if items & MARK != 0 {
-                    return Err(Error::format(WHAT, "an array's items are marked, which this tool does not know"));
+                let items_raw = self.next(KINDS, 1)?[0];
+                if items_raw & SUBTYPE != 0 {
+                    return Err(Error::format(WHAT, "an array's items carry a subtype flag, which this tool does not know"));
                 }
+                let item_mark = if items_raw & MARK != 0 { Some(self.next(KINDS, 1)?[0]) } else { None };
+                let items = items_raw & KIND_MASK;
                 let mut values = Vec::with_capacity(len.min(MAX_PREALLOC));
                 for _ in 0..len {
                     values.push(self.value(Some(items), depth + 1)?);
                 }
-                Value::Typed(of, items, values)
+                match item_mark {
+                    Some(mark) => Value::TypedMarked(of, items, mark, values),
+                    None => Value::Typed(of, items, values),
+                }
             }
             other => return Err(Error::format(WHAT, format!("it has a value of kind {other}, which this tool does not know"))),
         };
@@ -236,8 +258,11 @@ impl Writer {
             Value::String(_) => kind::STRING,
             Value::Array(_) => kind::ARRAY,
             Value::Object(_) => kind::OBJECT,
-            Value::Typed(kind @ (LONG_ARRAY | kind::SHORT_ARRAY), _, _) => *kind,
-            Value::Typed(..) | Value::Marked(..) => return Err(Error::format(WHAT, "it has a value that these versions are not known to write")),
+            Value::Typed(kind @ (LONG_ARRAY | kind::SHORT_ARRAY), _, _)
+            | Value::TypedMarked(kind @ (LONG_ARRAY | kind::SHORT_ARRAY), _, _, _) => *kind,
+            Value::Typed(..) | Value::TypedMarked(..) | Value::Marked(..) => {
+                return Err(Error::format(WHAT, "it has a value that these versions are not known to write"));
+            }
         };
         match (of, mark) {
             (Some(of), None) if of == kind => {}
@@ -266,29 +291,48 @@ impl Writer {
                 self.objects += 1;
                 self.int(members.len() as i32);
                 for (name, value) in members {
-                    let index = self.string(name);
+                    let index = if name.is_empty() { -1 } else { self.string(name) };
                     self.int(index);
                     self.value(value, None)?;
                 }
             }
             Value::Typed(kind, items_kind, items) => {
-                self.arrays += 1;
-                if *kind == LONG_ARRAY {
-                    self.int(items.len() as i32);
-                } else {
-                    self.bytes.push(u8::try_from(items.len()).map_err(|_| Error::format(WHAT, "a short array would have more than 255 items"))?);
-                }
-                self.kinds.push(*items_kind);
-                for item in items {
-                    self.value(item, Some(*items_kind))?;
-                }
+                self.write_typed(*kind, *items_kind, None, items)?;
             }
+            Value::TypedMarked(kind, items_kind, item_mark, items) => {
+                self.write_typed(*kind, *items_kind, Some(*item_mark), items)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_typed(&mut self, kind: u8, items_kind: u8, item_mark: Option<u8>, items: &[Value]) -> Result<()> {
+        self.arrays += 1;
+        if kind == LONG_ARRAY {
+            self.int(items.len() as i32);
+        } else {
+            self.bytes.push(u8::try_from(items.len()).map_err(|_| Error::format(WHAT, "a short array would have more than 255 items"))?);
+        }
+        match item_mark {
+            Some(mark) => self.kinds.extend_from_slice(&[items_kind | MARK, mark]),
+            None => self.kinds.push(items_kind),
+        }
+        for item in items {
+            self.value(item, Some(items_kind))?;
         }
         Ok(())
     }
 }
 
 impl Document {
+    pub(crate) fn into_parts(self) -> (Vec<u8>, Vec<String>, Value) {
+        (self.header, self.strings, self.root)
+    }
+
+    pub(crate) fn from_parts(header: Vec<u8>, strings: Vec<String>, root: Value) -> Self {
+        Document { header, strings, root }
+    }
+
     #[cfg(test)]
     pub(crate) fn made(version: u8, compression: u32, root: Value) -> Document {
         let mut header = vec![version, b'3', b'V', b'K'];
@@ -451,6 +495,10 @@ mod tests {
         let mut typed = Document::made(2, UNPACKED, Value::Typed(LONG_ARRAY, kind::INT32, vec![Value::Int(kind::INT32, 1)])).write().unwrap();
         typed[68..72].copy_from_slice(&i32::MAX.to_le_bytes());
         assert!(read(&typed).is_err(), "huge LONG_ARRAY length must error without OOM");
+
+        let mut plain_typed = Document::made(2, UNPACKED, Value::Typed(LONG_ARRAY, kind::INT_ZERO, vec![Value::Plain(kind::INT_ZERO)])).write().unwrap();
+        plain_typed[68..72].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(read(&plain_typed).is_err(), "huge LONG_ARRAY of Plain values must error without OOM");
 
         let mut deep = Value::Plain(kind::INT_ZERO);
         for _ in 0..=MAX_DEPTH {

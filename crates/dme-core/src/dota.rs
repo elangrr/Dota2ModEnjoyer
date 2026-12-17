@@ -23,7 +23,7 @@ pub struct GameVersion {
 impl DotaInstall {
     pub fn at(root: impl Into<PathBuf>) -> Result<DotaInstall> {
         let install = DotaInstall { root: root.into() };
-        if install.exe().is_file() {
+        if fsutil::long_path(&install.exe()).is_file() {
             Ok(install)
         } else {
             Err(Error::NotDota(install.root))
@@ -122,7 +122,12 @@ impl DotaInstall {
     }
 
     pub fn steam_is_busy(&self) -> bool {
-        let Some(bytes) = self.app_manifest().and_then(|path| std::fs::read(path).ok()) else { return false };
+        let Some(bytes) = self
+            .app_manifest()
+            .and_then(|path| std::fs::read(fsutil::long_path(&path).as_ref()).ok())
+        else {
+            return false;
+        };
         parse_state_flags(&bytes).is_some_and(|flags| flags != FULLY_INSTALLED)
     }
 }
@@ -150,7 +155,7 @@ fn parse_steam_inf(text: &str) -> Option<GameVersion> {
 fn library_folders(steam: &Path) -> Vec<PathBuf> {
     let mut libraries = vec![steam.to_path_buf()];
     let list = steam.join("steamapps").join("libraryfolders.vdf");
-    if let Ok(bytes) = std::fs::read(&list) {
+    if let Ok(bytes) = std::fs::read(fsutil::long_path(&list).as_ref()) {
         for path in parse_library_folders(&bytes) {
             push_unique(&mut libraries, path);
         }
@@ -197,7 +202,7 @@ pub(crate) fn steam_folders() -> Vec<PathBuf> {
 
     let mut folders = Vec::new();
     for folder in from_registry.chain([PathBuf::from(r"C:\Program Files (x86)\Steam")]) {
-        if folder.is_dir() {
+        if fsutil::long_path(&folder).is_dir() {
             push_unique(&mut folders, folder);
         }
     }

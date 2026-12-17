@@ -17,8 +17,9 @@ target\release\dme.exe dev try-all              builds every pick in memory; 0 F
 `cargo build --release` builds both programs: `target\release\Dota2ModEnjoyer.exe` and
 `target\release\dme.exe`. Each is one file that needs nothing else beside it.
 
-The release profile leaves the names of the functions in the programs (`strip = false`). With
-them taken out the app is 9 MB smaller, and Microsoft's virus scanner took it for malware.
+The release profile uses thin link-time optimization (`lto = "thin"`) and leaves the names of
+the functions in the programs (`strip = false`). With those names taken out the app is 9 MB
+smaller, and Microsoft's virus scanner took it for malware.
 
 Both files say their name, maker and version to Windows, and the app's file wears the logo
 (`assets/icon.ico`). That is compiled in by `windres`, which comes with the MinGW tools. If
@@ -50,9 +51,11 @@ dme dev effects                 how the game describes ability effects worn apar
 dme dev sounds                  write every file of sound events again and compare; make the heroes' sounds for every item
 dme dev bodies                  where Play puts the bodies that items give heroes, and the models of their forms
 dme dev particles               write every particle file of an earlier version again and compare; what holds each emblem's effect
+dme dev builds <file>           read a builds.json against the game and report missing names, pictures or talents (--hero for one)
 dme dev values <path>           print the values of a compiled file (a particle file, a file of sound events); --member for one of them
 dme dev compare                 list exactly what the installed mod package changes
 dme dev item 595                print one item as the game stores it (--from <vpk> for the mod package)
+dme dev extract <path> <out>    copy one file out of the game's archive (--from <vpk> for another archive)
 dme dev picture <image> <png>   write one of the game's pictures as a PNG file
 dme dev name <text>             look a text up in one of the game's name files
 dme dev find <text>             list the files in the game's archive whose path contains a text
@@ -70,7 +73,8 @@ Dota2ModEnjoyer.exe --data-dir scratch --screenshot out.png --size 1180x760 --op
 
 To try Play and "Back to normal Dota" without touching the real game, point both programs at a
 copy of the game's small files with `--dota <folder> --data-dir <folder>`, and give the app
-`--no-start`. [SPEC.md](SPEC.md), section 3.13, lists the options.
+`--no-start`. Pass `--no-glass` to start with a plain window instead of frosted glass, even when
+settings have frosted glass on. [SPEC.md](SPEC.md), section 3.13, lists the options.
 
 Such a window leaves your clipboard and your browser alone. What it would copy, such as a share
 code or the details of a problem, goes to `copied.txt` in its data folder, and an address it

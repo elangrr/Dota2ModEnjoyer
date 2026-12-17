@@ -13,7 +13,7 @@ use dme_core::items::{self, Item, ItemSet, ItemsGame, Style};
 use dme_core::loadout::{self, Loadout};
 use dme_core::names::Names;
 use dme_core::vpk::Archive;
-use dme_core::{catalog, launch, map_effect, process, trees};
+use dme_core::{catalog, launch, map_effect, process, trails, trees};
 
 const PICK_FORMS: &str = "A pick is written HERO=SET (axe=armor_of_the_shattered_vanguard), \
      HERO.SLOT=ITEM (axe.weapon=9040) or SLOT=ITEM (courier=10003)";
@@ -81,8 +81,14 @@ enum Command {
     ///
     /// The world's fx_ slots take the effect an event had for one kind of thing, for the
     /// heroes of `dme effects-for`: fx_teleport=17482:2 is that event's third level. `dme
-    /// world` lists them. emblem=12996 puts the glow of an event's emblem around those heroes.
-    /// They are the heroes something is picked for, unless `dme effects-for` says otherwise.
+    /// world` lists them. emblem=12996 puts the glow of an event's emblem around those heroes,
+    /// and trail=ethereal_flame (or trail=ethereal_flame:pyroclastic / trail=ethereal_flame:1)
+    /// adds a walk trail (`dme items trail` lists all trails and Prismatic colours). They go on
+    /// the heroes something is picked for, unless `dme effects-for` says otherwise.
+    ///
+    /// A hero can also be given a whole-hero special effect: axe.hero_effect=15:midas_gold (or
+    /// axe.hero_effect=15:3). `dme effects` lists them and marks which ones take Prismatic
+    /// colours.
     ///
     /// An item can be given an effect on top of its own, the way a gem gives one in Dota:
     /// "courier=10003,effect=15". `dme effects` lists them.
@@ -108,9 +114,18 @@ enum Command {
         /// the game. An experiment: Dota may keep the settings afterwards.
         #[arg(long)]
         low_end: bool,
+        /// Preload the match map on launch (-map dota) so connecting to a match does not freeze.
+        #[arg(long)]
+        map_dota: bool,
+        /// Skip the intro video (-novid).
+        #[arg(long)]
+        novid: bool,
+        /// Ask Windows for high CPU priority (-high).
+        #[arg(long)]
+        high: bool,
     },
-    /// Choose which heroes get the effects of events (fx_ picks) and an emblem. They go on
-    /// the default items of those heroes, so they show on whoever plays one of them.
+    /// Choose which heroes get the effects of events (fx_ picks), an emblem and a walk trail.
+    /// They go on the default items of those heroes, so they show on whoever plays one of them.
     ///
     ///   picked           the heroes you picked something for (what there is unless you choose)
     ///   every            every hero
@@ -159,7 +174,10 @@ fn main() -> Result<()> {
         Command::Effects => list_effects(&engine.dota),
         Command::Items { place, slot } => list_items(&engine.dota, &place, slot.as_deref()),
         Command::Apply { picks } => apply(&engine, &picks),
-        Command::Play { no_start, low_end } => play(&engine, !no_start, low_end),
+        Command::Play { no_start, low_end, map_dota, novid, high } => {
+            let options = launch::LaunchOptions { low_end, map_dota, novid, high, ..launch::LaunchOptions::default() };
+            play(&engine, !no_start, &options)
+        }
         Command::Restore { forget } => restore(&engine, forget),
         Command::EffectsFor { choice } => effects_for(&engine, choice.as_deref()),
         Command::Dev(command) => dev::run(&engine.dota, command),
@@ -220,8 +238,11 @@ impl Place {
         let slot = slot.trim().to_ascii_lowercase();
         let hero = hero.map(|hero| known_hero(game, hero)).transpose()?;
         let for_effects = hero.as_deref().is_some_and(|hero| items::effects_slot(&slot).is_some() && game.effects_slots(hero).contains(&slot));
-        let of_ours = hero.is_none() && (effects::kind_of(&slot).is_some() || [trees::SLOT, effects::EMBLEM_SLOT, map_effect::SLOT].contains(&slot.as_str()));
-        if for_effects || of_ours || game.default_item(hero.as_deref(), &slot).is_some() {
+        let for_hero_effect = hero.is_some() && slot == apply::HERO_EFFECT_SLOT;
+        let of_ours = hero.is_none()
+            && (effects::kind_of(&slot).is_some()
+                || [trees::SLOT, trails::SLOT, effects::EMBLEM_SLOT, map_effect::SLOT].contains(&slot.as_str()));
+        if for_effects || for_hero_effect || of_ours || game.default_item(hero.as_deref(), &slot).is_some() {
             return Ok(Place { hero, slot });
         }
         match &hero {
@@ -258,6 +279,14 @@ impl Place {
         self.hero.is_none() && self.slot == trees::SLOT
     }
 
+    fn is_for_trails(&self) -> bool {
+        self.hero.is_none() && self.slot == trails::SLOT
+    }
+
+    fn is_for_hero_effect(&self) -> bool {
+        self.hero.is_some() && self.slot == apply::HERO_EFFECT_SLOT
+    }
+
     fn is_for_an_emblem(&self) -> bool {
         self.hero.is_none() && self.slot == effects::EMBLEM_SLOT
     }
@@ -267,7 +296,12 @@ impl Place {
     }
 
     fn shows_an_item(&self) -> bool {
-        let of_its_own_kind = self.event_kind().is_some() || self.is_for_trees() || self.is_for_an_emblem() || self.is_for_the_map();
+        let of_its_own_kind = self.event_kind().is_some()
+            || self.is_for_trees()
+            || self.is_for_trails()
+            || self.is_for_hero_effect()
+            || self.is_for_an_emblem()
+            || self.is_for_the_map();
         !of_its_own_kind && !(self.hero.is_some() && items::effects_slot(&self.slot).is_some())
     }
 
@@ -302,7 +336,12 @@ fn known_hero(game: &ItemsGame<'_>, name: &str) -> Result<String> {
 
 fn is_world_slot(game: &ItemsGame<'_>, name: &str) -> bool {
     let name = name.trim();
-    game.world_slots().iter().any(|slot| slot.eq_ignore_ascii_case(name)) || effects::kind_of(name).is_some() || name.eq_ignore_ascii_case(trees::SLOT)
+    game.world_slots().iter().any(|slot| slot.eq_ignore_ascii_case(name))
+        || effects::kind_of(name).is_some()
+        || name.eq_ignore_ascii_case(trees::SLOT)
+        || name.eq_ignore_ascii_case(trails::SLOT)
+        || name.eq_ignore_ascii_case(effects::EMBLEM_SLOT)
+        || name.eq_ignore_ascii_case(map_effect::SLOT)
 }
 
 pub(crate) fn written(pick: &Pick) -> String {
@@ -345,8 +384,11 @@ fn status(engine: &Engine) -> Result<()> {
     for pick in &status.picks {
         println!("Pick:     {}", written(pick));
     }
+    if !status.shop_builds_tag.is_empty() {
+        println!("Builds:   in-game shop builds ({})", status.shop_builds_tag);
+    }
     if !saved.effects_for().is_usual() {
-        println!("Effects:  the effects of events and an emblem go on {}", effects_for_words(saved.effects_for()));
+        println!("Effects:  the effects of events, an emblem and a walk trail go on {}", effects_for_words(saved.effects_for()));
     }
     if saved.is_put_away() {
         println!("Away:     {} picks are put away. `dme play` brings them back.", saved.kept_away().len());
@@ -421,6 +463,15 @@ fn world(dota: &DotaInstall) -> Result<()> {
     let data = GameData::load(dota)?;
     let game = ItemsGame::parse(&data.items_game)?;
     println!("{:<28} {:<44} items to pick from", "slot", "what the game shows there normally");
+    let available_trails: Vec<&trails::Trail> = trails::TRAILS.iter().filter(|trail| trail.is_there(&data.archive)).collect();
+    let colorable_trails = available_trails.iter().filter(|trail| trail.is_colorable()).count();
+    println!(
+        "{:<28} {:<44} {} ({colorable_trails} with Prismatic colours)",
+        trails::SLOT,
+        "no walk trail",
+        available_trails.len()
+    );
+    println!("{:<28} {:<44} {}", effects::EMBLEM_SLOT, "no emblem", emblems(&game).len());
     let mut fixed = Vec::new();
     for &slot in game.world_slots() {
         match game.default_item(None, slot) {
@@ -431,7 +482,6 @@ fn world(dota: &DotaInstall) -> Result<()> {
             None => fixed.push(slot),
         }
     }
-    println!("{:<28} {:<44} {}", effects::EMBLEM_SLOT, "no emblem", emblems(&game).len());
     for kind in effects::KINDS {
         let events = events_for(&game, kind).len();
         if events > 0 {
@@ -459,11 +509,16 @@ fn list_effects(dota: &DotaInstall) -> Result<()> {
     for effect in game.attached_effects() {
         let Some(name) = effect_name(&data, effect) else { continue };
         let made_for = if effect.is_for_couriers() { "couriers" } else { "anything" };
-        println!("{:<7} {made_for:<10} {name}", effect.id);
+        let prismatic = if trails::is_colorable_attached_effect(effect) { "   [prismatic colors]" } else { "" };
+        println!("{:<7} {made_for:<10} {name}{prismatic}", effect.id);
         listed += 1;
     }
     println!("\n{listed} effects. Put one on an item by writing it after it: dme apply \"courier=<item>,effect=<number or name>\"");
-    println!("On what a hero wears, the effects made for couriers are an experiment.");
+    println!(
+        "Or put one on a whole hero: dme apply <hero>.hero_effect=<number or name>[:1..={} or colour name]",
+        trails::PRISMATIC_COLORS.len()
+    );
+    println!("On what a hero wears, the effects made for couriers are an experiment. See Prismatic colours with: dme items trail");
     Ok(())
 }
 
@@ -485,6 +540,43 @@ fn list_items(dota: &DotaInstall, place: &str, slot: Option<&str>) -> Result<()>
             println!("{:<7} {}", kind.id, kind.name);
         }
         println!("\nAn experiment: these are the leaves of Valve's seasonal terrains. Put them on the trees of the normal map with: dme apply trees=<name from the left column>");
+        return Ok(());
+    }
+    if place.is_for_trails() {
+        let found: Vec<&trails::Trail> = trails::TRAILS.iter().filter(|trail| trail.is_there(&data.archive)).collect();
+        let colorable = found.iter().filter(|trail| trail.is_colorable()).count();
+        for trail in &found {
+            let tag = if trail.is_colorable() { "   [prismatic colors]" } else { "" };
+            println!("{:<22} {}{tag}", trail.id, trail.name);
+        }
+        println!("\nPrismatic colours (add :N, :colour, or ,color=colour to a colourable trail or hero_effect):");
+        println!("  {:>2}   {:<20} Signature default", 0, "default");
+        for color in trails::PRISMATIC_COLORS {
+            println!("  {:>2}   {:<20} {}", color.index, color.id, color.name);
+        }
+        println!(
+            "\n{} walk trails ({colorable} with Prismatic colours). Put one on the heroes of dme effects-for with:",
+            found.len()
+        );
+        println!("  dme apply trail=<name from the left column>");
+        println!("  dme apply trail=<name from the left column>:<1..={} or colour name>", trails::PRISMATIC_COLORS.len());
+        return Ok(());
+    }
+    if place.is_for_hero_effect() {
+        let short = place.written(".");
+        println!("{:<7} {:<10} name", "number", "made for");
+        let mut listed = 0;
+        for effect in game.attached_effects() {
+            let Some(name) = effect_name(&data, effect) else { continue };
+            let made_for = if effect.is_for_couriers() { "couriers" } else { "anything" };
+            let prismatic = if trails::is_colorable_attached_effect(effect) { "   [prismatic colors]" } else { "" };
+            println!("{:<7} {made_for:<10} {name}{prismatic}", effect.id);
+            listed += 1;
+        }
+        println!(
+            "\n{listed} whole-hero effects. Use one with: dme apply {short}=<number or name>[:1..={} or colour name]",
+            trails::PRISMATIC_COLORS.len()
+        );
         return Ok(());
     }
     if let Some(kind) = place.event_kind() {
@@ -580,16 +672,7 @@ fn apply(engine: &Engine, wanted: &[String]) -> Result<()> {
             owner = Some(&change.hero);
             println!("{}", change.hero.as_deref().map_or("world", items::hero_short_name));
         }
-        let item = game.item(&change.item_id);
-        let name = item.map_or(change.item_name.as_str(), |item| data.item_name(item));
-        let style = match effects::kind_of(&change.slot).filter(|_| change.hero.is_none()) {
-            Some(kind) => item.filter(|item| effects::variants(item, kind).len() > 1).map(|_| level_name(change.style)),
-            None => item.filter(|_| change.style > 0).and_then(|item| data.style_names(item).into_iter().nth(change.style as usize)),
-        };
-        let style = style.map(|name| format!(" ({name})")).unwrap_or_default();
-        let effect = pick.effect.and_then(|id| game.attached_effect(id));
-        let effect = effect.map(|effect| format!(" + {}", effect_name(&data, effect).unwrap_or(effect.system))).unwrap_or_default();
-        println!("  {:<26} {name}{style}{effect}", change.slot);
+        println!("  {:<26} {}", change.slot, change_summary(&game, &data, pick, change));
     }
     for skipped in &left_out {
         println!("left out: {} ({})", skipped.item_name, skipped.reason);
@@ -616,16 +699,48 @@ fn apply(engine: &Engine, wanted: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn change_summary(game: &ItemsGame<'_>, data: &GameData, pick: &Pick, change: &apply::Change) -> String {
+    let is_hero_effect = change.hero.is_some() && change.slot.eq_ignore_ascii_case(apply::HERO_EFFECT_SLOT);
+    let is_trail = change.hero.is_none() && change.slot.eq_ignore_ascii_case(trails::SLOT);
+    let is_trees = change.hero.is_none() && change.slot.eq_ignore_ascii_case(trees::SLOT);
+    let item = if is_hero_effect || is_trail || is_trees { None } else { game.item(&change.item_id) };
+    let name = if is_hero_effect {
+        change
+            .item_id
+            .parse::<u32>()
+            .ok()
+            .and_then(|id| game.attached_effect(id))
+            .and_then(|effect| effect_name(data, effect))
+            .unwrap_or(change.item_name.as_str())
+    } else if is_trail {
+        trails::kind(&change.item_id).map_or(change.item_name.as_str(), |trail| trail.name)
+    } else {
+        item.map_or(change.item_name.as_str(), |item| data.item_name(item))
+    };
+    let style = if is_trail || is_hero_effect {
+        trails::prismatic_color(change.style).map(|color| color.name.to_string())
+    } else {
+        match effects::kind_of(&change.slot).filter(|_| change.hero.is_none()) {
+            Some(kind) => item.filter(|item| effects::variants(item, kind).len() > 1).map(|_| level_name(change.style)),
+            None => item.filter(|_| change.style > 0).and_then(|item| data.style_names(item).into_iter().nth(change.style as usize)),
+        }
+    };
+    let style = style.map(|name| format!(" ({name})")).unwrap_or_default();
+    let effect = pick.effect.and_then(|id| game.attached_effect(id));
+    let effect = effect.map(|effect| format!(" + {}", effect_name(data, effect).unwrap_or(effect.system))).unwrap_or_default();
+    format!("{name}{style}{effect}")
+}
+
 fn say_if_nobody_gets_them(picks: &[Pick], effects_for: &EffectsFor) {
     if apply::reach_nobody(picks, effects_for) {
-        println!("note: no hero gets the effects of events or the emblem, for they go on {}. Pick something for a hero, or: dme effects-for every", effects_for_words(effects_for));
+        println!("note: no hero gets the effects of events, emblem or walk trail, for they go on {}. Pick something for a hero, or: dme effects-for every", effects_for_words(effects_for));
     }
 }
 
 fn effects_for(engine: &Engine, choice: Option<&str>) -> Result<()> {
     let mut saved = engine.loadout();
     let Some(choice) = choice else {
-        println!("The effects of events and an emblem go on {}.", effects_for_words(saved.effects_for()));
+        println!("The effects of events, an emblem and a walk trail go on {}.", effects_for_words(saved.effects_for()));
         return Ok(());
     };
     let wanted = match choice.trim().to_ascii_lowercase().as_str() {
@@ -644,7 +759,7 @@ fn effects_for(engine: &Engine, choice: Option<&str>) -> Result<()> {
     };
     saved.set_effects_for(wanted);
     saved.save(&engine.loadout_file())?;
-    println!("The effects of events and an emblem go on {}. They are put in the game at the next apply or play.", effects_for_words(saved.effects_for()));
+    println!("The effects of events, an emblem and a walk trail go on {}. They are put in the game at the next apply or play.", effects_for_words(saved.effects_for()));
     Ok(())
 }
 
@@ -657,18 +772,22 @@ fn effects_for_words(effects_for: &EffectsFor) -> String {
     }
 }
 
-fn play(engine: &Engine, start: bool, low_end: bool) -> Result<()> {
+fn play(engine: &Engine, start: bool, options: &launch::LaunchOptions) -> Result<()> {
     let mut saved = engine.loadout();
-    if saved.is_put_away() {
+    let was_put_away = saved.is_put_away();
+    if was_put_away {
         saved.bring_back();
+    }
+    let ready = engine.make_ready(saved.picks(), saved.effects_for())?;
+    if was_put_away {
         saved.save(&engine.loadout_file())?;
         println!("Brought back the picks you had put away.");
     }
-    match engine.make_ready(saved.picks(), saved.effects_for())? {
+    match ready {
         Ready::Already => println!("Your {} picks are in the game already.", saved.len()),
         Ready::Applied(applied) => println!(
             "Put your {} picks in the game ({:.1} MB written).",
-            applied.changes.len(),
+            saved.len(),
             applied.package_len as f64 / 1_048_576.0
         ),
         Ready::Normal(_) => println!("You have no picks, so Dota 2 is as Valve ships it. Pick something with: dme apply"),
@@ -681,10 +800,24 @@ fn play(engine: &Engine, start: bool, low_end: bool) -> Result<()> {
         println!("Dota 2 is running already.");
         return Ok(());
     }
-    launch::start_dota(launch::settings(low_end))?;
-    match low_end {
-        true => println!("Asked Steam to start Dota 2 with its lightest video settings."),
-        false => println!("Asked Steam to start Dota 2."),
+    launch::start_dota_with(options)?;
+    let mut extras = Vec::new();
+    if options.map_dota {
+        extras.push("-map dota");
+    }
+    if options.novid {
+        extras.push("-novid");
+    }
+    if options.high {
+        extras.push("-high");
+    }
+    if options.low_end {
+        extras.push("lightest video settings");
+    }
+    if extras.is_empty() {
+        println!("Asked Steam to start Dota 2.");
+    } else {
+        println!("Asked Steam to start Dota 2 ({}).", extras.join(", "));
     }
     Ok(())
 }
@@ -696,11 +829,109 @@ fn read_pick(game: &ItemsGame<'_>, data: &GameData, text: &str) -> Result<SetPic
     if what.is_empty() {
         bail!("{text:?} names nothing after the = sign. {PICK_FORMS}.");
     }
-    if color.is_some() {
-        bail!("colours are gone: Dota's servers decide the colour of a gem, so it never showed in a match. Leave out color=...");
-    }
 
     let one_item = |place: Place| -> Result<SetPicks> {
+        if place.is_for_trails() {
+            if effect.is_some() {
+                bail!("walk trails take no extra effect");
+            }
+            let (trail_text, named_color) = if style.is_none()
+                && let Some((name, suffix)) = what.rsplit_once(':')
+            {
+                (name.trim(), Some(suffix.trim()))
+            } else {
+                (what, None)
+            };
+            if trail_text.is_empty() {
+                bail!("{text:?} names nothing before ':'. {PICK_FORMS}.");
+            }
+            if (style.is_some() || named_color.is_some()) && color.is_some() {
+                bail!("name a Prismatic colour only once (either :colour or ,color=...)");
+            }
+            let trail = find_trail(trail_text)?;
+            let chosen_style = if let Some(n) = style {
+                if n > 0 && !trail.is_colorable() {
+                    bail!("{} has a fixed colour and does not take Prismatic colours", trail.name);
+                }
+                if !trail.has_style(n) {
+                    bail!(
+                        "there is no Prismatic colour {n} (use 0 for default, or 1..={}). See them with: dme items trail",
+                        trails::PRISMATIC_COLORS.len()
+                    );
+                }
+                n
+            } else if let Some(raw_color) = named_color.or(color) {
+                let n = parse_prismatic_color(raw_color)?;
+                if n > 0 && !trail.is_colorable() {
+                    bail!("{} has a fixed colour and does not take Prismatic colours", trail.name);
+                }
+                n
+            } else {
+                trails::canonical_legacy(trail_text).map_or(0, |(_, legacy_style)| legacy_style)
+            };
+            return Ok(SetPicks {
+                picks: vec![Pick::world(trails::SLOT, trail.id).styled(chosen_style)],
+                skipped: Vec::new(),
+            });
+        }
+        if place.is_for_hero_effect() {
+            if effect.is_some() {
+                bail!("hero effects take no extra effect");
+            }
+            if style.is_some() && color.is_some() {
+                bail!("name a Prismatic colour only once (either :colour or ,color=...)");
+            }
+            let (id, named_color) = if style.is_none() && what.contains(':') {
+                match find_effect(game, data, what) {
+                    Ok(id) => (id, None),
+                    Err(whole_err) => {
+                        let Some((name, suffix)) = what.rsplit_once(':') else { return Err(whole_err) };
+                        let name = name.trim();
+                        if name.is_empty() {
+                            bail!("{text:?} names nothing before ':'. {PICK_FORMS}.");
+                        }
+                        match find_effect(game, data, name) {
+                            Ok(id) => (id, Some(suffix.trim())),
+                            Err(_) => return Err(whole_err),
+                        }
+                    }
+                }
+            } else {
+                (find_effect(game, data, what)?, None)
+            };
+            if named_color.is_some() && color.is_some() {
+                bail!("name a Prismatic colour only once (either :colour or ,color=...)");
+            }
+            let attached = game
+                .attached_effect(id)
+                .with_context(|| format!("there is no effect numbered {id}. See the effects with: dme effects"))?;
+            let colorable = trails::is_colorable_attached_effect(attached);
+            let chosen_style = if let Some(n) = style {
+                if n > 0 && !colorable {
+                    bail!("effect {id} has a fixed colour and does not take Prismatic colours");
+                }
+                if n > 0 && trails::prismatic_color(n).is_none() {
+                    bail!(
+                        "there is no Prismatic colour {n} (use 0 for default, or 1..={}). See them with: dme items trail",
+                        trails::PRISMATIC_COLORS.len()
+                    );
+                }
+                n
+            } else if let Some(raw_color) = named_color.or(color) {
+                let n = parse_prismatic_color(raw_color)?;
+                if n > 0 && !colorable {
+                    bail!("effect {id} has a fixed colour and does not take Prismatic colours");
+                }
+                n
+            } else {
+                0
+            };
+            let pick = Pick { hero: place.hero, slot: place.slot, item: id.to_string(), style: chosen_style, effect: None };
+            return Ok(SetPicks { picks: vec![pick], skipped: Vec::new() });
+        }
+        if color.is_some() {
+            bail!("colours are gone: Dota's servers decide the colour of a gem, so it never showed in a match. Leave out color=...");
+        }
         if place.is_for_trees() {
             let wanted = what.to_lowercase();
             let kind = trees::KINDS.iter().find(|kind| kind.id == wanted || kind.name.to_lowercase() == wanted);
@@ -727,13 +958,27 @@ fn read_pick(game: &ItemsGame<'_>, data: &GameData, text: &str) -> Result<SetPic
     } else if is_world_slot(game, place) {
         one_item(Place::new(game, None, place)?)
     } else {
+        if color.is_some() {
+            bail!("colours are gone: Dota's servers decide the colour of a gem, so it never showed in a match. Leave out color=...");
+        }
         let hero = known_hero(game, place)?;
         if effect.is_some() {
             bail!("an effect goes on one item, not on a set: write it as {}.SLOT=ITEM,effect=...", items::hero_short_name(&hero));
         }
         let set = find_set(game, data, &hero, what)?;
         let style = style.unwrap_or(0);
-        let found = apply::set_picks(game, &hero, set.key, style)?;
+        let mut found = apply::set_picks(game, &hero, set.key, style)?;
+        found.picks.retain(|pick| {
+            let live = data.heroes.has_slot(&hero, &pick.slot);
+            if !live {
+                let item_name = game.item(&pick.item).map_or(pick.item.as_str(), |item| data.item_name(item));
+                found.skipped.push(apply::Skipped {
+                    item_name: item_name.to_string(),
+                    reason: format!("the hero has the {} slot no more", pick.slot),
+                });
+            }
+            live
+        });
         if style > 0 && found.picks.iter().all(|pick| pick.style == 0) {
             bail!("no piece of {} has a style {style}. See the styles with: dme sets {}", data.set_name(set), items::hero_short_name(&hero));
         }
@@ -763,6 +1008,74 @@ fn split_gem(what: &str) -> (&str, Option<&str>, Option<&str>) {
         rest = before;
     }
     (rest.trim(), effect, color)
+}
+
+fn parse_prismatic_color(raw: &str) -> Result<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "missing Prismatic colour name or number (use 0 for default, or 1..={}). See them with: dme items trail",
+            trails::PRISMATIC_COLORS.len()
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("default") {
+        return Ok(0);
+    }
+    if let Ok(number) = trimmed.parse::<u32>() {
+        if number == 0 || trails::prismatic_color(number).is_some() {
+            return Ok(number);
+        }
+        bail!(
+            "there is no Prismatic colour {number} (use 0 for default, or 1..={}). See them with: dme items trail",
+            trails::PRISMATIC_COLORS.len()
+        );
+    }
+    if let Some(color) = trails::prismatic_by_name(trimmed) {
+        return Ok(color.index);
+    }
+    let norm = |s: &str| -> String {
+        s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+    };
+    let needle = norm(trimmed);
+    if !needle.is_empty() {
+        let partial: Vec<&'static trails::PrismaticColor> = trails::PRISMATIC_COLORS
+            .iter()
+            .filter(|c| norm(c.id).contains(&needle) || norm(c.name).contains(&needle))
+            .collect();
+        match partial.as_slice() {
+            [color] => return Ok(color.index),
+            [] => {}
+            many => {
+                let names: Vec<String> = many.iter().take(6).map(|c| format!("{} ({})", c.name, c.index)).collect();
+                bail!("{trimmed:?} fits more than one Prismatic colour: {}", names.join(", "));
+            }
+        }
+    }
+    bail!("there is no Prismatic colour like {trimmed:?}. See them with: dme items trail")
+}
+
+fn find_trail(wanted: &str) -> Result<&'static trails::Trail> {
+    if let Some(trail) = trails::kind(wanted) {
+        return Ok(trail);
+    }
+    if let Some(trail) = trails::TRAILS.iter().find(|trail| trail.name.eq_ignore_ascii_case(wanted)) {
+        return Ok(trail);
+    }
+    let needle = wanted.to_lowercase();
+    let as_id = needle.replace(' ', "_");
+    let partial: Vec<&'static trails::Trail> = trails::TRAILS
+        .iter()
+        .filter(|trail| trail.id.to_lowercase().contains(&as_id) || trail.name.to_lowercase().contains(&needle))
+        .collect();
+    match partial.as_slice() {
+        [trail] => Ok(*trail),
+        [] => bail!("there is no walk trail like {wanted:?}. See them with: dme items trail"),
+        many => {
+            let names: Vec<String> = many.iter().take(6).map(|trail| format!("{} ({})", trail.name, trail.id)).collect();
+            let more = if many.len() > names.len() { " ..." } else { "" };
+            bail!("{wanted:?} fits more than one walk trail: {}{more}", names.join(", "))
+        }
+    }
 }
 
 fn find_effect(game: &ItemsGame<'_>, data: &GameData, wanted: &str) -> Result<u32> {
@@ -852,6 +1165,14 @@ fn find_item<'g, 'a>(game: &'g ItemsGame<'a>, data: &'a GameData, place: &Place,
     }
 }
 
+fn path_exists(path: &std::path::Path) -> bool {
+    match dme_core::fsutil::read(path) {
+        Ok(_) => true,
+        Err(dme_core::Error::Io { source, .. }) => source.kind() != std::io::ErrorKind::NotFound,
+        Err(_) => true,
+    }
+}
+
 fn restore(engine: &Engine, forget: bool) -> Result<()> {
     let mut saved = engine.loadout();
     let restored = engine.restore()?;
@@ -860,7 +1181,7 @@ fn restore(engine: &Engine, forget: bool) -> Result<()> {
         println!("Forgot your picks.");
     }
     saved.put_away();
-    if saved.is_put_away() || engine.loadout_file().exists() {
+    if saved.is_put_away() || path_exists(&engine.loadout_file()) {
         saved.save(&engine.loadout_file())?;
     }
     let nothing = !(restored.gameinfo_restored || restored.signatures_restored || restored.package_removed);
@@ -948,5 +1269,164 @@ mod tests {
         assert_eq!(effects_for_words(&EffectsFor::Every), "every hero");
         assert_eq!(effects_for_words(&EffectsFor::These(vec!["npc_dota_hero_axe".to_string(), "npc_dota_hero_lina".to_string()])), "axe, lina");
         assert_eq!(effects_for_words(&EffectsFor::These(Vec::new())), "no hero");
+    }
+
+    #[test]
+    fn world_slot_check_includes_emblem_and_map_effect_and_play_parses_boosters() {
+        let game = ItemsGame::parse(b"\"items_game\" { \"items\" { \"1\" { \"name\" \"One\" } } }").unwrap();
+        assert!(is_world_slot(&game, "emblem"));
+        assert!(is_world_slot(&game, "EMBLEM"));
+        assert!(is_world_slot(&game, "map_effect"));
+        assert!(is_world_slot(&game, "trees"));
+        assert!(is_world_slot(&game, "trail"));
+        assert!(is_world_slot(&game, "TRAIL"));
+        assert!(!is_world_slot(&game, "axe"));
+
+        let cli = Cli::try_parse_from(["dme", "play", "--map-dota", "--novid", "--high", "--low-end"]).unwrap();
+        match cli.command {
+            Command::Play { no_start, low_end, map_dota, novid, high } => {
+                assert!(!no_start && low_end && map_dota && novid && high);
+            }
+            _ => panic!("expected Play command"),
+        }
+    }
+
+    #[test]
+    fn play_does_not_save_brought_back_picks_when_make_ready_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("dota 2 beta").join("game");
+        std::fs::create_dir_all(game.join("bin").join("win64")).unwrap();
+        std::fs::create_dir_all(game.join("dota")).unwrap();
+        std::fs::write(game.join("bin").join("win64").join("dota2.exe"), b"").unwrap();
+        let engine = Engine {
+            dota: DotaInstall::at(dir.path().join("dota 2 beta")).unwrap(),
+            data_dir: dir.path().join("data"),
+            refuse_while_running: false,
+        };
+        let mut loadout = Loadout::from_picks([Pick::hero("npc_dota_hero_axe", "weapon", "9040")]);
+        loadout.put_away();
+        loadout.save(&engine.loadout_file()).unwrap();
+
+        assert!(play(&engine, false, &launch::LaunchOptions::default()).is_err());
+        let after = Loadout::load(&engine.loadout_file());
+        assert!(after.is_put_away(), "failed make_ready must leave picks put away on disk");
+        assert_eq!(after.kept_away().len(), 1);
+    }
+
+    #[test]
+    fn walk_trail_and_hero_effect_picks_parse_prismatic_colors_and_reject_fixed_or_invalid_styles() {
+        let items_game = br#""items_game" {
+            "items" {
+                "1" { "name" "Axe's Axe" "prefab" "default_item" "item_slot" "weapon" "used_by_heroes" { "npc_dota_hero_axe" "1" } }
+            }
+            "attribute_controlled_attached_particles" {
+                "4" { "system" "particles/econ/courier/courier_selfmade/selfmade.vpcf" }
+                "15" { "system" "particles/econ/courier/courier_trail_01/courier_trail_01.vpcf" }
+                "826" { "system" "particles/econ/seasonal/seasonal_ambient_silver.vpcf" }
+            }
+        }"#
+        .to_vec();
+        let names = Names::parse(
+            br#""lang" { "Tokens" {
+                "Attrib_Particle4" "Self-Made Aura"
+                "Attrib_Particle15" "Ethereal Flame"
+                "Attrib_Particle826" "Silver Frost"
+            } }"#,
+        );
+        let packed = dme_core::vpk::build(&[dme_core::vpk::PackFile { path: ITEMS_GAME, data: &items_game }]).unwrap();
+        let data = GameData {
+            archive: Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), packed).unwrap(),
+            items_game,
+            names,
+            heroes: HeroFiles::default(),
+        };
+        let game = ItemsGame::parse(&data.items_game).unwrap();
+
+        let legacy_crimson = read_pick(&game, &data, "trail=tb_crimson").unwrap();
+        assert_eq!(legacy_crimson.picks, [Pick::world(trails::SLOT, "tb_footprints")]);
+        assert_eq!(written(&legacy_crimson.picks[0]), "trail=tb_footprints");
+
+        let legacy_cyan = read_pick(&game, &data, "trail=tb_cyan").unwrap();
+        assert_eq!(legacy_cyan.picks, [Pick::world(trails::SLOT, "tb_footprints").styled(13)]);
+        assert_eq!(written(&legacy_cyan.picks[0]), "trail=tb_footprints:13");
+
+        let by_name = read_pick(&game, &data, "TRAIL=Terrorblade Footprints").unwrap();
+        assert_eq!(by_name.picks, [Pick::world(trails::SLOT, "tb_footprints")]);
+
+        let by_partial = read_pick(&game, &data, "trail=Lotus Blossom").unwrap();
+        assert_eq!(by_partial.picks, [Pick::world(trails::SLOT, "lotus_blossom")]);
+
+        let ef_num = read_pick(&game, &data, "trail=ethereal_flame:1").unwrap();
+        assert_eq!(ef_num.picks, [Pick::world(trails::SLOT, "ethereal_flame").styled(1)]);
+        assert_eq!(written(&ef_num.picks[0]), "trail=ethereal_flame:1");
+
+        let ef_named = read_pick(&game, &data, "trail=ethereal_flame:pyroclastic").unwrap();
+        assert_eq!(ef_named.picks, [Pick::world(trails::SLOT, "ethereal_flame").styled(1)]);
+
+        let ef_comma = read_pick(&game, &data, "trail=ethereal_flame,color=Midas Gold").unwrap();
+        assert_eq!(ef_comma.picks, [Pick::world(trails::SLOT, "ethereal_flame").styled(3)]);
+
+        let ef_default = read_pick(&game, &data, "trail=ethereal_flame:default").unwrap();
+        assert_eq!(ef_default.picks, [Pick::world(trails::SLOT, "ethereal_flame")]);
+
+        let ef_zero = read_pick(&game, &data, "trail=ethereal_flame:0").unwrap();
+        assert_eq!(ef_zero.picks, [Pick::world(trails::SLOT, "ethereal_flame")]);
+
+        assert!(read_pick(&game, &data, "trail=champions").is_err(), "ambiguous between champions_2012/2013/2014");
+        assert!(read_pick(&game, &data, "trail=no_such_trail").is_err());
+        assert!(read_pick(&game, &data, "trail=ethereal_flame:17").is_err());
+        assert!(read_pick(&game, &data, "trail=ethereal_flame:no_such_color").is_err());
+        assert!(read_pick(&game, &data, "trail=ethereal_flame:1,color=pyroclastic").is_err());
+        assert!(read_pick(&game, &data, "trail=hellfire:1").is_err(), "fixed-colour trail rejects non-zero style");
+        assert!(read_pick(&game, &data, "trail=hellfire:pyroclastic").is_err());
+        assert!(read_pick(&game, &data, "trail=hellfire,color=pyroclastic").is_err());
+        assert_eq!(read_pick(&game, &data, "trail=hellfire:0").unwrap().picks, [Pick::world(trails::SLOT, "hellfire")]);
+        assert!(read_pick(&game, &data, "trail=tb_crimson,effect=15").is_err());
+        assert!(!Place::new(&game, None, "trail").unwrap().takes_an_effect());
+
+        let fx_num = read_pick(&game, &data, "axe.hero_effect=15:1").unwrap();
+        assert_eq!(fx_num.picks, [Pick::hero("npc_dota_hero_axe", apply::HERO_EFFECT_SLOT, "15").styled(1)]);
+        assert_eq!(written(&fx_num.picks[0]), "axe.hero_effect=15:1");
+
+        let fx_named = read_pick(&game, &data, "axe.hero_effect=Ethereal Flame:Midas Gold").unwrap();
+        assert_eq!(fx_named.picks, [Pick::hero("npc_dota_hero_axe", apply::HERO_EFFECT_SLOT, "15").styled(3)]);
+
+        let fx_comma = read_pick(&game, &data, "axe.hero_effect=15,color=glacial_flow").unwrap();
+        assert_eq!(fx_comma.picks, [Pick::hero("npc_dota_hero_axe", apply::HERO_EFFECT_SLOT, "15").styled(13)]);
+
+        let fx_seasonal = read_pick(&game, &data, "axe.hero_effect=826").unwrap();
+        assert_eq!(fx_seasonal.picks, [Pick::hero("npc_dota_hero_axe", apply::HERO_EFFECT_SLOT, "826")]);
+        assert!(read_pick(&game, &data, "axe.hero_effect=826:1").is_err());
+        assert!(read_pick(&game, &data, "axe.hero_effect=826:pyroclastic").is_err());
+        assert!(read_pick(&game, &data, "axe.hero_effect=826,color=pyroclastic").is_err());
+        assert!(read_pick(&game, &data, "axe.hero_effect=4:1").is_err(), "Self-Made Aura #4 is not colorable");
+        assert!(read_pick(&game, &data, "axe.hero_effect=15:17").is_err());
+        assert!(read_pick(&game, &data, "axe.hero_effect=15:1,color=pyroclastic").is_err());
+        assert!(read_pick(&game, &data, "axe.hero_effect=15,effect=826").is_err());
+        assert!(!Place::new(&game, Some("axe"), apply::HERO_EFFECT_SLOT).unwrap().takes_an_effect());
+
+        let trail_change = apply::Change {
+            hero: None,
+            slot: trails::SLOT.to_string(),
+            default_id: String::new(),
+            item_id: "ethereal_flame".to_string(),
+            item_name: "Ethereal Flame".to_string(),
+            style: 1,
+            model: None,
+            files: vec![],
+        };
+        assert_eq!(change_summary(&game, &data, &ef_num.picks[0], &trail_change), "Ethereal Flame (Pyroclastic Flow)");
+
+        let fx_change = apply::Change {
+            hero: Some("npc_dota_hero_axe".to_string()),
+            slot: apply::HERO_EFFECT_SLOT.to_string(),
+            default_id: "1".to_string(),
+            item_id: "15".to_string(),
+            item_name: "particles/econ/courier/courier_trail_01/courier_trail_01.vpcf".to_string(),
+            style: 3,
+            model: None,
+            files: vec![],
+        };
+        assert_eq!(change_summary(&game, &data, &fx_named.picks[0], &fx_change), "Ethereal Flame (Midas Gold)");
     }
 }

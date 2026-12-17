@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, Ui, vec2};
 
 use super::loadout::{Row, gaps_note, set_gaps_note};
 use super::tiles::{self, Detail, Look, Tile};
-use super::{Open, dim, fits, rarity, title_bar};
+use super::{Open, catalog_fingerprint, dim, fits, hash_picks, hero_index, rarity, title_bar};
 use crate::pictures::Pictures;
 
 const LOOK: Look = Look { picture: vec2(176.0, 104.0), name_lines: 1, note: false, name_over: true };
@@ -21,8 +21,13 @@ pub struct Filter {
 }
 
 impl Filter {
+    #[cfg(test)]
     fn shows(&self, hero: &Hero, loadout: &Loadout) -> bool {
         self.attribute.is_none_or(|attribute| hero.attribute == Some(attribute)) && (!self.picked || loadout.of(Some(&hero.id)).next().is_some())
+    }
+
+    fn shows_count(&self, hero: &Hero, pick_count: usize) -> bool {
+        self.attribute.is_none_or(|attribute| hero.attribute == Some(attribute)) && (!self.picked || pick_count > 0)
     }
 
     fn chips(&mut self, ui: &mut Ui, any_picks: bool) {
@@ -65,53 +70,146 @@ pub struct Hit {
     pub warning: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CatalogStamp {
+    fingerprint: u64,
+    lang: &'static str,
+}
+
+impl CatalogStamp {
+    fn of(catalog: &Catalog) -> CatalogStamp {
+        CatalogStamp {
+            fingerprint: catalog_fingerprint(catalog),
+            lang: crate::lang::current().code,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Found {
     wanted: String,
+    hits_catalog: CatalogStamp,
     hits: Vec<Hit>,
     more: bool,
+    counts_catalog: CatalogStamp,
+    counts_loadout: u64,
+    pick_counts: Vec<usize>,
+    heroes_catalog: CatalogStamp,
+    heroes_search: String,
+    heroes_filter: Filter,
+    heroes_loadout: u64,
+    hero_indices: Vec<usize>,
+    any_named: bool,
 }
 
 impl Found {
     fn look_for(&mut self, catalog: &Catalog, wanted: &str) {
-        if self.wanted == wanted {
+        let stamp = CatalogStamp::of(catalog);
+        if self.hits_catalog == stamp && self.wanted == wanted {
             return;
         }
+        self.hits_catalog = stamp;
         self.wanted = wanted.to_string();
         (self.hits, self.more) = match wanted.chars().count() >= LETTERS_FOR_ITEMS {
             true => hits(catalog, wanted, MOST_FOUND),
             false => (Vec::new(), false),
         };
     }
+
+    fn sync_pick_counts(&mut self, catalog: &Catalog, loadout: &Loadout) -> u64 {
+        let stamp = CatalogStamp::of(catalog);
+        let loadout_hash = hash_picks(loadout.picks());
+        if self.counts_catalog == stamp && self.counts_loadout == loadout_hash {
+            return loadout_hash;
+        }
+        self.counts_catalog = stamp;
+        self.counts_loadout = loadout_hash;
+        self.pick_counts.clear();
+        self.pick_counts.resize(catalog.heroes.len(), 0);
+        for pick in loadout.picks() {
+            if let Some(hero_id) = pick.hero.as_deref()
+                && let Some(index) = hero_index(catalog, hero_id)
+            {
+                self.pick_counts[index] += 1;
+            }
+        }
+        loadout_hash
+    }
+
+    fn has_hero_picks(&self) -> bool {
+        self.pick_counts.iter().any(|&count| count > 0)
+    }
+
+    fn sync_heroes(&mut self, catalog: &Catalog, loadout: &Loadout, raw_search: &str, filter: Filter) {
+        let loadout_hash = self.sync_pick_counts(catalog, loadout);
+        let stamp = CatalogStamp::of(catalog);
+        let trimmed = raw_search.trim();
+        let picked_key = if filter.picked { loadout_hash } else { 0 };
+        if self.heroes_catalog == stamp && self.heroes_search == trimmed && self.heroes_filter == filter && self.heroes_loadout == picked_key {
+            return;
+        }
+        self.heroes_catalog = stamp;
+        self.heroes_search.clear();
+        self.heroes_search.push_str(trimmed);
+        self.heroes_filter = filter;
+        self.heroes_loadout = picked_key;
+
+        let wanted = trimmed.to_lowercase();
+        self.look_for(catalog, &wanted);
+
+        self.hero_indices.clear();
+        if wanted.is_empty() {
+            self.any_named = !catalog.heroes.is_empty();
+            for (index, hero) in catalog.heroes.iter().enumerate() {
+                if filter.shows_count(hero, self.pick_counts[index]) {
+                    self.hero_indices.push(index);
+                }
+            }
+        } else {
+            let mut fitting: Vec<(u8, usize)> = catalog
+                .heroes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, hero)| Some((hero.fits(&wanted)?, index)))
+                .collect();
+            self.any_named = !fitting.is_empty();
+            fitting.sort_by_key(|(fit, _)| *fit);
+            self.hero_indices.extend(
+                fitting
+                    .into_iter()
+                    .filter(|&(_, index)| filter.shows_count(&catalog.heroes[index], self.pick_counts[index]))
+                    .map(|(_, index)| index),
+            );
+        }
+    }
 }
 
 pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pictures, search: &mut String, found: &mut Found, filter: &mut Filter) -> Option<Open> {
     title_bar(ui, tr!(PickAHero), None, Some((search, tr!(FindHint))), |_| {});
-    filter.chips(ui, !loadout.is_empty());
+    found.sync_pick_counts(catalog, loadout);
+    filter.chips(ui, found.has_hero_picks());
 
-    let wanted = search.trim().to_lowercase();
-    let named = self::found(&catalog.heroes, &wanted);
-    let heroes: Vec<&Hero> = named.iter().copied().filter(|hero| filter.shows(hero, loadout)).collect();
-    found.look_for(catalog, &wanted);
-    if heroes.is_empty() && found.hits.is_empty() {
-        let few = wanted.chars().count() < LETTERS_FOR_ITEMS;
-        ui.label(dim(match (named.is_empty(), few) {
-            (false, _) => tr!(NoHeroOfKind),
-            (true, true) => tr!(NoHeroTypeMore),
-            (true, false) => tr!(NothingHasThat),
+    found.sync_heroes(catalog, loadout, search, *filter);
+    if found.hero_indices.is_empty() && found.hits.is_empty() {
+        let few = found.wanted.chars().count() < LETTERS_FOR_ITEMS;
+        ui.label(dim(match (found.any_named, few) {
+            (true, _) => tr!(NoHeroOfKind),
+            (false, true) => tr!(NoHeroTypeMore),
+            (false, false) => tr!(NothingHasThat),
         }));
         return None;
     }
     let open_hero = |hero: &Hero| Open { hero: Some(hero.id.clone()), row: Row::Sets, search: String::new() };
     let open_hit = |hit: &Hit| Open { hero: hit.hero.clone(), row: hit.row.clone(), search: hit.name.clone() };
     let mut clicked = None;
-    if !wanted.is_empty() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-        clicked = heroes.first().map(|hero| open_hero(hero)).or_else(|| found.hits.first().map(open_hit));
+    if !found.wanted.is_empty() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+        clicked = found.hero_indices.first().map(|&idx| open_hero(&catalog.heroes[idx])).or_else(|| found.hits.first().map(open_hit));
     }
 
     let hero_tile = |ui: &mut Ui, index: usize, look: Look, pictures: &mut Pictures| {
-        let hero = heroes[index];
-        let picks = picks_note(loadout.of(Some(&hero.id)).count());
+        let hero_idx = found.hero_indices[index];
+        let hero = &catalog.heroes[hero_idx];
+        let picks = picks_note(found.pick_counts[hero_idx]);
         let tile = Tile {
             picture: hero.picture.as_deref(),
             name: &hero.name,
@@ -127,43 +225,47 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pi
         tiles::tile(ui, pictures, look, &tile).clicked().then(|| open_hero(hero))
     };
     if found.hits.is_empty() {
-        tiles::grid(ui, "heroes", heroes.len(), LOOK, |ui, index, look| clicked = hero_tile(ui, index, look, pictures).or(clicked.take()));
+        tiles::grid(ui, "heroes", found.hero_indices.len(), LOOK, |ui, index, look| clicked = hero_tile(ui, index, look, pictures).or(clicked.take()));
         return clicked;
     }
 
-    egui::ScrollArea::vertical().id_salt("found").auto_shrink(false).show(ui, |ui| {
-        if !heroes.is_empty() {
-            heading(ui, tr!(HeroesHeading));
-            tiles::flow(ui, heroes.len(), LOOK, |ui, index, look| clicked = hero_tile(ui, index, look, pictures).or(clicked.take()));
-        }
-        heading(ui, tr!(ItemsAndSets));
-        tiles::flow(ui, found.hits.len(), FOUND_LOOK, |ui, index, look| {
-            let hit = &found.hits[index];
-            let tile = Tile {
-                picture: hit.picture.as_deref(),
-                name: &hit.name,
-                note: Some(&hit.place),
-                badge: None,
-                band: rarity::color(&catalog.rarities, hit.rarity),
-                picked: false,
-                faint: false,
-                warning: None,
-                detail: None,
-                mark: None,
-            };
-            let response = tiles::tile_with(ui, pictures, look, &tile, hit.warning.is_some(), || Detail {
-                rarity: rarity::named(&catalog.rarities, hit.rarity),
-                looks: Vec::new(),
-                facts: vec![hit.place.clone()],
-                warning: hit.warning.clone(),
-            });
-            if response.clicked() {
-                clicked = Some(open_hit(hit));
-            }
+    if !found.hero_indices.is_empty() {
+        heading(ui, tr!(HeroesHeading));
+        let max_h = (ui.available_height() * 0.35).max(LOOK.size().y + 8.0);
+        egui::ScrollArea::vertical().id_salt("found heroes").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            tiles::flow(ui, found.hero_indices.len(), LOOK, |ui, index, look| clicked = hero_tile(ui, index, look, pictures).or(clicked.take()));
         });
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(crate::theme::title(tr!(ItemsAndSets), 16.0));
         if found.more {
-            ui.add_space(6.0);
-            ui.label(dim(tr!(FirstFound, count = MOST_FOUND)));
+            ui.label(dim(tr!(FirstFound, count = MOST_FOUND)).small());
+        }
+    });
+    ui.add_space(2.0);
+    tiles::grid(ui, "found hits", found.hits.len(), FOUND_LOOK, |ui, index, look| {
+        let hit = &found.hits[index];
+        let tile = Tile {
+            picture: hit.picture.as_deref(),
+            name: &hit.name,
+            note: Some(&hit.place),
+            badge: None,
+            band: rarity::color(&catalog.rarities, hit.rarity),
+            picked: false,
+            faint: false,
+            warning: None,
+            detail: None,
+            mark: None,
+        };
+        let response = tiles::tile_with(ui, pictures, look, &tile, hit.warning.is_some(), || Detail {
+            rarity: rarity::named(&catalog.rarities, hit.rarity),
+            looks: Vec::new(),
+            facts: vec![hit.place.clone()],
+            warning: hit.warning.clone(),
+        });
+        if response.clicked() {
+            clicked = Some(open_hit(hit));
         }
     });
     clicked
@@ -175,7 +277,8 @@ fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-pub(super) fn found<'c>(heroes: impl IntoIterator<Item = &'c Hero>, wanted: &str) -> Vec<&'c Hero> {
+#[cfg(test)]
+fn found<'c>(heroes: impl IntoIterator<Item = &'c Hero>, wanted: &str) -> Vec<&'c Hero> {
     if wanted.is_empty() {
         return heroes.into_iter().collect();
     }
@@ -185,11 +288,15 @@ pub(super) fn found<'c>(heroes: impl IntoIterator<Item = &'c Hero>, wanted: &str
 }
 
 fn hits(catalog: &Catalog, wanted: &str, most: usize) -> (Vec<Hit>, bool) {
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(most.saturating_add(1).min(256));
     let in_slots = |hero: Option<&Hero>, slots: &[Slot], hits: &mut Vec<Hit>| {
+        if hits.len() > most {
+            return;
+        }
         let owner = hero.map_or(tr!(WorldOwner), |hero| hero.name.as_str());
         for slot in slots {
-            for entry in slot.items.iter().filter(|entry| fits_either(catalog, &entry.id, &entry.name, wanted)) {
+            let slot_fits = hero.is_none() && world_slot_fits(slot, wanted);
+            for entry in slot.items.iter().filter(|entry| slot_fits || fits_either(catalog, &entry.id, &entry.name, wanted)) {
                 hits.push(Hit {
                     hero: hero.map(|hero| hero.id.clone()),
                     row: Row::Slot(slot.id.clone()),
@@ -199,6 +306,9 @@ fn hits(catalog: &Catalog, wanted: &str, most: usize) -> (Vec<Hit>, bool) {
                     place: tr!(FoundAt, owner, slot = slot.name),
                     warning: gaps_note(&entry.gaps),
                 });
+                if hits.len() > most {
+                    return;
+                }
             }
         }
     };
@@ -217,6 +327,9 @@ fn hits(catalog: &Catalog, wanted: &str, most: usize) -> (Vec<Hit>, bool) {
                 place: tr!(FoundSet, hero = hero.name),
                 warning: set_gaps_note(set, &hero.slots),
             });
+            if hits.len() > most {
+                break;
+            }
         }
         in_slots(Some(hero), &hero.slots, &mut hits);
     }
@@ -227,6 +340,12 @@ fn hits(catalog: &Catalog, wanted: &str, most: usize) -> (Vec<Hit>, bool) {
 
 fn picks_note(picks: usize) -> Option<String> {
     (picks > 0).then(|| tr!(PickCount, count = picks))
+}
+
+fn world_slot_fits(slot: &Slot, wanted: &str) -> bool {
+    fits(&slot.name, wanted)
+        || (slot.is_for_trails() && fits("walk trail", wanted))
+        || (slot.is_for_an_emblem() && fits("emblem", wanted))
 }
 
 pub(super) fn fits_either(catalog: &Catalog, key: &str, name: &str, wanted: &str) -> bool {
@@ -246,7 +365,7 @@ mod tests {
 
     fn slot(id: &str, items: &[&str]) -> Slot {
         let entry = |name: &&str| Entry { id: name.to_lowercase(), name: name.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() };
-        Slot { id: id.to_lowercase(), name: id.to_string(), default: entry(&"Default"), items: items.iter().map(entry).collect(), effects: Vec::new(), shared_with: Vec::new() }
+        Slot { id: id.to_lowercase(), name: id.to_string(), default: entry(&"Default"), items: items.iter().map(entry).collect(), effects: Default::default(), shared_with: Vec::new() }
     }
 
     #[test]
@@ -325,5 +444,105 @@ mod tests {
         assert_eq!(picks_note(0), None);
         assert_eq!(picks_note(1).as_deref(), Some("1 pick"));
         assert_eq!(picks_note(5).as_deref(), Some("5 picks"));
+    }
+
+    #[test]
+    fn found_caches_hero_indices_and_pick_counts_across_frames() {
+        let mut axe = hero("Axe", &[]);
+        axe.attribute = Some(Attribute::Strength);
+        let mut lina = hero("Lina", &[]);
+        lina.attribute = Some(Attribute::Intelligence);
+        let mut catalog = Catalog { heroes: vec![axe, lina], ..Catalog::default() };
+        catalog.rebuild_indexes();
+
+        let mut loadout = Loadout::from_picks([Pick::hero("lina", "head", "1"), Pick::hero("lina", "weapon", "2")]);
+        let mut state = Found::default();
+        state.sync_heroes(&catalog, &loadout, "", Filter::default());
+        assert_eq!(state.hero_indices, [0, 1]);
+        assert_eq!(state.pick_counts, [0, 2]);
+
+        state.sync_heroes(&catalog, &loadout, "", Filter { attribute: None, picked: true });
+        assert_eq!(state.hero_indices, [1]);
+
+        loadout.set(Pick::hero("axe", "weapon", "3"));
+        state.sync_heroes(&catalog, &loadout, "", Filter { attribute: None, picked: true });
+        assert_eq!(state.pick_counts, [1, 2]);
+        assert_eq!(state.hero_indices, [0, 1]);
+    }
+
+    #[test]
+    fn hits_stops_collecting_early_at_the_cap_across_world_sets_and_hero_slots() {
+        let world_names: Vec<String> = (0..40).map(|i| format!("The Courier {i}")).collect();
+        let world_refs: Vec<&str> = world_names.iter().map(String::as_str).collect();
+        let mut axe = hero("Axe", &[]);
+        axe.sets = (0..40)
+            .map(|i| Set { key: format!("s{i}"), name: format!("The Set {i}"), picture: None, pieces: Vec::new(), rarity: None })
+            .collect();
+        let weapon_names: Vec<String> = (0..40).map(|i| format!("The Blade {i}")).collect();
+        let weapon_refs: Vec<&str> = weapon_names.iter().map(String::as_str).collect();
+        axe.slots = vec![slot("Weapon", &weapon_refs)];
+        let catalog = Catalog { heroes: vec![axe], world: vec![slot("Courier", &world_refs)], ..Catalog::default() };
+
+        let (capped, more) = hits(&catalog, "the", 5);
+        assert!(more);
+        assert_eq!(capped.len(), 5);
+        assert_eq!(capped[0].name, "The Courier 0");
+        assert_eq!(capped[4].name, "The Courier 4");
+
+        let (zero, more_zero) = hits(&catalog, "the", 0);
+        assert!(more_zero);
+        assert!(zero.is_empty());
+
+        let (cross_boundary, more_cross) = hits(&catalog, "the", 42);
+        assert!(more_cross);
+        assert_eq!(cross_boundary.len(), 42);
+        assert_eq!(cross_boundary[39].name, "The Courier 39");
+        assert_eq!(cross_boundary[40].name, "The Set 0");
+        assert_eq!(cross_boundary[41].name, "The Set 1");
+    }
+
+    #[test]
+    fn with_picks_chip_ignores_world_only_picks() {
+        let mut catalog = Catalog { heroes: vec![hero("Axe", &[]), hero("Lina", &[])], ..Catalog::default() };
+        catalog.rebuild_indexes();
+        let mut loadout = Loadout::from_picks([Pick::world("courier", "9")]);
+        let mut state = Found::default();
+        state.sync_pick_counts(&catalog, &loadout);
+        assert!(!state.has_hero_picks(), "world-only picks must not activate the hero With picks chip");
+
+        loadout.set(Pick::hero("axe", "weapon", "1"));
+        state.sync_pick_counts(&catalog, &loadout);
+        assert!(state.has_hero_picks());
+    }
+
+    #[test]
+    fn global_search_matches_world_slot_names_for_trails_and_emblems() {
+        let trail_slot = Slot {
+            id: dme_core::trails::SLOT.to_string(),
+            name: "Walk trail".to_string(),
+            default: Entry { id: String::new(), name: "No walk trail".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() },
+            items: vec![
+                Entry { id: "ethereal_flame".to_string(), name: "Ethereal Flame".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() },
+                Entry { id: "sunfire".to_string(), name: "Sunfire".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() },
+            ],
+            effects: Default::default(),
+            shared_with: Vec::new(),
+        };
+        let emblem_slot = Slot {
+            id: dme_core::effects::EMBLEM_SLOT.to_string(),
+            name: "Emblem".to_string(),
+            default: Entry { id: String::new(), name: "No emblem".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() },
+            items: vec![Entry { id: "638".to_string(), name: "Sunken Relic".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() }],
+            effects: Default::default(),
+            shared_with: Vec::new(),
+        };
+        let ru_trail_slot = Slot { name: "След при ходьбе".to_string(), ..trail_slot };
+        let catalog = Catalog { world: vec![ru_trail_slot, emblem_slot], ..Catalog::default() };
+
+        assert_eq!(hits(&catalog, "след", 10).0.len(), 2);
+        assert_eq!(hits(&catalog, "trail", 10).0.len(), 2);
+        assert_eq!(hits(&catalog, "walk", 10).0.len(), 2);
+        assert_eq!(hits(&catalog, "ethereal", 10).0.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Ethereal Flame"]);
+        assert_eq!(hits(&catalog, "emblem", 10).0.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Sunken Relic"]);
     }
 }

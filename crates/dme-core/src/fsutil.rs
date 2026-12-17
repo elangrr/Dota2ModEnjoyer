@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,70 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const HELD_FOR: Duration = if cfg!(test) { Duration::from_millis(1200) } else { Duration::from_secs(5) };
 const PAUSE: Duration = Duration::from_millis(200);
 
+#[cfg(windows)]
+const LONG_PATH_THRESHOLD: usize = 240;
+
+#[cfg(windows)]
+pub(crate) fn long_path(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().len() < LONG_PATH_THRESHOLD || !path.is_absolute() {
+        return Cow::Borrowed(path);
+    }
+    extend_windows_path(path).map_or(Cow::Borrowed(path), Cow::Owned)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn long_path(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+fn extend_windows_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    let Component::Prefix(prefix) = components.next()? else { return None };
+    let mut out = OsString::with_capacity(path.as_os_str().len() + 8);
+    match prefix.kind() {
+        Prefix::Verbatim(_) | Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_) | Prefix::DeviceNS(_) => {
+            return None;
+        }
+        Prefix::Disk(drive) => {
+            out.push(r"\\?\");
+            let drive = [drive, b':'];
+            out.push(std::str::from_utf8(&drive).ok()?);
+        }
+        Prefix::UNC(server, share) => {
+            out.push(r"\\?\UNC\");
+            out.push(server);
+            out.push(r"\");
+            out.push(share);
+        }
+    }
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in components {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(part) => parts.push(part),
+            Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        out.push(r"\");
+    } else {
+        for part in parts {
+            out.push(r"\");
+            out.push(part);
+        }
+    }
+    Some(PathBuf::from(out))
+}
+
 pub fn read(path: &Path) -> Result<Vec<u8>> {
-    fs::read(path).map_err(|e| Error::io("read", path, e))
+    fs::read(long_path(path).as_ref()).map_err(|e| Error::io("read", path, e))
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -21,17 +84,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub fn write_atomic_with<T>(path: &Path, mut write: impl FnMut(&mut BufWriter<File>) -> std::io::Result<T>) -> Result<T> {
     let tmp = temp_sibling(path);
+    let tmp_io = long_path(&tmp);
     let written = patiently(|| {
-        let file = File::create(&tmp)?;
+        let file = match File::create(tmp_io.as_ref()) {
+            Ok(file) => file,
+            Err(err) if is_access_denied(&err) && clear_readonly_io(tmp_io.as_ref()) => File::create(tmp_io.as_ref())?,
+            Err(err) => return Err(err),
+        };
         let mut out = BufWriter::with_capacity(256 * 1024, file);
         let value = write(&mut out)?;
         out.flush()?;
         out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()?;
         Ok(value)
     })
-    .and_then(|value| patiently(|| fs::rename(&tmp, path)).map(|()| value));
+    .and_then(|value| rename_patiently(&tmp, path).map(|()| value));
     if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_file_patiently(&tmp);
     }
     written.map_err(|e| Error::io("write", path, e))
 }
@@ -44,15 +112,83 @@ fn temp_sibling(path: &Path) -> PathBuf {
 }
 
 pub fn create_dir_all(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(|e| Error::io("create folder", path, e))
+    fs::create_dir_all(long_path(path).as_ref()).map_err(|e| Error::io("create folder", path, e))
 }
 
 pub fn remove_dir_all_if_exists(path: &Path) -> Result<bool> {
-    match patiently(|| fs::remove_dir_all(path)) {
+    let target = long_path(path);
+    match patiently(|| match fs::remove_dir_all(target.as_ref()) {
+        Ok(()) => Ok(()),
+        Err(err) if is_access_denied(&err) && clear_readonly_recursive(target.as_ref()) => {
+            fs::remove_dir_all(target.as_ref())
+        }
+        Err(err) => Err(err),
+    }) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(Error::io("delete folder", path, e)),
     }
+}
+
+pub(crate) fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from_io = long_path(from);
+    let to_io = long_path(to);
+    patiently(|| match fs::rename(from_io.as_ref(), to_io.as_ref()) {
+        Ok(()) => Ok(()),
+        Err(err) if is_access_denied(&err) && (clear_readonly_io(to_io.as_ref()) | clear_readonly_io(from_io.as_ref())) => {
+            fs::rename(from_io.as_ref(), to_io.as_ref())
+        }
+        Err(err) => Err(err),
+    })
+}
+
+pub(crate) fn remove_file_patiently(path: &Path) -> std::io::Result<()> {
+    let target = long_path(path);
+    patiently(|| match fs::remove_file(target.as_ref()) {
+        Ok(()) => Ok(()),
+        Err(err) if is_access_denied(&err) && clear_readonly_io(target.as_ref()) => {
+            fs::remove_file(target.as_ref())
+        }
+        Err(err) => Err(err),
+    })
+}
+
+fn is_access_denied(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(5) || error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+fn clear_readonly_io(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+    }
+    fs::set_permissions(path, perms).is_ok()
+}
+
+fn clear_readonly_recursive(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    let mut cleared = clear_readonly_io(path);
+    if meta.file_type().is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            let child = entry.path();
+            let child_io = long_path(&child);
+            cleared |= clear_readonly_recursive(child_io.as_ref());
+        }
+    }
+    cleared
 }
 
 pub fn is_held(error: &std::io::Error) -> bool {
@@ -155,5 +291,63 @@ mod tests {
         assert!(remove_dir_all_if_exists(&folder).unwrap());
         held.join().unwrap();
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_readonly_file_can_be_overwritten_and_a_folder_with_readonly_files_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gameinfo_branchspecific.gi");
+        fs::write(&file, b"original").unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+
+        write_atomic(&file, b"updated").unwrap();
+        assert_eq!(read(&file).unwrap(), b"updated");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left");
+
+        let folder = dir.path().join("mod_enjoyer");
+        let nested = folder.join("itembuilds");
+        fs::create_dir_all(&nested).unwrap();
+        let ro_file = nested.join("default_axe.txt");
+        fs::write(&ro_file, b"build").unwrap();
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+
+        assert!(remove_dir_all_if_exists(&folder).unwrap());
+        assert!(!folder.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_windows_paths_get_extended_prefix_and_work_past_max_path() {
+        let short = Path::new(r"C:\short\file.txt");
+        assert_eq!(long_path(short).as_ref(), short);
+
+        let relative = PathBuf::from(format!("{}/file.txt", "a".repeat(250)));
+        assert_eq!(long_path(&relative).as_ref(), relative.as_path());
+
+        let already = PathBuf::from(format!(r"\\?\C:\{}\file.txt", "b".repeat(250)));
+        assert_eq!(long_path(&already).as_ref(), already.as_path());
+
+        let mixed = PathBuf::from(format!("C:/dir/./sub/../{}/file.txt", "c".repeat(245)));
+        let extended = long_path(&mixed);
+        let text = extended.to_string_lossy();
+        assert!(text.starts_with(r"\\?\C:\dir\"), "got {text}");
+        assert!(!text.contains('/'), "forward slashes must be normalized: {text}");
+        assert!(!text.contains(".."), "parent segments must be resolved: {text}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        while deep.as_os_str().len() < 265 {
+            deep.push("nested_folder_segment_0123456789");
+        }
+        create_dir_all(&deep).unwrap();
+        let deep_file = deep.join("state.json");
+        assert!(deep_file.as_os_str().len() > 260);
+        write_atomic(&deep_file, b"ok").unwrap();
+        assert_eq!(read(&deep_file).unwrap(), b"ok");
+        assert!(remove_dir_all_if_exists(&dir.path().join("nested_folder_segment_0123456789")).unwrap());
     }
 }

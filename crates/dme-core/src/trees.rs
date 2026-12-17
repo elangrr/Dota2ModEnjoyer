@@ -25,6 +25,7 @@ pub const KINDS: &[Kind] = &[
             ("tree_oak_leaves_05", "tree_oak_autumn_leaves_04"),
             ("tree_oak_leaves_08", "tree_oak_autumn_leaves_08"),
             ("tree_pine_frond_00", "tree_pine_frond_autumn_00"),
+            ("tree_bamboo_leaves_01", "tree_bamboo_leaves_autumn_01"),
             ("dire_tree007c", "dire_tree007c_winter"),
             ("dire_tree007_moss", "dire_tree007b_winter"),
         ],
@@ -155,7 +156,7 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(kind("winter").unwrap().files(&archive_with(&trees_of(kind("winter").unwrap()))).unwrap().len(), 12);
-        assert_eq!(kind("autumn").unwrap().files(&archive_with(&trees_of(kind("autumn").unwrap()))).unwrap().len(), 7);
+        assert_eq!(kind("autumn").unwrap().files(&archive_with(&trees_of(kind("autumn").unwrap()))).unwrap().len(), 8);
     }
 
     #[test]

@@ -39,6 +39,26 @@ pub fn open(_address: &str) -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn open_folder(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    if !path.is_dir() {
+        return false;
+    }
+    let verb: Vec<u16> = "explore".encode_utf16().chain(Some(0)).collect();
+    let folder: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let answer = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), folder.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    answer as usize > 32
+}
+
+#[cfg(not(windows))]
+pub fn open_folder(_path: &std::path::Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +88,15 @@ mod tests {
             let shaped = if wallet.coin.starts_with("Solana") { solana(wallet.address) } else { ethereum(wallet.address) };
             assert!(shaped, "{}", wallet.coin);
         }
+    }
+
+    #[test]
+    fn open_folder_refuses_missing_paths_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(!open_folder(&missing));
+        let file = dir.path().join("not-a-folder.exe");
+        std::fs::write(&file, b"mz").unwrap();
+        assert!(!open_folder(&file));
     }
 }

@@ -67,7 +67,7 @@ impl Options {
                 "--data-dir" => options.data_dir = arguments.next().map(PathBuf::from),
                 "--screenshot" => options.screenshot = arguments.next().map(PathBuf::from),
                 "--open" => options.open = arguments.next(),
-                "--size" => options.size = arguments.next().and_then(|size| read_numbers(&size, 'x')),
+                "--size" => options.size = arguments.next().and_then(|size| read_numbers(&size, 'x')).filter(|&[w, h]| w > 0.0 && h > 0.0),
                 "--click" => {
                     let at: Option<[f32; 2]> = arguments.next().and_then(|at| read_numbers(&at, ','));
                     options.steps.extend(at.map(|[x, y]| Step::Click(pos2(x, y))));
@@ -98,7 +98,7 @@ impl Options {
 }
 
 fn read_numbers<const N: usize>(text: &str, between: char) -> Option<[f32; N]> {
-    let numbers: Option<Vec<f32>> = text.split(between).map(|number| number.trim().parse().ok()).collect();
+    let numbers: Option<Vec<f32>> = text.split(between).map(|number| number.trim().parse::<f32>().ok().filter(|n| n.is_finite())).collect();
     numbers?.try_into().ok()
 }
 
@@ -111,25 +111,43 @@ fn opening_size(room: Option<[f32; 2]>) -> [f32; 2] {
     [0, 1].map(|side| LIKED_SIZE[side].min(room[side] - SCREEN_MARGIN).max(LEAST_SIZE[side]))
 }
 
+#[cfg(any(windows, test))]
+fn work_area_inner_room(work_w: i32, work_h: i32, frame_w: i32, frame_h: i32, dpi: i32) -> Option<[f32; 2]> {
+    let width = work_w.saturating_sub(frame_w.max(0));
+    let height = work_h.saturating_sub(frame_h.max(0));
+    let scale = dpi as f32 / 96.0;
+    (width > 0 && height > 0 && scale > 0.0).then(|| [width as f32 / scale, height as f32 / scale])
+}
+
 #[cfg(windows)]
 fn screen_room() -> Option<[f32; 2]> {
     use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSX, ReleaseDC};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXFULLSCREEN, SM_CYFULLSCREEN, SPI_GETWORKAREA, SystemParametersInfoW,
+        GetSystemMetrics, SM_CXFULLSCREEN, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYCAPTION, SM_CYFULLSCREEN, SM_CYSIZEFRAME, SPI_GETWORKAREA, SystemParametersInfoW,
     };
 
-    let (width, height, dots_per_inch) = unsafe {
+    let (work_w, work_h, frame_w, frame_h, dots_per_inch) = unsafe {
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        let (width, height) = if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rect).cast(), 0) != 0 {
-            (rect.right - rect.left, rect.bottom - rect.top)
+        let (work_w, work_h, frame_w, frame_h) = if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rect).cast(), 0) != 0 {
+            let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
+            let frame_w = 2 * (GetSystemMetrics(SM_CXSIZEFRAME) + pad);
+            let frame_h = GetSystemMetrics(SM_CYCAPTION) + 2 * (GetSystemMetrics(SM_CYSIZEFRAME) + pad);
+            (rect.right - rect.left, rect.bottom - rect.top, frame_w, frame_h)
         } else {
-            (GetSystemMetrics(SM_CXFULLSCREEN), GetSystemMetrics(SM_CYFULLSCREEN))
+            (GetSystemMetrics(SM_CXFULLSCREEN), GetSystemMetrics(SM_CYFULLSCREEN), 0, 0)
         };
-        (width, height, GetDpiForSystem())
+        let hdc = GetDC(std::ptr::null_mut());
+        let dpi = if hdc.is_null() {
+            96
+        } else {
+            let value = GetDeviceCaps(hdc, LOGPIXELSX as i32);
+            ReleaseDC(std::ptr::null_mut(), hdc);
+            if value > 0 { value } else { 96 }
+        };
+        (work_w, work_h, frame_w, frame_h, dpi)
     };
-    let scale = dots_per_inch as f32 / 96.0;
-    (width > 0 && height > 0 && scale > 0.0).then(|| [width as f32 / scale, height as f32 / scale])
+    work_area_inner_room(work_w, work_h, frame_w, frame_h, dots_per_inch)
 }
 
 #[cfg(not(windows))]
@@ -165,6 +183,8 @@ fn main() -> std::process::ExitCode {
     };
     let settings_file = data_dir.join(app::SETTINGS_FILE);
     let mut settings = settings::Settings::load(&settings_file);
+    let language = lang::initial(settings.language.as_deref(), theme::han_font().is_some());
+    lang::choose(language.code);
     let trying_glass = data_dir.join(TRYING_GLASS_FILE);
     if !picture_only && !settings.no_glass && trying_glass.exists() {
         let _ = std::fs::remove_file(&trying_glass);
@@ -172,7 +192,7 @@ fn main() -> std::process::ExitCode {
         let _ = settings.save(&settings_file);
     }
     let trying = std::env::var_os(TRY_NO_GLASS).is_some();
-    let glass = !settings.no_glass && !options.no_glass && (!picture_only || trying);
+    let glass = !settings.no_glass && !options.no_glass && (trying || (!picture_only && glass::supports_acrylic()));
     if glass && !picture_only {
         let _ = dme_core::fsutil::create_dir_all(&data_dir);
         let _ = std::fs::write(&trying_glass, b"1");
@@ -190,7 +210,17 @@ fn main() -> std::process::ExitCode {
         viewport = viewport.with_transparent(true);
     }
     let fit_the_screen: eframe::WindowBuilderHook = Box::new(|viewport| viewport.with_inner_size(opening_size(screen_room())));
-    let native = eframe::NativeOptions { viewport, window_builder: options.size.is_none().then_some(fit_the_screen), ..Default::default() };
+    let native = eframe::NativeOptions {
+        viewport,
+        multisampling: 0,
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            hardware_acceleration: eframe::egui_glow::HardwareAcceleration::Preferred,
+            ..Default::default()
+        },
+        window_builder: options.size.is_none().then_some(fit_the_screen),
+        ..Default::default()
+    };
+    let app_settings = settings.clone();
     crash::making_window(true);
     let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
@@ -200,13 +230,18 @@ fn main() -> std::process::ExitCode {
                 if trying && glass {
                     panic!("{TRY_NO_GLASS} is set: the window is taken not to be see-through on this computer");
                 }
-                let app = app::App::new(creation, options, glass);
-                crash::making_window(false);
+                let app = app::App::new(creation, options, app_settings, glass);
+                if picture_only && !glass {
+                    crash::making_window(false);
+                }
                 Ok(Box::new(app))
             }),
         )
     }));
-    let _ = std::fs::remove_file(&trying_glass);
+    if matches!(shown, Ok(Ok(()))) {
+        crash::making_window(false);
+        let _ = std::fs::remove_file(&trying_glass);
+    }
     let outcome = match shown {
         Ok(Ok(())) => Shown::Closed,
         Ok(Err(error)) => Shown::Failed(error.to_string()),
@@ -226,7 +261,7 @@ fn main() -> std::process::ExitCode {
         }
         Afterwards::NoWindow(why) => {
             if !picture_only {
-                crash::tell(&tr!(NoWindow, why));
+                crash::tell(&crash::no_window_words(&why));
             }
             std::process::ExitCode::FAILURE
         }
@@ -361,5 +396,25 @@ mod tests {
         assert_eq!(read_numbers::<2>("wide", 'x'), None);
         assert_eq!(read_numbers::<2>("1x2x3", 'x'), None);
         assert_eq!(read_numbers::<3>("1, 2 ,3", ','), Some([1.0, 2.0, 3.0]));
+        assert_eq!(read_numbers::<2>("NaNxNaN", 'x'), None);
+        assert_eq!(read_numbers::<2>("infx800", 'x'), None);
+        assert_eq!(read_numbers::<2>("-infx800", 'x'), None);
+        assert_eq!(read(&["--size", "NaNxNaN"]).size, None);
+        assert_eq!(read(&["--size", "-10x500"]).size, None);
+        assert_eq!(read(&["--size", "0x500"]).size, None);
+        assert_eq!(read(&["--click", "NaN,10"]).steps, []);
+    }
+
+    #[test]
+    fn screen_room_subtracts_non_client_frame_so_the_play_bar_never_clips_behind_the_taskbar() {
+        let room = work_area_inner_room(1920, 1020, 24, 58, 144).unwrap();
+        let inner = opening_size(Some(room));
+        let outer_height_pts = inner[1] + 58.0 / 1.5;
+        assert!(outer_height_pts <= 1020.0 / 1.5, "outer height {outer_height_pts} fits within work area {}", 1020.0 / 1.5);
+        let laptop = work_area_inner_room(1366, 728, 16, 39, 96).unwrap();
+        let laptop_inner = opening_size(Some(laptop));
+        assert!(laptop_inner[1] + 39.0 <= 728.0);
+        assert_eq!(work_area_inner_room(100, 30, 16, 40, 96), None);
+        assert_eq!(work_area_inner_room(1920, 1020, 16, 39, 0), None);
     }
 }

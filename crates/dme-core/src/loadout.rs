@@ -65,6 +65,32 @@ impl Loadout {
         self.picks().iter().find(|pick| is_place(pick, hero, slot))
     }
 
+    pub fn hero_effect(&self, hero: &str) -> Option<u32> {
+        self.get(Some(hero), apply::HERO_EFFECT_SLOT)?.item.parse().ok()
+    }
+
+    pub fn hero_effect_style(&self, hero: &str) -> u32 {
+        self.get(Some(hero), apply::HERO_EFFECT_SLOT).map_or(0, |pick| pick.style)
+    }
+
+    pub fn hero_effect_with_style(&self, hero: &str) -> Option<(u32, u32)> {
+        let pick = self.get(Some(hero), apply::HERO_EFFECT_SLOT)?;
+        Some((pick.item.parse().ok()?, pick.style))
+    }
+
+    pub fn set_hero_effect(&mut self, hero: &str, effect: Option<u32>) {
+        self.set_hero_effect_with_style(hero, effect, 0);
+    }
+
+    pub fn set_hero_effect_with_style(&mut self, hero: &str, effect: Option<u32>, style: u32) {
+        match effect {
+            Some(id) => self.set(Pick::hero(hero, apply::HERO_EFFECT_SLOT, &id.to_string()).styled(style)),
+            None => {
+                self.clear(Some(hero), apply::HERO_EFFECT_SLOT);
+            }
+        }
+    }
+
     pub fn of<'a>(&'a self, hero: Option<&'a str>) -> impl Iterator<Item = &'a Pick> {
         self.picks().iter().filter(move |pick| same_owner(pick.hero.as_deref(), hero))
     }
@@ -143,7 +169,9 @@ impl Loadout {
     }
 
     pub fn load(path: &Path) -> Loadout {
-        let saved: Option<Loadout> = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let saved: Option<Loadout> = std::fs::read(fsutil::long_path(path).as_ref())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let saved = saved.unwrap_or_default();
         let mut loadout = Loadout::from_picks(saved.picks);
         if saved.away {
@@ -418,5 +446,50 @@ mod tests {
         assert!(!same_picks(&a, &b[..1]));
         assert!(!same_picks(&a, &[Pick::hero(AXE, "head", "1").styled(1), Pick::world("courier", "2")]));
         assert!(same_picks(&[], &[]));
+    }
+
+    #[test]
+    fn hero_effect_survives_persona_and_set_switches_and_clears_with_owner() {
+        const PUDGE: &str = "npc_dota_hero_pudge";
+        let red = [Pick::hero(PUDGE, "weapon", "r1"), Pick::hero(PUDGE, "head", "r2")];
+        let blue = [Pick::hero(PUDGE, "weapon", "b1"), Pick::hero(PUDGE, "head", "b2")];
+        let persona = [Pick::hero(PUDGE, "persona_selector", "p0"), Pick::hero(PUDGE, "head_persona_1", "p1")];
+        let sets = [red.as_slice(), blue.as_slice(), persona.as_slice()];
+
+        let mut loadout = Loadout::default();
+        assert_eq!(loadout.hero_effect(PUDGE), None);
+        loadout.set_hero_effect(PUDGE, Some(826));
+        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+
+        loadout.put_set(&red, sets);
+        assert!(loadout.wears(&red));
+        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+        loadout.put_set(&blue, sets);
+        assert!(loadout.wears(&blue) && !loadout.wears(&red));
+        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+
+        loadout.put_set(&persona, sets);
+        assert!(loadout.wears(&persona));
+        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+        loadout.set(Pick::hero(PUDGE, "weapon", "w9"));
+        assert!(loadout.get(Some(PUDGE), "persona_selector").is_none());
+        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+
+        loadout.set_hero_effect(PUDGE, None);
+        assert_eq!(loadout.hero_effect(PUDGE), None);
+        assert!(loadout.get(Some(PUDGE), "weapon").is_some());
+
+        loadout.set_hero_effect_with_style(PUDGE, Some(15), 13);
+        assert_eq!(loadout.hero_effect(PUDGE), Some(15));
+        assert_eq!(loadout.hero_effect_style(PUDGE), 13);
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((15, 13)));
+        loadout.put_set(&red, sets);
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((15, 13)));
+
+        loadout.set_hero_effect(AXE, Some(827));
+        loadout.clear_owner(Some(PUDGE));
+        assert_eq!(loadout.hero_effect(PUDGE), None);
+        assert_eq!(loadout.hero_effect_style(PUDGE), 0);
+        assert_eq!(loadout.hero_effect(AXE), Some(827));
     }
 }

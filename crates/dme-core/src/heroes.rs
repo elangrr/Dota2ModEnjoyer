@@ -1,8 +1,7 @@
-use std::collections::HashMap;
-
+use crate::hash::{self, FxHashMap, FxHashSet};
 use crate::items;
 use crate::kv::{self, Block};
-use crate::vpk::Archive;
+use crate::vpk::{Archive, OpenFiles};
 
 pub const HERO_FILES: &str = "scripts/npc/heroes/";
 pub const UNIT_FILE: &str = "scripts/npc/npc_units.txt";
@@ -32,13 +31,19 @@ impl Attribute {
     pub const ALL: [Attribute; 4] = [Attribute::Strength, Attribute::Agility, Attribute::Intelligence, Attribute::Universal];
 
     fn read(value: &[u8]) -> Option<Attribute> {
-        let value = std::str::from_utf8(value).ok()?.trim().to_ascii_uppercase();
-        match value.strip_prefix("DOTA_ATTRIBUTE_")? {
-            "STRENGTH" => Some(Attribute::Strength),
-            "AGILITY" => Some(Attribute::Agility),
-            "INTELLECT" => Some(Attribute::Intelligence),
-            "ALL" => Some(Attribute::Universal),
-            _ => None,
+        let value = std::str::from_utf8(value).ok()?.trim();
+        let prefix = "DOTA_ATTRIBUTE_";
+        let rest = value.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)).map(|_| &value[prefix.len()..])?;
+        if rest.eq_ignore_ascii_case("STRENGTH") {
+            Some(Attribute::Strength)
+        } else if rest.eq_ignore_ascii_case("AGILITY") {
+            Some(Attribute::Agility)
+        } else if rest.eq_ignore_ascii_case("INTELLECT") {
+            Some(Attribute::Intelligence)
+        } else if rest.eq_ignore_ascii_case("ALL") {
+            Some(Attribute::Universal)
+        } else {
+            None
         }
     }
 
@@ -66,57 +71,82 @@ pub struct AbilitySlot<'f> {
     pub ability: &'f str,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct HeroFiles {
-    by_hero: HashMap<String, HeroFile>,
+    by_hero: FxHashMap<String, HeroFile>,
+}
+
+impl std::fmt::Debug for HeroFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeroFiles").field("by_hero", &self.by_hero).finish()
+    }
 }
 
 impl HeroFiles {
     pub fn read(archive: &Archive) -> HeroFiles {
-        let mut files = HeroFiles::default();
-        let open = crate::vpk::OpenFiles::default();
-        for path in archive.paths_in_dir(HERO_FILES, None) {
-            if let Ok(Some(file)) = archive.read_keeping_open(&path, &open) {
-                files.add(&file);
+        let paths = archive.paths_in_dir(HERO_FILES, None);
+        if paths.len() <= 8 {
+            let mut files = HeroFiles::default();
+            let open = OpenFiles::default();
+            for path in &paths {
+                if let Ok(Some(file)) = archive.read_keeping_open(path, &open) {
+                    files.add(&file);
+                }
+            }
+            return files;
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 8)
+            .min(paths.len());
+        let chunk_size = paths.len().div_ceil(workers);
+        let chunks: Vec<Vec<(String, HeroFile)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in paths.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let open = OpenFiles::default();
+                    let mut parsed = Vec::with_capacity(slice.len());
+                    for path in slice {
+                        if let Ok(Some(file)) = archive.read_keeping_open(path, &open) {
+                            parse_hero_entries(&file, &mut parsed);
+                        }
+                    }
+                    parsed
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        let mut by_hero = FxHashMap::with_capacity_and_hasher(paths.len(), hash::FxBuildHasher);
+        for chunk in chunks {
+            for (hero, info) in chunk {
+                by_hero.insert(hero, info);
             }
         }
-        files
+        HeroFiles { by_hero }
+    }
+
+    pub(crate) fn load_hero(&mut self, archive: &Archive, open: &OpenFiles, hero: &str) -> bool {
+        let base = hero.rsplit_once("_variant_").map_or(hero, |(base, _)| base);
+        if self.of(base).is_some() {
+            return true;
+        }
+        let path = hash::with_ascii_lower(base, |lower| format!("{HERO_FILES}{lower}.txt"));
+        if let Ok(Some(file)) = archive.read_keeping_open(&path, open) {
+            self.add(&file);
+        }
+        self.of(base).is_some()
     }
 
     pub fn add(&mut self, file: &[u8]) {
-        if kv::validate(file, "a hero's file").is_err() {
-            return;
-        }
-        let Some(heroes) = Block::document(file).block("DOTAHeroes") else { return };
-        for hero in heroes.pairs() {
-            let Some(body) = hero.value.as_block() else { continue };
-            let Some(listed) = body.block("ItemSlots") else { continue };
-            let read = |slot: Block<'_>| {
-                let text = |key: &str| slot.str(key).and_then(|value| std::str::from_utf8(value).ok());
-                Some(HeroSlot {
-                    slot: text("SlotName")?.trim().to_ascii_lowercase(),
-                    text: text("SlotText").unwrap_or_default().trim().to_string(),
-                    shown: text("DisplayInLoadout").is_none_or(|shown| shown.trim() != "0"),
-                })
-            };
-            let slots: Vec<HeroSlot> = listed.pairs().filter_map(|pair| pair.value.as_block()).filter_map(read).collect();
-            if slots.is_empty() {
-                continue;
-            }
-            let aliases = body.str("NameAliases").and_then(|names| std::str::from_utf8(names).ok()).unwrap_or_default();
-            let aliases = aliases.split([';', ',']).map(str::trim).filter(|alias| !alias.is_empty()).map(str::to_string).collect();
-            let attribute = body.str("AttributePrimary").and_then(Attribute::read);
-            let model = |key: &str| body.str(key).and_then(|model| std::str::from_utf8(model).ok()).map(str::trim).filter(|model| !model.is_empty()).map(str::to_string);
-            let mut models: Vec<String> = model("Model").into_iter().collect();
-            while let Some(next) = model(&format!("Model{}", models.len())).filter(|_| !models.is_empty()) {
-                models.push(next);
-            }
-            self.by_hero.insert(String::from_utf8_lossy(hero.key).to_ascii_lowercase(), HeroFile { attribute, slots, aliases, models });
+        let mut parsed = Vec::new();
+        parse_hero_entries(file, &mut parsed);
+        for (hero, info) in parsed {
+            self.by_hero.insert(hero, info);
         }
     }
 
     pub fn of(&self, hero: &str) -> Option<&HeroFile> {
-        self.by_hero.get(&hero.to_ascii_lowercase())
+        hash::with_ascii_lower(hero, |key| self.by_hero.get(key))
     }
 
     pub fn slot(&self, hero: &str, slot: &str) -> Option<&HeroSlot> {
@@ -169,9 +199,53 @@ impl HeroFiles {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct UnitFiles {
-    models: HashMap<String, String>,
+    models: FxHashMap<String, String>,
+}
+
+impl std::fmt::Debug for UnitFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnitFiles").field("models", &self.models).finish()
+    }
+}
+
+fn parse_hero_entries(file: &[u8], out: &mut Vec<(String, HeroFile)>) {
+    if kv::validate(file, "a hero's file").is_err() {
+        return;
+    }
+    let Some(heroes) = Block::document(file).block("DOTAHeroes") else { return };
+    for hero in heroes.pairs() {
+        let Some(body) = hero.value.as_block() else { continue };
+        let Some(listed) = body.block("ItemSlots") else { continue };
+        let read = |slot: Block<'_>| {
+            let text = |key: &str| slot.str(key).and_then(|value| std::str::from_utf8(value).ok());
+            Some(HeroSlot {
+                slot: text("SlotName")?.trim().to_ascii_lowercase(),
+                text: text("SlotText").unwrap_or_default().trim().to_string(),
+                shown: text("DisplayInLoadout").is_none_or(|shown| shown.trim() != "0"),
+            })
+        };
+        let mut seen_slots: FxHashSet<String> = FxHashSet::default();
+        let slots: Vec<HeroSlot> = listed
+            .pairs()
+            .filter_map(|pair| pair.value.as_block())
+            .filter_map(read)
+            .filter(|slot| seen_slots.insert(slot.slot.clone()))
+            .collect();
+        if slots.is_empty() {
+            continue;
+        }
+        let aliases = body.str("NameAliases").and_then(|names| std::str::from_utf8(names).ok()).unwrap_or_default();
+        let aliases = aliases.split([';', ',']).map(str::trim).filter(|alias| !alias.is_empty()).map(str::to_string).collect();
+        let attribute = body.str("AttributePrimary").and_then(Attribute::read);
+        let model = |key: &str| body.str(key).and_then(|model| std::str::from_utf8(model).ok()).map(str::trim).filter(|model| !model.is_empty()).map(str::to_string);
+        let mut models: Vec<String> = model("Model").into_iter().collect();
+        while let Some(next) = model(&format!("Model{}", models.len())).filter(|_| !models.is_empty()) {
+            models.push(next);
+        }
+        out.push((String::from_utf8_lossy(hero.key).to_ascii_lowercase(), HeroFile { attribute, slots, aliases, models }));
+    }
 }
 
 impl UnitFiles {
@@ -200,6 +274,23 @@ impl UnitFiles {
 
     pub fn model(&self, unit: &str) -> Option<&str> {
         let key = unit.trim().to_ascii_lowercase();
+        if let Some(model) = self.resolve(&key) {
+            return Some(model);
+        }
+        if key.starts_with("dota_")
+            && let Some(model) = self.resolve(&format!("npc_{key}"))
+        {
+            return Some(model);
+        }
+        if let Some(without_npc) = key.strip_prefix("npc_")
+            && let Some(model) = self.resolve(without_npc)
+        {
+            return Some(model);
+        }
+        None
+    }
+
+    fn resolve(&self, key: &str) -> Option<&str> {
         let lookup = |name: &str| -> Option<&str> {
             if let Some(model) = self.models.get(name) {
                 return Some(model.as_str());
@@ -211,8 +302,15 @@ impl UnitFiles {
             }
             None
         };
-        if let Some(model) = lookup(&key) {
+        if let Some(model) = lookup(key) {
             return Some(model);
+        }
+        for lane in ["_top", "_mid", "_bot"] {
+            if let Some(base) = key.strip_suffix(lane)
+                && let Some(model) = lookup(base)
+            {
+                return Some(model);
+            }
         }
         let stripped = key.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches('_');
         if !stripped.is_empty() && stripped != key && let Some(model) = lookup(stripped) {
@@ -221,12 +319,14 @@ impl UnitFiles {
         if let Some(base) = stripped.strip_suffix("_scepter") && let Some(model) = lookup(base) {
             return Some(model);
         }
-        if let Some(base) = key.replace("_greater_", "_").ne(&key).then(|| key.replace("_greater_", "_"))
+        if let Some(base) = key.replace("_greater_", "_").ne(key).then(|| key.replace("_greater_", "_"))
             && let Some(model) = lookup(&base)
         {
             return Some(model);
         }
-        if matches!(key.as_str(), "npc_dota_eidolon" | "npc_dota_greater_eidolon" | "npc_dota_dire_eidolon") {
+        if matches!(key, "npc_dota_eidolon" | "npc_dota_greater_eidolon" | "npc_dota_dire_eidolon")
+            || matches!(stripped, "npc_dota_eidolon" | "npc_dota_greater_eidolon" | "npc_dota_dire_eidolon")
+        {
             return lookup("npc_dota_lesser_eidolon");
         }
         None
@@ -443,5 +543,80 @@ pub(crate) mod tests {
         assert_eq!(units.model("npc_dota_observer_wards"), Some("models/props_gameplay/default_ward.vmdl"));
         assert_eq!(units.model("npc_dota_goodguys_tower"), Some("models/props_structures/tower_good.vmdl"));
         assert_eq!(units.model("npc_dota_missing"), None);
+    }
+
+    #[test]
+    fn unit_files_resolve_tower4_and_non_npc_prefixed_units() {
+        let txt = r#"
+"DOTAUnits"
+{
+    "npc_dota_goodguys_tower4" { "Model" "models/props_structures/tower_good.vmdl" }
+    "npc_dota_badguys_tower4" { "Model" "models/props_structures/tower_bad.vmdl" }
+    "dota_goodguys_custom_fort" { "Model" "models/props_structures/radiant_fort.vmdl" }
+    "dota_badguys_custom_fort" { "Model" "models/props_structures/dire_fort.vmdl" }
+    "dota_death_prophet_exorcism_spirit" { "Model" "models/heroes/death_prophet/death_prophet_ghost.vmdl" }
+    "npc_dota_lesser_eidolon" { "Model" "models/heroes/enigma/eidelon.vmdl" }
+}
+"#;
+        let mut units = UnitFiles::default();
+        units.add(txt.as_bytes());
+        assert_eq!(units.len(), 6);
+        assert_eq!(units.model("dota_goodguys_tower4_top"), Some("models/props_structures/tower_good.vmdl"));
+        assert_eq!(units.model("dota_goodguys_tower4_bot"), Some("models/props_structures/tower_good.vmdl"));
+        assert_eq!(units.model("dota_badguys_tower4_top"), Some("models/props_structures/tower_bad.vmdl"));
+        assert_eq!(units.model("dota_badguys_tower4_bot"), Some("models/props_structures/tower_bad.vmdl"));
+        assert_eq!(units.model("npc_dota_goodguys_tower4_top"), Some("models/props_structures/tower_good.vmdl"));
+        assert_eq!(units.model("dota_goodguys_custom_fort"), Some("models/props_structures/radiant_fort.vmdl"));
+        assert_eq!(units.model("npc_dota_badguys_custom_fort"), Some("models/props_structures/dire_fort.vmdl"));
+        assert_eq!(units.model("dota_death_prophet_exorcism_spirit"), Some("models/heroes/death_prophet/death_prophet_ghost.vmdl"));
+        assert_eq!(units.model("npc_dota_dire_eidolon2"), Some("models/heroes/enigma/eidelon.vmdl"));
+    }
+
+    #[test]
+    fn parallel_hero_files_read_loads_all_heroes_from_archive() {
+        use crate::vpk::{self, PackFile};
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..24 {
+            let text = format!(
+                "\"DOTAHeroes\" {{ \"npc_dota_hero_test_{i}\" {{ \"Model\" \"models/heroes/t{i}/t{i}.vmdl\" \"AttributePrimary\" \"DOTA_ATTRIBUTE_STRENGTH\" \"ItemSlots\" {{ \"0\" {{ \"SlotName\" \"weapon\" }} }} }} }}"
+            );
+            files.push((format!("{HERO_FILES}npc_dota_hero_test_{i}.txt"), text.into_bytes()));
+        }
+        let packed: Vec<PackFile<'_>> = files.iter().map(|(p, d)| PackFile { path: p, data: d }).collect();
+        let archive = Archive::from_bytes(std::path::PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
+        let heroes = HeroFiles::read(&archive);
+        assert_eq!(heroes.len(), 24);
+        assert_eq!(heroes.model("npc_dota_hero_test_0"), Some("models/heroes/t0/t0.vmdl"));
+        assert_eq!(heroes.model("npc_dota_hero_test_23"), Some("models/heroes/t23/t23.vmdl"));
+        assert_eq!(heroes.attribute("NPC_DOTA_HERO_TEST_12"), Some(Attribute::Strength));
+    }
+
+    #[test]
+    fn duplicate_slots_in_a_heros_file_keep_only_the_first_occurrence() {
+        let lich = r##"
+"DOTAHeroes"
+{
+    "npc_dota_hero_lich"
+    {
+        "ItemSlots"
+        {
+            "0" { "SlotName" "head" "SlotText" "#LoadoutSlot_Head" }
+            "1" { "SlotName" "ability_effects_1" "SlotText" "lich_frost_nova" "DisplayInLoadout" "0" }
+            "2" { "SlotName" "ability_effects_3" "SlotText" "lich_sinister_gaze" "DisplayInLoadout" "0" }
+            "3" { "SlotName" "ability_effects_4" "SlotText" "lich_chain_frost" "DisplayInLoadout" "0" }
+            "4" { "SlotName" "ABILITY_EFFECTS_1" "SlotText" "lich_frost_nova_dup" "DisplayInLoadout" "1" }
+            "5" { "SlotName" "ability_effects_3" "SlotText" "lich_sinister_gaze" "DisplayInLoadout" "0" }
+            "6" { "SlotName" "ability_effects_4" "SlotText" "lich_chain_frost" "DisplayInLoadout" "0" }
+        }
+    }
+}
+"##;
+        let mut files = HeroFiles::default();
+        files.add(lich.as_bytes());
+        let slots = &files.of("npc_dota_hero_lich").unwrap().slots;
+        let names: Vec<&str> = slots.iter().map(|s| s.slot.as_str()).collect();
+        assert_eq!(names, ["head", "ability_effects_1", "ability_effects_3", "ability_effects_4"]);
+        assert_eq!(slots[1].text, "lich_frost_nova", "first occurrence wins");
+        assert!(!slots[1].shown, "first occurrence's DisplayInLoadout is preserved");
     }
 }

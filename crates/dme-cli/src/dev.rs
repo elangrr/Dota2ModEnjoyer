@@ -2,7 +2,7 @@ mod effects;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -17,11 +17,11 @@ use dme_core::signatures::{self, Signatures};
 use dme_core::update::{self, Manifest};
 use dme_core::vpk::Archive;
 use dme_core::kv3::{self, Compiled};
+use dme_core::aseq;
 use dme_core::bodies;
+use dme_core::engine::{self, ITEMS_GAME};
 use dme_core::sounds::{self, Sounds};
-use dme_core::{engine, fsutil, map_effect, pictures, trees};
-
-const ITEMS_GAME: &str = "scripts/items/items_game.txt";
+use dme_core::{fsutil, map_effect, pictures, trails, trees};
 
 #[derive(Subcommand)]
 pub enum DevCommand {
@@ -97,9 +97,12 @@ pub enum DevCommand {
     Sounds,
     /// Say where Play puts the bodies that items give heroes, and the models of their forms.
     Bodies,
+    /// Round-trip every hero/item model's ASEQ block and verify all online TE_UnitAnimation
+    /// sequence alignments (Razor Arcana, DK Persona, CM/PA/WR/Rubick Arcanas, Tidehunter, Pudge).
+    Aseq,
     /// Read every particle file in the game's archive whose values are of an earlier version
-    /// and write it again, to check that it comes out the same; then say what each emblem's
-    /// effect is held by, and whether Play can give it to the hero.
+    /// and write it again, to check that it comes out the same; then verify every emblem, all
+    /// 36 curated walk trails, and all colorable hero special effects.
     Particles,
     /// Write one of the game's pictures as a PNG file.
     Picture {
@@ -148,8 +151,11 @@ pub enum DevCommand {
         #[arg(long, value_name = "FILE")]
         key: Option<PathBuf>,
         /// What is new, in a sentence or two, for players to read.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "notes_file")]
         notes: Option<String>,
+        /// Read the release notes from a UTF-8 file instead of passing them on the command line.
+        #[arg(long, value_name = "FILE", conflicts_with = "notes")]
+        notes_file: Option<PathBuf>,
         /// Where to write the manifest.
         #[arg(long, value_name = "FILE", default_value = "update.json")]
         out: PathBuf,
@@ -169,34 +175,57 @@ impl DevCommand {
 pub fn run_without_game(command: DevCommand) -> Result<()> {
     match command {
         DevCommand::UpdateKey { out } => update_key(&out),
-        DevCommand::Release { file, url, version, key, notes, out, trial } => release(&file, &url, version, key.as_deref(), notes, &out, trial),
+        DevCommand::Release { file, url, version, key, notes, notes_file, out, trial } => {
+            release(&file, &url, version, key.as_deref(), notes, notes_file.as_deref(), &out, trial)
+        }
         _ => bail!("this command needs the game's files"),
     }
 }
 
 fn update_key(out: &Path) -> Result<()> {
-    if out.exists() {
+    if crate::path_exists(out) {
         bail!("{} is there already. The key that releases were signed with must not get lost: move it away first if a new one is what you want", out.display());
     }
     let (public, secret) = update::new_key();
-    std::fs::write(out, format!("{secret}\n")).with_context(|| format!("writing {}", out.display()))?;
+    fsutil::write_atomic(out, format!("{secret}\n").as_bytes()).with_context(|| format!("writing {}", out.display()))?;
     println!("The secret key is in {}.", out.display());
     println!("Keep that file to yourself and out of the repository: whoever has it can sign releases that the app takes.");
     println!("\nThe public key, to be the value of PUBLIC_KEY in crates/dme-core/src/update.rs:\n{public}");
     Ok(())
 }
 
-fn release(file: &Path, url: &str, version: Option<String>, key: Option<&Path>, notes: Option<String>, out: &Path, trial: bool) -> Result<()> {
-    let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+#[allow(clippy::too_many_arguments)]
+fn release(
+    file: &Path,
+    url: &str,
+    version: Option<String>,
+    key: Option<&Path>,
+    notes: Option<String>,
+    notes_file: Option<&Path>,
+    out: &Path,
+    trial: bool,
+) -> Result<()> {
+    let bytes = fsutil::read(file).with_context(|| format!("reading {}", file.display()))?;
     if !update::may_fetch(url, trial) {
         bail!("{url} is not an https address, and the app fetches a new version from nothing else. To try an update out on this computer, add --trial");
     }
     let version = version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let notes = match (notes, notes_file) {
+        (Some(text), None) => Some(text),
+        (None, Some(path)) => {
+            let raw = fsutil::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let text = String::from_utf8(raw).with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+            Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => bail!("pass either --notes or --notes-file, not both"),
+    };
     let notes = notes.map(|notes| notes.trim().to_string()).filter(|notes| !notes.is_empty());
     let mut manifest = Manifest { notes, ..Manifest::describe(&bytes, &version, url) };
     match key {
         Some(key) => {
-            let secret = std::fs::read_to_string(key).with_context(|| format!("reading {}", key.display()))?;
+            let raw = fsutil::read(key).with_context(|| format!("reading {}", key.display()))?;
+            let secret = String::from_utf8(raw).with_context(|| format!("{} is not valid UTF-8", key.display()))?;
             let public = manifest.sign(&secret)?;
             println!("Signed with the key whose public half is {public}");
             if !update::PUBLIC_KEY.is_empty() && !update::PUBLIC_KEY.trim().eq_ignore_ascii_case(&public) {
@@ -244,6 +273,7 @@ pub fn run(dota: &DotaInstall, command: DevCommand) -> Result<()> {
         DevCommand::Effects => effects::effects(dota),
         DevCommand::Sounds => sounds(dota),
         DevCommand::Bodies => bodies(dota),
+        DevCommand::Aseq => aseq_check(dota),
         DevCommand::Particles => particles(dota),
         DevCommand::Picture { image, out } => picture(dota, &image, &out),
         DevCommand::Find { text, limit, from } => find(&from.unwrap_or_else(|| dota.game_archive()), &text, limit),
@@ -251,6 +281,235 @@ pub fn run(dota: &DotaInstall, command: DevCommand) -> Result<()> {
         DevCommand::Builds { file, hero } => builds(dota, &file, hero.as_deref()),
         command @ (DevCommand::UpdateKey { .. } | DevCommand::Release { .. }) => run_without_game(command),
     }
+}
+
+const KV3_OBJECT: u8 = 9;
+const KV3_LONG_ARRAY: u8 = 10;
+const KV3_TRUE: u8 = 13;
+const KV3_SHORT_ARRAY: u8 = 24;
+const VPCF_CONFIGS: &str = "m_controlPointConfigurations";
+const VPCF_DRIVERS: &str = "m_drivers";
+const VPCF_POINT: &str = "m_iControlPoint";
+const VPCF_ENTITY: &str = "m_entityName";
+const VPCF_ATTACH_TYPE: &str = "m_iAttachType";
+const VPCF_ATTACHMENT_NAME: &str = "m_attachmentName";
+const VPCF_PARENT: &str = "parent";
+const VPCF_FALLBACK_BOUNDS: &str = "m_bShouldHitboxesFallbackToRenderBounds";
+
+fn verify_fallback_bounds(decoded: &kv3::Kv3Block, path: &str) -> Result<()> {
+    let val = decoded.value.get(VPCF_FALLBACK_BOUNDS);
+    if decoded.version() < 4 {
+        if val != Some(&kv3::Value::Bool(true)) {
+            bail!("{path}: KV3 v{} fallback_bounds must be canonical Value::Bool(true), got {val:?}", decoded.version());
+        }
+    } else if !matches!(val, Some(kv3::Value::Plain(KV3_TRUE) | kv3::Value::Bool(true))) {
+        bail!("{path}: KV3 v{} fallback_bounds is not true, got {val:?}", decoded.version());
+    }
+    Ok(())
+}
+
+fn verify_root_drivers(decoded: &kv3::Kv3Block, path: &str) -> Result<()> {
+    let expected_arr = if decoded.version() >= 4 { KV3_SHORT_ARRAY } else { KV3_LONG_ARRAY };
+    let configs = match decoded.value.get(VPCF_CONFIGS) {
+        Some(kv3::Value::Typed(arr_kind, KV3_OBJECT, items)) => {
+            if *arr_kind != expected_arr {
+                bail!("{path}: KV3 v{} configs array kind is {arr_kind} (expected {expected_arr})", decoded.version());
+            }
+            items
+        }
+        Some(kv3::Value::Array(items)) => items,
+        other => bail!("{path}: missing {VPCF_CONFIGS}: {other:?}"),
+    };
+    if configs.is_empty() {
+        bail!("{path}: empty {VPCF_CONFIGS}");
+    }
+    let parent_val = kv3::Value::String(Some(VPCF_PARENT.to_string()));
+    for cfg in configs {
+        let drivers = match cfg.get(VPCF_DRIVERS) {
+            Some(kv3::Value::Typed(arr_kind, KV3_OBJECT, items)) => {
+                if *arr_kind != expected_arr {
+                    bail!("{path}: KV3 v{} drivers array kind is {arr_kind} (expected {expected_arr})", decoded.version());
+                }
+                items
+            }
+            Some(kv3::Value::Array(items)) => items,
+            other => bail!("{path}: missing {VPCF_DRIVERS}: {other:?}"),
+        };
+        let mut found_cp0 = false;
+        for driver in drivers {
+            let is_cp0 = matches!(driver.get(VPCF_POINT), None | Some(kv3::Value::Plain(kv3::ZERO) | kv3::Value::Int(_, 0)));
+            let world_or_custom = driver.get(VPCF_ATTACH_TYPE).and_then(kv3::Value::as_str).is_some_and(|k| {
+                k.eq_ignore_ascii_case("PATTACH_WORLDORIGIN") || k.eq_ignore_ascii_case("PATTACH_CUSTOMORIGIN")
+            });
+            if is_cp0 {
+                found_cp0 = true;
+                if driver.get(VPCF_ENTITY) != Some(&parent_val) {
+                    bail!("{path}: CP0 {VPCF_ENTITY} is {:?} (expected {VPCF_PARENT:?})", driver.get(VPCF_ENTITY));
+                }
+                let is_hitloc = driver
+                    .get(VPCF_ATTACHMENT_NAME)
+                    .and_then(kv3::Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("attach_hitloc"));
+                if is_hitloc {
+                    if world_or_custom {
+                        bail!("{path}: CP0 attach_hitloc must not be WORLDORIGIN/CUSTOMORIGIN");
+                    }
+                } else {
+                    if driver.get(VPCF_ATTACH_TYPE).is_some() {
+                        bail!("{path}: CP0 still has {VPCF_ATTACH_TYPE} = {:?}", driver.get(VPCF_ATTACH_TYPE));
+                    }
+                    if driver.get(VPCF_ATTACHMENT_NAME).is_some() {
+                        bail!("{path}: CP0 still has {VPCF_ATTACHMENT_NAME} = {:?}", driver.get(VPCF_ATTACHMENT_NAME));
+                    }
+                }
+            } else if !world_or_custom {
+                if driver.get(VPCF_ENTITY) != Some(&parent_val) {
+                    bail!("{path}: secondary entity-bound CP {VPCF_ENTITY} is {:?} (expected {VPCF_PARENT:?})", driver.get(VPCF_ENTITY));
+                }
+                if let Some(att) = driver.get(VPCF_ATTACHMENT_NAME).and_then(kv3::Value::as_str)
+                    && att.len() >= "attach_eye_".len()
+                    && att[.."attach_eye_".len()].eq_ignore_ascii_case("attach_eye_")
+                {
+                    bail!("{path}: secondary CP still has {att}");
+                }
+            }
+        }
+        if !found_cp0 {
+            bail!("{path}: no CP0 driver");
+        }
+    }
+    Ok(())
+}
+
+fn verify_aliased_particles(
+    archive: &Archive,
+    files: &[dme_core::vpk::NewFile],
+    expected_alias_vpcf: &str,
+    feet_children: &[&str],
+    fallback_bounds: bool,
+) -> Result<Vec<u8>> {
+    let alias_path = format!("{}_c", dme_core::resource::normal(expected_alias_vpcf));
+    if files.is_empty() {
+        bail!("must emit aliased root {alias_path}");
+    }
+    if files[0].0 != alias_path {
+        bail!("first output is {}, expected {alias_path}", files[0].0);
+    }
+    let mut seen = HashSet::new();
+    let mut versions = Vec::with_capacity(files.len());
+    for (path, data) in files {
+        if !seen.insert(path.as_str()) {
+            bail!("duplicate output path {path}");
+        }
+        let compiled = Compiled::parse(data).with_context(|| format!("Compiled::parse failed on {path}"))?;
+        let decoded = kv3::decode_block(compiled.data()).with_context(|| format!("kv3::decode_block failed on {path}"))?;
+        let encoded = decoded.encode_uncompressed().with_context(|| format!("encode_uncompressed failed on {path}"))?;
+        let reread = kv3::decode_block(&encoded).with_context(|| format!("re-decode failed on {path}"))?;
+        if reread.value != decoded.value {
+            bail!("{path}: KV3 round-trip mismatch");
+        }
+        if decoded.version() == 5 {
+            if compiled.values()? != decoded.value {
+                bail!("{path}: v5 Compiled::values mismatch");
+            }
+        } else if kv3::earlier::read(compiled.data())?.root != decoded.value {
+            bail!("{path}: v{} earlier::read mismatch", decoded.version());
+        }
+        if *path == alias_path {
+            verify_root_drivers(&decoded, path)?;
+        }
+        if fallback_bounds {
+            verify_fallback_bounds(&decoded, path)?;
+        }
+        versions.push(decoded.version());
+    }
+    for &child in feet_children {
+        let child_path = format!("{}_c", dme_core::resource::normal(child));
+        if seen.contains(child_path.as_str()) {
+            continue;
+        }
+        let child_bytes = archive
+            .read(&child_path)?
+            .with_context(|| format!("missing feet child {child_path} in game archive"))?;
+        let compiled = Compiled::parse(&child_bytes).with_context(|| format!("Compiled::parse failed on {child_path}"))?;
+        let decoded = kv3::decode_block(compiled.data()).with_context(|| format!("kv3::decode_block failed on {child_path}"))?;
+        if fallback_bounds {
+            verify_fallback_bounds(&decoded, &child_path)?;
+        }
+    }
+    Ok(versions)
+}
+
+fn verify_aliased_visuals(
+    item: &Item<'_>,
+    alias: &str,
+    orig_system: &str,
+    expected_color: Option<[u8; 3]>,
+    label: &str,
+) -> Result<()> {
+    let alias_norm = dme_core::resource::normal(alias);
+    let orig_norm = dme_core::resource::normal(orig_system);
+    let creates = item.visuals_of_type("particle_create", true);
+    let alias_count = creates
+        .iter()
+        .filter(|b| {
+            b.str("modifier")
+                .and_then(|m| std::str::from_utf8(m).ok())
+                .is_some_and(|m| dme_core::resource::normal(m) == alias_norm)
+        })
+        .count();
+    if alias_count != 1 {
+        bail!("{label}: default {} has {alias_count} particle_create blocks for {alias} (expected 1)", item.id);
+    }
+    if orig_norm != alias_norm {
+        let orig_count = creates
+            .iter()
+            .filter(|b| {
+                b.str("modifier")
+                    .and_then(|m| std::str::from_utf8(m).ok())
+                    .is_some_and(|m| dme_core::resource::normal(m) == orig_norm)
+            })
+            .count();
+        if orig_count != 0 {
+            bail!(
+                "{label}: default {} still has {orig_count} unaliased particle_create blocks for {orig_system} (expected 0)",
+                item.id
+            );
+        }
+    }
+    let cps: Vec<(String, String)> = item
+        .visuals_of_type("particle_control_point", true)
+        .into_iter()
+        .filter(|b| {
+            b.str("asset")
+                .and_then(|a| std::str::from_utf8(a).ok())
+                .is_some_and(|a| dme_core::resource::normal(a) == alias_norm)
+        })
+        .filter_map(|b| {
+            let cp = std::str::from_utf8(b.str("control_point_number")?).ok()?.to_string();
+            let pos = std::str::from_utf8(b.str("cp_position")?).ok()?.to_string();
+            Some((cp, pos))
+        })
+        .collect();
+    match expected_color {
+        Some(rgb) => {
+            let expected_rgb = trails::rgb_string(rgb);
+            let has_cp15 = cps.iter().any(|(cp, pos)| cp == "15" && pos == &expected_rgb);
+            let has_cp16 = cps.iter().any(|(cp, pos)| cp == "16" && pos == "1 0 0");
+            if !has_cp15 || !has_cp16 {
+                bail!(
+                    "{label}: default {} missing CP15={expected_rgb:?} ({has_cp15}) or CP16=\"1 0 0\" ({has_cp16}) for {alias}; got {cps:?}",
+                    item.id
+                );
+            }
+        }
+        None => {
+            if !cps.is_empty() {
+                bail!("{label}: fixed-colour default {} unexpectedly has CP overrides for {alias}: {cps:?}", item.id);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn particles(dota: &DotaInstall) -> Result<()> {
@@ -290,8 +549,9 @@ fn particles(dota: &DotaInstall) -> Result<()> {
         println!("  not read: {line}");
     }
 
-    let bytes = archive.read(engine::ITEMS_GAME)?.context("the item database is not in the game's archive")?;
+    let bytes = read_items_game_from(&archive, "the game's archive")?;
     let game = ItemsGame::parse(&bytes)?;
+    let names = dme_core::catalog::read_names(&archive, "english");
     let emblems: Vec<&Item<'_>> = game.items().iter().filter(|item| !dme_core::effects::emblem_blocks(&game, item).is_empty()).collect();
     println!("\nEMBLEMS: {} with an effect that shows on a hero", emblems.len());
     let mut failed = differ.len() + unread.len();
@@ -311,6 +571,126 @@ fn particles(dota: &DotaInstall) -> Result<()> {
             println!("  {:>5} {}: {outcome}\n        {path}", item.id, item.name.unwrap_or(item.id));
         }
     }
+
+    let colorable_trails = trails::TRAILS.iter().filter(|t| t.is_colorable()).count();
+    println!(
+        "\nWALK TRAILS: {} curated trails ({colorable_trails} Prismatic-colorable, {} fixed)",
+        trails::TRAILS.len(),
+        trails::TRAILS.len() - colorable_trails
+    );
+    let mut trail_packed_total = 0usize;
+    let mut trail_ok = 0usize;
+    for trail in trails::TRAILS {
+        let outcome = if !trail.is_there(&archive) {
+            failed += 1;
+            "FAILED: compiled particle file(s) missing".to_string()
+        } else {
+            match trail.files(&archive).and_then(|files| {
+                let versions = verify_aliased_particles(
+                    &archive,
+                    &files,
+                    &trail.alias_system(),
+                    trail.feet_children,
+                    trail.fallback_bounds,
+                )
+                .map_err(|e| dme_core::Error::format(trail.id, format!("{e:#}")))?;
+                Ok((files, versions))
+            }) {
+                Ok((files, versions)) => {
+                    trail_ok += 1;
+                    trail_packed_total += files.len();
+                    let total_bytes: usize = files.iter().map(|(_, data)| data.len()).sum();
+                    let vlist: Vec<String> = versions.iter().map(|v| format!("v{v}")).collect();
+                    let kind = if trail.is_colorable() { "prismatic" } else { "fixed" };
+                    let feet = if trail.feet_children.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} feet child", trail.feet_children.len())
+                    };
+                    format!(
+                        "ok ({kind}, {} file(s) [{}], {total_bytes} B{feet}) -> {}",
+                        files.len(),
+                        vlist.join("+"),
+                        files[0].0
+                    )
+                }
+                Err(error) => {
+                    failed += 1;
+                    format!("FAILED: {error:#}")
+                }
+            }
+        };
+        println!("  {:<22} {:<30} {outcome}", trail.id, trail.name);
+    }
+    println!(
+        "WALK TRAILS SUMMARY: {trail_ok}/{} verified ({trail_packed_total} packed .vpcf_c files)",
+        trails::TRAILS.len()
+    );
+
+    let colorable_fx: Vec<&items::AttachedEffect<'_>> = game
+        .attached_effects()
+        .iter()
+        .filter(|effect| trails::is_colorable_attached_effect(effect))
+        .collect();
+    println!(
+        "\nCOLORABLE HERO EFFECTS: {} entries in attribute_controlled_attached_particles",
+        colorable_fx.len()
+    );
+    let mut fx_ok = 0usize;
+    let mut fx_skipped_unoffered = 0usize;
+    let mut fx_packed_total = 0usize;
+    for effect in &colorable_fx {
+        let label = names.get(&format!("Attrib_Particle{}", effect.id));
+        let orig_path = format!("{}_c", dme_core::resource::normal(effect.system));
+        if !archive.contains(&orig_path) {
+            if let Some(name) = label {
+                failed += 1;
+                println!("  {:>4} {:<30} FAILED: named effect missing {orig_path}", effect.id, name);
+            } else {
+                fx_skipped_unoffered += 1;
+                println!("  {:>4} {:<30} skipped (unnamed & not in archive: {orig_path})", effect.id, "(unnamed)");
+            }
+            continue;
+        }
+        let feet_children = trails::hero_fx_feet_children(effect.id);
+        let fallback_bounds = !feet_children.is_empty();
+        let outcome = match trails::hero_fx_files(&archive, effect).and_then(|files| {
+            let versions = verify_aliased_particles(
+                &archive,
+                &files,
+                &trails::hero_fx_alias(effect.id),
+                feet_children,
+                fallback_bounds,
+            )
+            .map_err(|e| dme_core::Error::format(effect.system, format!("{e:#}")))?;
+            Ok((files, versions))
+        }) {
+            Ok((files, versions)) => {
+                fx_ok += 1;
+                fx_packed_total += files.len();
+                let total_bytes: usize = files.iter().map(|(_, data)| data.len()).sum();
+                let vlist: Vec<String> = versions.iter().map(|v| format!("v{v}")).collect();
+                let rgb = trails::default_color_for_attached(effect);
+                format!(
+                    "ok ({} file(s) [{}], {total_bytes} B, rgb={}) -> {}",
+                    files.len(),
+                    vlist.join("+"),
+                    trails::rgb_string(rgb),
+                    files[0].0
+                )
+            }
+            Err(error) => {
+                failed += 1;
+                format!("FAILED: {error:#}")
+            }
+        };
+        println!("  {:>4} {:<30} {outcome}", effect.id, label.unwrap_or("(unnamed)"));
+    }
+    println!(
+        "COLORABLE HERO EFFECTS SUMMARY: {fx_ok}/{} verified ({fx_packed_total} packed .vpcf_c files, {fx_skipped_unoffered} unnamed missing from archive)",
+        colorable_fx.len()
+    );
+
     if failed > 0 {
         bail!("{failed} files FAILED");
     }
@@ -353,21 +733,49 @@ fn sounds(dota: &DotaInstall) -> Result<()> {
     let started = Instant::now();
     let heroes_sounds = Sounds::read(&archive)?;
     println!("\nThe heroes' files: {} events, read in {:.1} s", heroes_sounds.len(), started.elapsed().as_secs_f32());
-    let bytes = archive.read(ITEMS_GAME)?.context("the item database is not in the game's archive")?;
+    let bytes = read_items_game_from(&archive, "the game's archive")?;
     let game = ItemsGame::parse(&bytes)?;
-    let (mut items, mut done, mut failed) = (0, 0, 0);
+    let (mut items, mut done, mut layers_done, mut failed, mut parity_dropped) = (0, 0, 0, 0, 0);
     let mut left: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for item in game.items().iter().filter(|item| !item.heroes.is_empty() && !item.is_default()) {
-        let swaps = sounds::all_swaps(item);
-        if swaps.is_empty() {
+        let mut swaps = sounds::all_swaps(item);
+        let (extra_swaps, layers) = sounds::companion_edits(&swaps, &[]);
+        swaps.extend(extra_swaps);
+        if swaps.is_empty() && layers.is_empty() {
             continue;
         }
         items += 1;
-        match heroes_sounds.files_for(&swaps) {
+        match heroes_sounds.files_for_edits(&swaps, &layers) {
             Ok(made) => {
                 done += made.done.len();
+                layers_done += made.layers_done.len();
                 for (swap, why) in made.left {
                     left.entry(why).or_default().push(format!("{} ({}): {} to {}", item.name.unwrap_or(item.id), item.id, swap.from, swap.to));
+                }
+                for (layer, why) in made.layers_left {
+                    left.entry(why).or_default().push(format!("{} ({}): layer {} on {}", item.name.unwrap_or(item.id), item.id, layer.add, layer.on));
+                }
+                match Sounds::read_for_edits(&archive, &swaps, &layers, item.heroes.iter().copied())
+                    .and_then(|targeted| targeted.into_files_for_edits(&swaps, &layers))
+                {
+                    Ok(targeted_made) if targeted_made.done != made.done || targeted_made.layers_done != made.layers_done => {
+                        parity_dropped += made.done.len().saturating_sub(targeted_made.done.len()).max(1);
+                        failed += 1;
+                        println!(
+                            "  FAILED read_for_edits parity {} ({}): full={}/{}, targeted={}/{}",
+                            item.name.unwrap_or(item.id),
+                            item.id,
+                            made.done.len(),
+                            made.layers_done.len(),
+                            targeted_made.done.len(),
+                            targeted_made.layers_done.len()
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        failed += 1;
+                        println!("  FAILED read_for_edits {} ({}): {error}", item.name.unwrap_or(item.id), item.id);
+                    }
                 }
             }
             Err(error) => {
@@ -376,7 +784,10 @@ fn sounds(dota: &DotaInstall) -> Result<()> {
             }
         }
     }
-    println!("{items} items of heroes change sounds: {done} of their sounds are made, {} left out, {failed} items FAILED", left.values().map(Vec::len).sum::<usize>());
+    println!(
+        "{items} items of heroes change sounds: {done} swaps and {layers_done} layers made (read_for_edits dropped {parity_dropped}), {} left out, {failed} items FAILED",
+        left.values().map(Vec::len).sum::<usize>()
+    );
     for (why, lines) in &left {
         println!("  {} left out because {why}:", lines.len());
         for line in lines.iter().take(12) {
@@ -389,9 +800,81 @@ fn sounds(dota: &DotaInstall) -> Result<()> {
     Ok(())
 }
 
-fn bodies(dota: &DotaInstall) -> Result<()> {
+fn aseq_check(dota: &DotaInstall) -> Result<()> {
     let archive = Archive::open(&dota.game_archive())?;
-    let bytes = archive.read(ITEMS_GAME)?.context("the item database is not in the game's archive")?;
+    let open = dme_core::vpk::OpenFiles::default();
+    let started = Instant::now();
+    let mut paths: Vec<String> = Vec::new();
+    for dir in ["models/heroes/", "models/items/", "particles/models/heroes/"] {
+        paths.extend(archive.paths_in_dir(dir, Some("vmdl_c")));
+    }
+    paths.sort();
+    paths.dedup();
+    let (mut ok, mut skipped, mut failed) = (0usize, 0usize, Vec::new());
+    for path in &paths {
+        let Some(bytes) = archive.read_keeping_open(path, &open)? else { continue };
+        match aseq::round_trip_aseq(&bytes) {
+            Ok(true) => ok += 1,
+            Ok(false) => skipped += 1,
+            Err(error) => failed.push(format!("{path}: {error}")),
+        }
+    }
+    println!(
+        "{} hero/item models scanned in {:.1} s: {ok} ASEQ round-tripped exact, {skipped} skipped (no ASEQ/v1), {} FAILED",
+        paths.len(),
+        started.elapsed().as_secs_f32(),
+        failed.len()
+    );
+    for line in failed.iter().take(20) {
+        println!("  FAILED {line}");
+    }
+
+    let mut align_failed = 0usize;
+    let aligned_paths = aseq::aligned_model_paths();
+    println!("\nOnline TE_UnitAnimation alignments ({} models):", aligned_paths.len());
+    for source in &aligned_paths {
+        let compiled = format!("{source}_c");
+        let Some(bytes) = archive.read_keeping_open(&compiled, &open)? else {
+            println!("  FAILED {source}: missing from archive");
+            align_failed += 1;
+            continue;
+        };
+        match aseq::align_model_for_online(source, &bytes) {
+            Ok(Some(patched)) => {
+                let rt_ok = aseq::round_trip_aseq(&patched).unwrap_or(false);
+                let idempotent = matches!(aseq::align_model_for_online(source, &patched), Ok(None));
+                let atk = aseq::activity_variants(&patched, "ACT_DOTA_ATTACK").unwrap_or_default();
+                let die = aseq::activity_variants(&patched, "ACT_DOTA_DIE").unwrap_or_default();
+                let preview: Vec<&str> = if !atk.is_empty() {
+                    atk.iter().take(3).map(String::as_str).collect()
+                } else {
+                    die.iter().take(3).map(String::as_str).collect()
+                };
+                if !rt_ok || !idempotent {
+                    println!("  FAILED {source}: rt_ok={rt_ok}, idempotent={idempotent}");
+                    align_failed += 1;
+                } else {
+                    println!("  ok {source} ({} -> {} B) var[0..3]={preview:?}", bytes.len(), patched.len());
+                }
+            }
+            Ok(None) => {
+                println!("  FAILED {source}: alignment rule made no change");
+                align_failed += 1;
+            }
+            Err(error) => {
+                println!("  FAILED {source}: {error}");
+                align_failed += 1;
+            }
+        }
+    }
+    if !failed.is_empty() || align_failed > 0 {
+        bail!("{} ASEQ round-trips and {align_failed} alignments FAILED", failed.len());
+    }
+    Ok(())
+}
+
+fn bodies(dota: &DotaInstall) -> Result<()> {
+    let (archive, bytes) = open_game_archive_and_items(dota)?;
     let game = ItemsGame::parse(&bytes)?;
     let heroes = HeroFiles::read(&archive);
     let hero_model = |hero: &str| heroes.model(hero).map(str::to_string);
@@ -412,7 +895,7 @@ fn bodies(dota: &DotaInstall) -> Result<()> {
                 let to = format!("{}_c", dme_core::resource::normal(&entry.at));
                 if let Some(data) = archive.read_keeping_open(&from, &open)? {
                     let mut files = vec![(to, data)];
-                    match bodies::break_reference_cycles(&mut files, &mut |path| archive.read_keeping_open(path, &open)) {
+                    match bodies::break_reference_cycles_in_archive(&mut files, &archive, &open) {
                         Ok(n) => cycles_fixed += n,
                         Err(error) => {
                             cycles_failed += 1;
@@ -427,7 +910,7 @@ fn bodies(dota: &DotaInstall) -> Result<()> {
             }
         }
     }
-    println!("{items} items of heroes swap a body: {done} of their swaps are put in place ({cycles_fixed} self-referencing models redirected, {cycles_failed} failed), {} left out", left.values().map(Vec::len).sum::<usize>());
+    println!("{items} items of heroes swap a body: {done} of their swaps are put in place ({cycles_fixed} self/reverse-referencing models redirected, {cycles_failed} failed), {} left out", left.values().map(Vec::len).sum::<usize>());
     for (why, lines) in &left {
         println!("  {} left out because {why}:", lines.len());
         for line in lines.iter().take(12) {
@@ -435,7 +918,7 @@ fn bodies(dota: &DotaInstall) -> Result<()> {
         }
     }
     if cycles_failed > 0 {
-        bail!("{cycles_failed} self-referencing body models FAILED to redirect");
+        bail!("{cycles_failed} self/reverse-referencing body models FAILED to redirect");
     }
     Ok(())
 }
@@ -455,7 +938,7 @@ fn picture(dota: &DotaInstall, image: &str, out: &Path) -> Result<()> {
         texture.true_size.map(|(width, height)| format!(", the picture in it is {width} by {height}")).unwrap_or_default()
     );
     let picture = pictures::decode(&file)?;
-    std::fs::write(out, picture.to_png()).with_context(|| format!("writing {}", out.display()))?;
+    fsutil::write_atomic(out, &picture.to_png()).with_context(|| format!("writing {}", out.display()))?;
     println!("written to {}", out.display());
     Ok(())
 }
@@ -530,7 +1013,12 @@ fn catalog(dota: &DotaInstall) -> Result<()> {
     let hero_effects = hero_slots().map(|slot| slot.effects.len()).max().unwrap_or(0);
     let courier_effects = catalog.world.iter().map(|slot| slot.effects.len()).max().unwrap_or(0);
     let made_for_couriers = catalog.world.iter().flat_map(|slot| &slot.effects).filter(|effect| effect.for_couriers).count();
-    println!("{hero_effects} effects to put on what a hero wears, {courier_effects} on a courier; {made_for_couriers} of them are made for couriers");
+    let colorable_hero_fx = catalog.hero_effects.iter().filter(|effect| effect.colorable).count();
+    let overlays = catalog.world.iter().filter(|slot| slot.group() == dme_core::catalog::Group::HeroOverlays).count();
+    println!(
+        "{hero_effects} effects to put on what a hero wears, {courier_effects} on a courier; {made_for_couriers} of them are made for couriers; {} whole-hero special effects ({colorable_hero_fx} Prismatic-colorable); {overlays} hero-overlay world slots",
+        catalog.hero_effects.len()
+    );
     let entries = || hero_slots().chain(&catalog.world).flat_map(|slot| &slot.items);
     let with_gap = |gap: Gap| entries().filter(|entry| entry.gaps.contains(&gap)).count();
     let event_gaps = catalog.world.iter().filter(|slot| slot.is_for_an_event()).flat_map(|slot| &slot.items).filter(|entry| entry.gaps.contains(&Gap::Files)).count();
@@ -621,15 +1109,16 @@ fn catalog(dota: &DotaInstall) -> Result<()> {
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let open = dme_core::vpk::OpenFiles::default();
                 while let Some(path) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let outcome = archive.read(path).map_err(anyhow::Error::from).and_then(|file| {
+                    let outcome = archive.read_keeping_open(path, &open).map_err(anyhow::Error::from).and_then(|file| {
                         let file = file.context("the file is not in the archive")?;
                         let texture = pictures::read_texture(&file)?;
                         let stored = format!("format {}{}", texture.format, if texture.luma_chroma { " as brightness and color differences" } else { "" });
                         let picture = pictures::decode(&file).map_err(|error| anyhow::anyhow!("{stored}: {error}"))?;
                         Ok((stored, picture.width, picture.height))
                     });
-                    let mut results = results.lock().unwrap();
+                    let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
                     match outcome {
                         Ok((stored, width, height)) => {
                             results.0.add(stored.as_bytes());
@@ -641,7 +1130,7 @@ fn catalog(dota: &DotaInstall) -> Result<()> {
             });
         }
     });
-    let (formats, sizes, mut failures) = results.into_inner().unwrap();
+    let (formats, sizes, mut failures) = results.into_inner().unwrap_or_else(PoisonError::into_inner);
     failures.sort();
     println!(
         "\n{} different pictures read in {:.1} s: {} could not be read",
@@ -666,19 +1155,7 @@ fn catalog(dota: &DotaInstall) -> Result<()> {
 
 fn find(vpk: &Path, text: &str, limit: usize) -> Result<()> {
     let archive = Archive::open(vpk)?;
-    let needle = text.to_ascii_lowercase().replace('\\', "/");
-    let part = |entry: &dme_core::vpk::Entry| if entry.is_embedded() { "dir".to_string() } else { format!("{:03}", entry.archive_index()) };
-    let dir_prefix = needle.rfind('/').map_or("", |slash| &needle[..=slash]);
-    let candidates = if dir_prefix.is_empty() { archive.paths_in_dir("", None) } else { archive.paths_in_dir(dir_prefix, None) };
-    let mut found: Vec<(String, usize, String)> = candidates
-        .into_iter()
-        .filter(|path| path.to_ascii_lowercase().contains(&needle))
-        .filter_map(|path| {
-            let entry = archive.find(&path)?;
-            Some((path, entry.size(), part(entry)))
-        })
-        .collect();
-    found.sort();
+    let found = find_matches(&archive, text);
     for (path, size, part) in found.iter().take(limit) {
         println!("{size:>10}  {part}  {path}");
     }
@@ -688,13 +1165,32 @@ fn find(vpk: &Path, text: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 
+fn find_matches(archive: &Archive, text: &str) -> Vec<(String, usize, String)> {
+    let needle = text.to_ascii_lowercase().replace('\\', "/");
+    let part = |entry: &dme_core::vpk::Entry| if entry.is_embedded() { "dir".to_string() } else { format!("{:03}", entry.archive_index()) };
+    let mut found: Vec<(String, usize, String)> = archive
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            let path = archive.path_of(entry);
+            let mut normalized = path.to_ascii_lowercase();
+            if normalized.contains('\\') {
+                normalized = normalized.replace('\\', "/");
+            }
+            normalized.contains(&needle).then(|| (path, entry.size(), part(entry)))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 fn builds(dota: &DotaInstall, file: &Path, hero: Option<&str>) -> Result<()> {
     use std::collections::BTreeSet;
 
     use dme_core::builds::{Build, Builds, GameTexts, POINT_LEVELS, item_picture, skill_picture, win_rate};
     use dme_core::draft::Rank;
 
-    let bytes = std::fs::read(file).with_context(|| format!("{} could not be read", file.display()))?;
+    let bytes = fsutil::read(file).with_context(|| format!("{} could not be read", file.display()))?;
     let builds = Builds::parse(&bytes)?;
     let archive = Archive::open(&dota.game_archive())?;
     let texts = GameTexts::read(&archive);
@@ -902,14 +1398,13 @@ fn styles(dota: &DotaInstall) -> Result<()> {
 }
 
 fn try_all(dota: &DotaInstall) -> Result<()> {
-    let archive = Archive::open(&dota.game_archive())?;
-    let bytes = archive.read(ITEMS_GAME)?.with_context(|| format!("{ITEMS_GAME} is not in the game's archive"))?;
+    let (archive, bytes) = open_game_archive_and_items(dota)?;
     let game = ItemsGame::parse(&bytes)?;
     let heroes = game.heroes();
     let heroes_sounds = Sounds::read(&archive)?;
     let hero_files = HeroFiles::read(&archive);
     let unit_files = UnitFiles::read(&archive);
-    let made = Made { sounds: &heroes_sounds, heroes: &hero_files, units: &unit_files };
+    let made = Made { archive: &archive, sounds: &heroes_sounds, heroes: &hero_files, units: &unit_files };
     let mut failed = 0;
 
     let in_every_style = |pick: Pick, item: &Item<'_>| -> Vec<Vec<Pick>> {
@@ -1142,6 +1637,241 @@ fn try_all(dota: &DotaInstall) -> Result<()> {
     outcome.seconds = started.elapsed().as_secs_f32();
     failed += outcome.report(dota, &archive);
 
+    let has_particles = !archive.paths_in_dir("particles/", Some("vpcf_c")).is_empty();
+    let hero_model = |hero: &str| hero_files.model(hero).map(str::to_string);
+    let unit_model = |unit: &str| unit_files.model(unit).map(str::to_string);
+    let seasonal_fx = catalog
+        .hero_effects
+        .iter()
+        .find(|e| e.id == 826)
+        .or_else(|| catalog.hero_effects.iter().find(|e| !e.for_couriers))
+        .map(|e| e.id);
+    let courier_fx = catalog
+        .hero_effects
+        .iter()
+        .find(|e| e.id == 15)
+        .or_else(|| catalog.hero_effects.iter().find(|e| e.colorable))
+        .map(|e| e.id);
+    let mut sample_fx: Vec<(u32, u32)> = Vec::new();
+    if let Some(id) = seasonal_fx {
+        sample_fx.push((id, 0));
+    }
+    if let Some(id) = courier_fx {
+        sample_fx.push((id, 0));
+        sample_fx.push((id, 1));
+    }
+    if !sample_fx.is_empty() {
+        let mut hero_fx_per_hero: Vec<Vec<Vec<Pick>>> = Vec::new();
+        for hero in &heroes {
+            let mut candidates = Vec::new();
+            let first_set = game
+                .sets_for(hero)
+                .into_iter()
+                .find_map(|set| apply::set_picks(&game, hero, set.key, 0).ok().filter(|s| !s.picks.is_empty()));
+            let first_persona = game.items_for(Some(hero), apply::PERSONA_SELECTOR).into_iter().next();
+            for &(fx_id, fx_style) in &sample_fx {
+                let fx = Pick::hero(hero, apply::HERO_EFFECT_SLOT, &fx_id.to_string()).styled(fx_style);
+                candidates.push(vec![fx.clone()]);
+                if let Some(ref set) = first_set {
+                    let mut picks = set.picks.clone();
+                    picks.push(fx.clone());
+                    candidates.push(picks);
+                }
+                if let Some(persona) = first_persona {
+                    candidates.push(vec![Pick::hero(hero, apply::PERSONA_SELECTOR, persona.id), fx]);
+                }
+            }
+            hero_fx_per_hero.push(candidates);
+        }
+        let sample_labels: Vec<String> = sample_fx
+            .iter()
+            .map(|&(id, style)| if style == 0 { id.to_string() } else { format!("{id}:{style}") })
+            .collect();
+        println!(
+            "\nHERO EFFECTS ({}): {} combinations across {} heroes",
+            sample_labels.join(", "),
+            hero_fx_per_hero.iter().flatten().count(),
+            heroes.len()
+        );
+        failed += run_rounds(&game, &bytes, &made, &in_rounds(&hero_fx_per_hero)).report(dota, &archive);
+
+        let mut fx_check_failures = Vec::new();
+        if let (Some(hero), Some(fx_id)) = (heroes.first().copied(), courier_fx)
+            && let Some(attached) = game.attached_effect(fx_id)
+        {
+            let alias = trails::hero_fx_alias(fx_id);
+            for style in [0u32, 1, 3] {
+                let pick = Pick::hero(hero, apply::HERO_EFFECT_SLOT, &fx_id.to_string()).styled(style);
+                let label = format!("{}.hero_effect={fx_id}:{style}", items::hero_short_name(hero));
+                let check = (|| -> Result<()> {
+                    let mut prepared = apply::prepare_for(&game, &bytes, &[pick], &live, &apply::EffectsFor::Every)?;
+                    let _ = prepared.place_models_and_bodies(&game, &hero_model, &unit_model, &|_| true)?;
+                    let (patched, _) = prepared.finish(&game, &bytes, false)?;
+                    let carrier_id = patched
+                        .changes
+                        .first()
+                        .map(|c| c.default_id.as_str())
+                        .context("no change produced for hero_effect")?;
+                    let after = ItemsGame::parse_fast(&patched.bytes)?;
+                    let carrier = after.item(carrier_id).with_context(|| format!("missing carrier {carrier_id}"))?;
+                    let expected_color = trails::color_for_attached(attached, style);
+                    verify_aliased_visuals(carrier, &alias, attached.system, expected_color, &label)
+                })();
+                if let Err(error) = check {
+                    fx_check_failures.push(format!("{label}: {error:#}"));
+                }
+            }
+            if has_particles {
+                let feet = trails::hero_fx_feet_children(fx_id);
+                if let Err(error) = trails::hero_fx_files(&archive, attached)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|files| verify_aliased_particles(&archive, &files, &alias, feet, !feet.is_empty()).map(|_| ()))
+                {
+                    fx_check_failures.push(format!("hero_fx_files({fx_id}): {error:#}"));
+                }
+            }
+        }
+        if let (Some(hero), Some(fx_id)) = (heroes.first().copied(), seasonal_fx) {
+            let invalid = Pick::hero(hero, apply::HERO_EFFECT_SLOT, &fx_id.to_string()).styled(1);
+            if apply::prepare_for(&game, &bytes, &[invalid], &live, &apply::EffectsFor::Every).is_ok() {
+                fx_check_failures.push(format!(
+                    "{}.hero_effect={fx_id}:1 unexpectedly succeeded on fixed-colour effect",
+                    items::hero_short_name(hero)
+                ));
+            }
+        }
+        if !fx_check_failures.is_empty() {
+            for line in &fx_check_failures {
+                println!("  FAILED {line}");
+            }
+            failed += fx_check_failures.len();
+        }
+    }
+
+    let sample_emblem = emblems.first().map(|&id| Pick::world(dme_core::effects::EMBLEM_SLOT, id));
+    let sample_event = catalog
+        .world
+        .iter()
+        .filter(|slot| slot.is_for_an_event())
+        .find_map(|slot| slot.items.first().map(|entry| Pick::world(&slot.id, &entry.id).styled(entry.first_style())));
+    let sample_hero_fx = heroes.first().and_then(|&hero| {
+        sample_fx
+            .last()
+            .map(|&(fx_id, fx_style)| Pick::hero(hero, apply::HERO_EFFECT_SLOT, &fx_id.to_string()).styled(fx_style))
+    });
+    let started = Instant::now();
+    let mut trail_outcome = Outcome { rounds: trails::TRAILS.len(), ..Outcome::default() };
+    let mut trail_files_patched = 0usize;
+    let check_carrier_id = carriers.first().map(|c| c.default.id);
+    for trail in trails::TRAILS {
+        let alias = trail.alias_system();
+        if has_particles {
+            if !trail.is_there(&archive) {
+                trail_outcome.failures.push(format!("trail={}: missing compiled particle(s)", trail.id));
+            } else {
+                match trail.files(&archive) {
+                    Ok(files) => {
+                        trail_files_patched += files.len();
+                        if let Err(error) = verify_aliased_particles(
+                            &archive,
+                            &files,
+                            &alias,
+                            trail.feet_children,
+                            trail.fallback_bounds,
+                        ) {
+                            trail_outcome.failures.push(format!("trail={}: {error:#}", trail.id));
+                        }
+                    }
+                    Err(error) => trail_outcome.failures.push(format!("trail={}: files() failed: {error}", trail.id)),
+                }
+            }
+        }
+        let run_trail = |picks: &[Pick]| {
+            let mut prepared = apply::prepare_for(&game, &bytes, picks, &live, &apply::EffectsFor::Every)?;
+            let bodies_placed = prepared.place_models_and_bodies(&game, &hero_model, &unit_model, &|_| true)?;
+            let (patched, _) = prepared.finish(&game, &bytes, false)?;
+            Ok::<_, dme_core::Error>((patched, bodies_placed.len()))
+        };
+        let styles_to_test: &[u32] = if trail.is_colorable() { &[0, 1] } else { &[0] };
+        for &style in styles_to_test {
+            let trail_pick = Pick::world(trails::SLOT, trail.id).styled(style);
+            let label = if style == 0 {
+                format!("trail={}", trail.id)
+            } else {
+                format!("trail={}:{style}", trail.id)
+            };
+            match run_trail(std::slice::from_ref(&trail_pick)) {
+                Ok((patched, bodies_placed)) => {
+                    trail_outcome.placed += patched.placed.len();
+                    trail_outcome.bodies += bodies_placed;
+                    let needs_parse = check_carrier_id.is_some() || trail.id == "tb_footprints";
+                    if needs_parse {
+                        match ItemsGame::parse_fast(&patched.bytes) {
+                            Ok(after) => {
+                                if let Some(cid) = check_carrier_id {
+                                    if let Some(carrier_item) = after.item(cid) {
+                                        if let Err(error) = verify_aliased_visuals(
+                                            carrier_item,
+                                            &alias,
+                                            trail.system,
+                                            trail.color_for_style(style),
+                                            &label,
+                                        ) {
+                                            trail_outcome.failures.push(format!("{error:#}"));
+                                        }
+                                    } else {
+                                        trail_outcome.failures.push(format!("{label}: carrier {cid} missing from patched items_game"));
+                                    }
+                                }
+                                if trail.id == "tb_footprints"
+                                    && let Some(tb_default) = game.default_item(Some("npc_dota_hero_terrorblade"), "ambient_effects")
+                                {
+                                    if let Some(tb_item) = after.item(tb_default.id) {
+                                        if let Err(error) = verify_aliased_visuals(
+                                            tb_item,
+                                            &alias,
+                                            trail.system,
+                                            trail.color_for_style(style),
+                                            &format!("{label} (TB {} dedup)", tb_default.id),
+                                        ) {
+                                            trail_outcome.failures.push(format!("{error:#}"));
+                                        }
+                                    } else {
+                                        trail_outcome.failures.push(format!("{label}: Terrorblade default {} missing", tb_default.id));
+                                    }
+                                }
+                            }
+                            Err(error) => trail_outcome.failures.push(format!("{label}: parse_fast failed: {error}")),
+                        }
+                    }
+                    if style == 0 {
+                        trail_outcome.changes.extend(patched.changes);
+                    }
+                }
+                Err(error) => trail_outcome.failures.push(format!("{label} (solo): {error}")),
+            }
+        }
+        if !trail.is_colorable() {
+            let invalid = Pick::world(trails::SLOT, trail.id).styled(1);
+            if apply::prepare_for(&game, &bytes, &[invalid], &live, &apply::EffectsFor::Every).is_ok() {
+                trail_outcome.failures.push(format!("trail={}:1 unexpectedly succeeded on fixed-colour trail", trail.id));
+            }
+        }
+        let stacked_style = u32::from(trail.is_colorable());
+        let mut stacked = vec![Pick::world(trails::SLOT, trail.id).styled(stacked_style)];
+        stacked.extend(sample_emblem.clone());
+        stacked.extend(sample_event.clone());
+        stacked.extend(sample_hero_fx.clone());
+        if stacked.len() > 1
+            && let Err(error) = run_trail(&stacked)
+        {
+            trail_outcome.failures.push(format!("trail={} (stacked): {error}", trail.id));
+        }
+    }
+    println!("\nWALK TRAILS: {} trails ({trail_files_patched} patched .vpcf_c files round-tripped)", trails::TRAILS.len());
+    trail_outcome.seconds = started.elapsed().as_secs_f32();
+    failed += trail_outcome.report(dota, &archive);
+
     println!("\nTREES: {} kinds", trees::KINDS.len());
     let listed = |name: &str, files: dme_core::Result<Vec<dme_core::vpk::NewFile>>| match files {
         Ok(files) => {
@@ -1179,9 +1909,12 @@ struct Outcome {
     placed: usize,
     sounds: usize,
     bodies: usize,
+    vmdl_baked: usize,
+    preloads: usize,
 }
 
 struct Made<'m> {
+    archive: &'m Archive,
     sounds: &'m Sounds,
     heroes: &'m HeroFiles,
     units: &'m UnitFiles,
@@ -1195,31 +1928,80 @@ fn run_rounds<'a>(game: &ItemsGame<'a>, bytes: &'a [u8], made: &Made<'_>, rounds
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let open = dme_core::vpk::OpenFiles::default();
                 while let Some(round) = rounds.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let (mut changes, mut failures, mut placed, mut sounds_made, mut bodies_placed) = (Vec::new(), Vec::new(), 0, 0, 0);
+                    let (mut changes, mut failures, mut placed, mut sounds_made, mut bodies_placed, mut vmdl_baked, mut preloads) =
+                        (Vec::new(), Vec::new(), 0, 0, 0, 0, 0);
                     let patch = |picks: &[Pick]| {
-                        let mut prepared = apply::prepare_for(game, bytes, picks, &|_, _| true, &apply::EffectsFor::Every)?;
+                        let live = |hero: &str, slot: &str| made.heroes.has_slot(hero, slot);
+                        let mut prepared = apply::prepare_for(game, bytes, picks, &live, &apply::EffectsFor::Every)?;
                         let hero_model = |hero: &str| made.heroes.model(hero).map(str::to_string);
                         let unit_model = |unit: &str| made.units.model(unit).map(str::to_string);
-                        let bodies = prepared.place_models_and_bodies(game, &hero_model, &unit_model, &|_| true)?.len();
-                        let (patched, swaps) = prepared.finish(game, bytes, true)?;
-                        let sounds = made.sounds.files_for(&swaps)?.done.len();
-                        Ok::<_, dme_core::Error>((patched, sounds, bodies))
+                        let bodies = prepared.place_models_and_bodies(game, &hero_model, &unit_model, &|_| true)?;
+                        let bodygroups = std::mem::take(&mut prepared.bodygroups);
+                        let hero_skins = std::mem::take(&mut prepared.hero_skins);
+                        let preload_particles = std::mem::take(&mut prepared.preload_particles);
+                        let (patched, mut swaps) = prepared.finish(game, bytes, true)?;
+                        let mut baked_now = 0usize;
+                        if !bodygroups.is_empty() || !hero_skins.is_empty() {
+                            type BodyPatch = (Vec<(String, u32)>, Option<u32>);
+                            let mut body_patches: BTreeMap<String, BodyPatch> = BTreeMap::new();
+                            for (hero, bgs) in bodygroups {
+                                body_patches.entry(hero).or_default().0 = bgs;
+                            }
+                            for (hero, skin) in hero_skins {
+                                body_patches.entry(hero).or_default().1 = Some(skin);
+                            }
+                            for (hero, (bgs, skin)) in body_patches {
+                                if bgs.is_empty() && skin.is_none() {
+                                    continue;
+                                }
+                                let Some(model_path) = made.heroes.model(&hero) else { continue };
+                                let target_norm = dme_core::resource::normal(model_path);
+                                let source_path = bodies
+                                    .iter()
+                                    .chain(&patched.placed)
+                                    .find(|p| dme_core::resource::normal(&p.at) == target_norm)
+                                    .map(|p| format!("{}_c", dme_core::resource::normal(&p.model)))
+                                    .unwrap_or_else(|| format!("{target_norm}_c"));
+                                if let Some(vmdl_bytes) = made.archive.read_keeping_open(&source_path, &open)?
+                                    && bodies::patch_vmdl_data(&vmdl_bytes, &bgs, skin)?.is_some()
+                                {
+                                    baked_now += 1;
+                                }
+                            }
+                        }
+                        let mut preloads_now = 0usize;
+                        for (_hero, _vpcf, vmdls) in &preload_particles {
+                            if !vmdls.is_empty() {
+                                let _ = bodies::build_preload_vpcf(vmdls)?;
+                                preloads_now += 1;
+                            }
+                        }
+                        let (extra_swaps, layers) = sounds::companion_edits(&swaps, &patched.changes);
+                        swaps.extend(extra_swaps);
+                        let made_sounds = made.sounds.files_for_edits(&swaps, &layers)?;
+                        let sounds = made_sounds.done.len() + made_sounds.layers_done.len();
+                        Ok::<_, dme_core::Error>((patched, sounds, bodies.len(), baked_now, preloads_now))
                     };
                     match patch(&round.concat()) {
-                        Ok((patched, sounds, bodies)) => {
+                        Ok((patched, sounds, bodies, baked_now, preloads_now)) => {
                             placed = patched.placed.len();
                             sounds_made = sounds;
                             bodies_placed = bodies;
+                            vmdl_baked = baked_now;
+                            preloads = preloads_now;
                             changes = patched.changes;
                         }
                         Err(together) => {
                             for candidate in round {
                                 match patch(candidate) {
-                                    Ok((patched, sounds, bodies)) => {
+                                    Ok((patched, sounds, bodies, baked_now, preloads_now)) => {
                                         placed += patched.placed.len();
                                         sounds_made += sounds;
                                         bodies_placed += bodies;
+                                        vmdl_baked += baked_now;
+                                        preloads += preloads_now;
                                         changes.extend(patched.changes);
                                     }
                                     Err(error) => {
@@ -1233,17 +2015,19 @@ fn run_rounds<'a>(game: &ItemsGame<'a>, bytes: &'a [u8], made: &Made<'_>, rounds
                             }
                         }
                     }
-                    let mut outcome = outcome.lock().unwrap();
+                    let mut outcome = outcome.lock().unwrap_or_else(PoisonError::into_inner);
                     outcome.changes.extend(changes);
                     outcome.failures.extend(failures);
                     outcome.placed += placed;
                     outcome.sounds += sounds_made;
                     outcome.bodies += bodies_placed;
+                    outcome.vmdl_baked += vmdl_baked;
+                    outcome.preloads += preloads;
                 }
             });
         }
     });
-    let mut outcome = outcome.into_inner().unwrap();
+    let mut outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
     outcome.rounds = rounds.len();
     outcome.seconds = started.elapsed().as_secs_f32();
     outcome.failures.sort();
@@ -1253,12 +2037,14 @@ fn run_rounds<'a>(game: &ItemsGame<'a>, bytes: &'a [u8], made: &Made<'_>, rounds
 impl Outcome {
     fn report(&self, dota: &DotaInstall, archive: &Archive) -> usize {
         println!(
-            "{} rounds in {:.1} s: {} default items rewritten, {} models put where the default's own is, {} bodies where the hero's own is, {} heroes' sounds made like the picked items', {} picks FAILED",
+            "{} rounds in {:.1} s: {} default items rewritten, {} models put where the default's own is, {} bodies where the hero's own is, {} body .vmdl_c baked, {} preload .vpcf_c built, {} heroes' sounds made like the picked items', {} picks FAILED",
             self.rounds,
             self.seconds,
             self.changes.len(),
             self.placed,
             self.bodies,
+            self.vmdl_baked,
+            self.preloads,
             self.sounds,
             self.failures.len()
         );
@@ -1297,16 +2083,25 @@ impl Outcome {
     }
 }
 
+fn read_items_game_from(archive: &Archive, label: &str) -> Result<Vec<u8>> {
+    archive
+        .read(engine::ITEMS_GAME)?
+        .with_context(|| format!("{} is not in {label}", engine::ITEMS_GAME))
+}
+
+fn open_game_archive_and_items(dota: &DotaInstall) -> Result<(Archive, Vec<u8>)> {
+    let archive = Archive::open(&dota.game_archive())?;
+    let bytes = read_items_game_from(&archive, "the game's archive")?;
+    Ok((archive, bytes))
+}
+
 fn read_items_game(dota: &DotaInstall) -> Result<Vec<u8>> {
-    Archive::open(&dota.game_archive())?
-        .read(ITEMS_GAME)?
-        .with_context(|| format!("{ITEMS_GAME} is not in the game's archive"))
+    open_game_archive_and_items(dota).map(|(_, bytes)| bytes)
 }
 
 fn item(vpk: &Path, id: &str) -> Result<()> {
-    let bytes = Archive::open(vpk)?
-        .read(ITEMS_GAME)?
-        .with_context(|| format!("{ITEMS_GAME} is not in {}", vpk.display()))?;
+    let archive = Archive::open(vpk)?;
+    let bytes = read_items_game_from(&archive, &vpk.display().to_string())?;
     let game = ItemsGame::parse(&bytes)?;
     let item = game.item(id).with_context(|| format!("there is no item {id}"))?;
     let block = item.block;
@@ -1480,14 +2275,14 @@ fn check_vpk(file: &Path) -> Result<()> {
 
 fn check_signatures(dota: &DotaInstall) -> Result<()> {
     let path = dota.signatures();
-    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = fsutil::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let sig = Signatures::parse(&bytes)?;
     let folder = path.parent().context("dota.signatures has no parent folder")?;
 
     let (mut ok, mut wrong, mut missing) = (0, 0, 0);
     for line in sig.valve_lines() {
         let file = resolve(folder, line.path);
-        match std::fs::read(&file) {
+        match fsutil::read(&file) {
             Err(_) => {
                 missing += 1;
                 println!("  missing:   {}", line.path);
@@ -1502,7 +2297,7 @@ fn check_signatures(dota: &DotaInstall) -> Result<()> {
     println!("Valve's declarations: {ok} match the file on disk, {wrong} differ, {missing} name a file that is not there");
     println!("Lines after DIGEST: {}", sig.extra.lines().count());
     for line in sig.extra_lines() {
-        let state = match std::fs::read(resolve(folder, line.path)) {
+        let state = match fsutil::read(&resolve(folder, line.path)) {
             Ok(contents) if signatures::matches(&line, &contents) => "matches the file on disk",
             Ok(_) => "differs from the file on disk",
             Err(_) => "names a file that is not there",
@@ -1533,7 +2328,7 @@ fn extract(vpk: &Path, path: &str, out: &Path) -> Result<()> {
     let entry = archive.find(path).with_context(|| format!("{path} is not in {}", vpk.display()))?;
     let contents = archive.read_entry(entry)?;
     let read = started.elapsed() - opened;
-    std::fs::write(out, &contents).with_context(|| format!("writing {}", out.display()))?;
+    fsutil::write_atomic(out, &contents).with_context(|| format!("writing {}", out.display()))?;
     let stored = if entry.is_embedded() {
         "the directory file".to_string()
     } else {
@@ -1567,7 +2362,9 @@ fn values(vpk: &Path, path: &str, member: Option<&str>) -> Result<()> {
             Value::Double(number) => number.to_string(),
             Value::String(text) => format!("{:?}", text.as_deref().unwrap_or_default()),
             Value::Marked(mark, inner) => format!("{} (mark {mark})", short(inner)?),
-            Value::Array(items) | Value::Typed(_, _, items) if items.iter().all(|item| !matches!(item, Value::Object(_) | Value::Array(_) | Value::Typed(..))) => {
+            Value::Array(items) | Value::Typed(_, _, items) | Value::TypedMarked(_, _, _, items)
+                if items.iter().all(|item| !matches!(item, Value::Object(_) | Value::Array(_) | Value::Typed(..) | Value::TypedMarked(..))) =>
+            {
                 format!("[{}]", items.iter().filter_map(short).collect::<Vec<_>>().join(", "))
             }
             _ => return None,
@@ -1587,7 +2384,7 @@ fn values(vpk: &Path, path: &str, member: Option<&str>) -> Result<()> {
                     }
                 }
             }
-            Value::Array(items) | Value::Typed(_, _, items) => {
+            Value::Array(items) | Value::Typed(_, _, items) | Value::TypedMarked(_, _, _, items) => {
                 for (index, item) in items.iter().enumerate() {
                     match short(item) {
                         Some(text) => println!("{pad}[{index}] {text}"),
@@ -1610,9 +2407,8 @@ fn values(vpk: &Path, path: &str, member: Option<&str>) -> Result<()> {
 
 fn compare(dota: &DotaInstall, package: &Path) -> Result<()> {
     let vanilla_bytes = read_items_game(dota)?;
-    let modded_bytes = Archive::open(package)?
-        .read(ITEMS_GAME)?
-        .with_context(|| format!("{ITEMS_GAME} is not in {}", package.display()))?;
+    let modded_archive = Archive::open(package)?;
+    let modded_bytes = read_items_game_from(&modded_archive, &package.display().to_string())?;
     let vanilla = ItemsGame::parse(&vanilla_bytes)?;
     let modded = ItemsGame::parse(&modded_bytes)?;
     println!(
@@ -1677,13 +2473,42 @@ mod tests {
         let app = dir.path().join("Dota2ModEnjoyer.exe");
         std::fs::write(&app, b"the new app").unwrap();
         let out = dir.path().join("update.json");
-        release(&app, &app.to_string_lossy(), Some("9.9.9".to_string()), None, None, &out, true).unwrap();
+        release(&app, &app.to_string_lossy(), Some("9.9.9".to_string()), None, None, None, &out, true).unwrap();
         let manifest = Manifest::parse(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(manifest.version, "9.9.9");
         assert!(manifest.check_file(b"the new app").is_ok());
         if !update::PUBLIC_KEY.is_empty() {
-            assert!(release(&app, "https://example.org/Dota2ModEnjoyer.exe", None, None, None, &out, false).is_err());
+            assert!(release(&app, "https://example.org/Dota2ModEnjoyer.exe", None, None, None, None, &out, false).is_err());
         }
+    }
+
+    #[test]
+    fn release_reads_utf8_notes_with_quotes_and_bom_from_notes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Dota2ModEnjoyer.exe");
+        std::fs::write(&app, b"the new app").unwrap();
+        let notes_file = dir.path().join("notes.txt");
+        let text = "\u{feff}First 1.0.0 release with \"Back to normal Dota\" fix.\n";
+        std::fs::write(&notes_file, text.as_bytes()).unwrap();
+        let out = dir.path().join("update.json");
+        release(&app, &app.to_string_lossy(), Some("1.0.0".to_string()), None, None, Some(&notes_file), &out, true).unwrap();
+        let manifest = Manifest::parse(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(manifest.notes.as_deref(), Some("First 1.0.0 release with \"Back to normal Dota\" fix."));
+    }
+
+    #[test]
+    fn find_matches_queries_with_slashes_anywhere_in_the_path() {
+        let packed = vpk::build(&[
+            PackFile { path: "resource/localization/items_english.txt", data: b"en" },
+            PackFile { path: "resource/localization/items_russian.txt", data: b"ru" },
+            PackFile { path: "scripts/items/items_game.txt", data: b"ig" },
+        ])
+        .unwrap();
+        let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), packed).unwrap();
+        let hits: Vec<String> = find_matches(&archive, "localization/items_").into_iter().map(|(p, ..)| p).collect();
+        assert_eq!(hits, ["resource/localization/items_english.txt", "resource/localization/items_russian.txt"]);
+        let backslashes: Vec<String> = find_matches(&archive, r"Localization\Items_English").into_iter().map(|(p, ..)| p).collect();
+        assert_eq!(backslashes, ["resource/localization/items_english.txt"]);
     }
 
     const PERSONA_WITHOUT_ROOM: &str = r#""items_game" { "items" {
@@ -1701,7 +2526,7 @@ mod tests {
         std::fs::create_dir_all(game.join("bin").join("win64")).unwrap();
         std::fs::create_dir_all(game.join("dota")).unwrap();
         std::fs::write(game.join("bin").join("win64").join("dota2.exe"), b"").unwrap();
-        let archive = vpk::build(&[PackFile { path: ITEMS_GAME, data: items_game.as_bytes() }]).unwrap();
+        let archive = vpk::build(&[PackFile { path: engine::ITEMS_GAME, data: items_game.as_bytes() }]).unwrap();
         std::fs::write(game.join("dota").join("pak01_dir.vpk"), archive).unwrap();
         try_all(&DotaInstall::at(dir.path()).unwrap())
     }
@@ -1710,5 +2535,55 @@ mod tests {
     fn try_all_fails_where_a_pick_fails() {
         assert!(try_all_on(&PERSONA_WITHOUT_ROOM.replace("armor_persona_1", "weapon_persona_2")).is_ok());
         assert!(try_all_on(PERSONA_WITHOUT_ROOM).is_err(), "a pick FAILED, and try-all said all was well");
+    }
+
+    #[test]
+    fn verify_aliased_visuals_checks_tb_540_dedup_and_colorable_hero_fx_cps() {
+        let items_game = br#""items_game" {
+            "items" {
+                "540" {
+                    "name" "Terrorblade's Ambient Effects"
+                    "prefab" "default_item"
+                    "item_slot" "ambient_effects"
+                    "used_by_heroes" { "npc_dota_hero_terrorblade" "1" }
+                    "visuals" {
+                        "asset_modifier0" {
+                            "type" "particle_create"
+                            "modifier" "particles/units/heroes/hero_terrorblade/terrorblade_feet_effects.vpcf"
+                        }
+                    }
+                }
+            }
+            "attribute_controlled_attached_particles" {
+                "15" { "system" "particles/econ/courier/courier_trail_01/courier_trail_01.vpcf" }
+            }
+        }"#;
+        let game = ItemsGame::parse(items_game).unwrap();
+        let live = |_: &str, _: &str| true;
+        let tb = trails::kind("tb_footprints").unwrap();
+
+        for style in [0u32, 1] {
+            let pick = Pick::world(trails::SLOT, tb.id).styled(style);
+            let prepared = apply::prepare_for(&game, items_game, &[pick], &live, &apply::EffectsFor::Every).unwrap();
+            let (patched, _) = prepared.finish(&game, items_game, false).unwrap();
+            let after = ItemsGame::parse_fast(&patched.bytes).unwrap();
+            let tb_item = after.item("540").unwrap();
+            verify_aliased_visuals(tb_item, &tb.alias_system(), tb.system, tb.color_for_style(style), "tb_footprints").unwrap();
+        }
+
+        let ef = game.attached_effect(15).unwrap();
+        let fx_pick = Pick::hero("npc_dota_hero_terrorblade", apply::HERO_EFFECT_SLOT, "15").styled(1);
+        let prepared = apply::prepare_for(&game, items_game, &[fx_pick], &live, &apply::EffectsFor::Every).unwrap();
+        let (patched, _) = prepared.finish(&game, items_game, false).unwrap();
+        let after = ItemsGame::parse_fast(&patched.bytes).unwrap();
+        let tb_item = after.item("540").unwrap();
+        verify_aliased_visuals(
+            tb_item,
+            &trails::hero_fx_alias(15),
+            ef.system,
+            trails::color_for_attached(ef, 1),
+            "hero_effect=15:1",
+        )
+        .unwrap();
     }
 }

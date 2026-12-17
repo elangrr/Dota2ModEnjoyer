@@ -56,8 +56,10 @@ impl Updater {
         }
         let version = options.pretend_version.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         let (outbox, inbox) = mpsc::channel();
-        let updater = Updater { source, trial, version, inbox, outbox, offer: None, asking: true, fetching: false, progress: None, installed: false, alive: Arc::new(()) };
-        updater.watch(ctx);
+        let mut updater = Updater { source, trial, version, inbox, outbox, offer: None, asking: true, fetching: false, progress: None, installed: false, alive: Arc::new(()) };
+        if !updater.watch(ctx) {
+            updater.asking = false;
+        }
         Some(updater)
     }
 
@@ -113,12 +115,12 @@ impl Updater {
         Some(news)
     }
 
-    fn watch(&self, ctx: &egui::Context) {
+    fn watch(&self, ctx: &egui::Context) -> bool {
         let (source, trial, version) = (self.source.clone(), self.trial, self.version.clone());
         let (outbox, ctx) = (self.outbox.clone(), ctx.clone());
         let every = if trial { TRIAL_ASK_EVERY } else { ASK_EVERY };
         let wanted = Arc::downgrade(&self.alive);
-        http::spawn("update check", move || {
+        http::try_spawn("update check", move || {
             let mut offered: Option<String> = None;
             let mut first = true;
             while wanted.upgrade().is_some() {
@@ -140,16 +142,18 @@ impl Updater {
                 first = false;
                 std::thread::sleep(every);
             }
-        });
+        })
+        .is_ok()
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
         let Some(manifest) = self.offer.clone().filter(|_| !self.fetching && !self.installed) else { return };
         self.fetching = true;
         self.progress = None;
+        let url = manifest.url.clone();
         let (trial, version) = (self.trial, self.version.clone());
         let (outbox, ctx) = (self.outbox.clone(), ctx.clone());
-        http::spawn("update", move || {
+        if let Err(error) = http::try_spawn("update", move || {
             let mut hundredths = Hundredths { all: manifest.size, told: None };
             let mut come = |bytes: u64| {
                 if let Some(news) = hundredths.news(bytes) {
@@ -176,7 +180,11 @@ impl Updater {
             };
             let _ = outbox.send(news);
             ctx.request_repaint();
-        });
+        }) {
+            self.fetching = false;
+            self.progress = None;
+            let _ = self.outbox.send(News::Failed(failure(&self.version, &url, &format!("could not start background thread: {error}"))));
+        }
     }
 }
 
@@ -252,7 +260,7 @@ pub fn clean_up() {
     if update::clean_up(&app) {
         return;
     }
-    http::spawn("update cleanup", move || {
+    let _ = http::try_spawn("update cleanup", move || {
         for _ in 0..TRIES {
             std::thread::sleep(PAUSE);
             if update::clear_replaced(&app) {

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/8dedb148cb0fd3238a4882f7f0e5dfdedd6e7c951ea77e96b957b64f7b184a53"><img src="https://img.shields.io/badge/VirusTotal-3%20of%2068%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 3 of 68 scanners flag it" height="40"></a><!-- /virustotal -->
+  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/b665c58145e12589153f36a7f04fbf36948c9ef14610263c1fbaae6336052175"><img src="https://img.shields.io/badge/VirusTotal-0%20of%2069%20scanners%20flag%20it-2ea44f?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 0 of 69 scanners flag it" height="40"></a><!-- /virustotal -->
   &nbsp;
   <a href="#support-us"><img src="assets/buttons/donate.svg" alt="Support us" height="40"></a>
 </p>
@@ -46,16 +46,21 @@ change it at the top of Settings.
 
 ## What you can change
 
-- Every hero's items, as whole sets or piece by piece, with their styles.
+- Every hero's items, as whole sets or piece by piece, with a visual style selector and whole-hero
+  special effects in 16 Prismatic Gem colors that stay on across set changes.
 - Ability effects, such as an immortal's Blade Fury on a plain sword.
-- Personas, without owning them (an experiment).
+- Personas, without owning them.
 - The courier, ward, terrain, weather, music, announcer, HUD, loading screen and more.
-- Effects of past events, such as teleports, Blink Dagger and emblems. They go on the heroes you
+- Hero walk trails (36 curated Ethereal auras and hero fire or footprint trails, 26 of them
+  customizable in 16 Prismatic Gem colors), emblems, and effects of past events such as teleports,
+  Blink Dagger and High Five. Walk trails and emblems sit at the top of World, go on the heroes you
   picked something for, and Settings can make that every hero.
-- Other trees, an event's look for the whole map, one-click Dota launch options (`-map dota`,
-  `-novid`, `-high`), and a mode for low-end PCs (in Settings).
+- Other trees, an event's look for the whole map, and Dota launch and app behavior options in
+  Settings (DirectX 11 or Vulkan, `-map dota`, `-novid`, `-high`, `-console`, `-nojoy`, custom
+  flags, low-end PC mode, startup page, minimize after Play, auto-mend, and folder or cache tools).
 
-Just type to search, for heroes, items and sets. **My picks** lists everything you picked.
+Just type to search, for heroes, items, sets and World slots such as walk trails or emblems. **My
+picks** lists everything you picked.
 There you can save your picks as a preset, and **Share** copies a short code that a friend
 pastes under **Use a code** to get the same look.
 
@@ -78,18 +83,21 @@ ban/pick order with a First Pick toggle and live mid-draft ban recommendations).
 before the first pick the page names heroes to ban, lists the best heroes this week for your role
 with the ones rising and falling, and ranks the most popular supports for first-phase picks.
 **Suggest to my team**, beside the three best heroes of your list, copies a line for Dota's chat,
-such as "Invoker is a good pick against the enemy".
+such as "Invoker is a good pick against the enemy". You can undo draft steps with Ctrl+Z, move a
+hero to the other team, and jump straight from any seat or suggestion to its build.
 
 ![The Draft page, with the heroes for the last pick in mid](assets/screens/draft.jpg)
 
-**Builds** shows on one screen what players of a hero buy and skill in your rank and role. Core
-items come in the order they are bought, with how many of 100 players buy each. Other items
-move up when they are bought more often against the enemy heroes of your draft. Skills has a
-point for every level. Talents show how many players take each side. Neutral items show what
-pros take in each tier of the newest patch, with the average minute pros craft each tier. Turn on
-**In-game shop** on Builds or in Settings to put every hero's build directly into Dota's in-game
-Default Guide (removed cleanly by **Back to normal Dota**). **Go to build** on the Draft page
-opens your own hero's.
+**Builds** shows on one screen what players of a hero buy and skill in your rank and role, with
+one-click played-role pills, item gold costs, and a **Copy build** button. Core items come in the
+order they are bought, with how many of 100 players buy each. Other items move up and highlight
+when they are bought more often against the enemy heroes of your draft, and a live matchup bar at
+the top summarizes how the hero fares against the draft and in lane with a quick **Draft** button
+to jump back. Skills has a point for every level. Talents show how many players take each side.
+Neutral items show what pros take in each tier of the newest patch, with the average minute pros
+craft each tier. Turn on **In-game shop** on Builds or in Settings to put every hero's build
+directly into Dota's in-game Default Guide (removed cleanly by **Back to normal Dota**). **Go to
+build** on the Draft page opens your own hero's.
 
 ![The Builds page, with Slark as a carry](assets/screens/builds.jpg)
 
@@ -105,9 +113,10 @@ The app updates itself. When a new version is out, an **Update** button shows on
 click downloads it and starts it again, and your picks stay. [CHANGELOG.md](CHANGELOG.md) lists
 what each version changed.
 
-After a Dota update, the app puts your picks back in by itself. Keep it open, or open it after
-the update. Once Steam is done and Dota is closed, it puts them back and tells you so. If you
-start Dota from Steam before that, close it, and the app puts them back.
+After a Dota update, the app puts your picks back in by itself (which can be toggled in Settings).
+Keep it open, or open it after the update. Once Steam is done and Dota is closed, it puts them
+back and tells you so. If you start Dota from Steam before that, close it, and the app puts them
+back.
 
 ## Troubleshooting
 
@@ -118,10 +127,11 @@ app again.
 | Problem | What to do |
 |---|---|
 | A pick does not show | Unequip your own item in that slot in your Dota loadout. |
-| An item has a small "!" | Dota no longer has some of its files, so a part of it may not show. |
+| An item has a small "!" | Dota no longer has some of its files, or the item has a known game bug (such as the fog on Aghanim's Labyrinth), so a part of it may not show. |
 | Dota says Valve Anti-Cheat could not verify your machine | Close Dota, press **Back to normal Dota**, and look for a match again. |
 | Picked heroes show as "ERROR" | Do not change video settings during a match. It is fine again next game. |
 | Nothing changes in Dota | Dota was running when you pressed Play. Close it and press Play again. |
+| The window is blank or will not open | Turn on **Plain window** in Settings (or start with `--no-glass`), turn off screen overlays such as RivaTuner, Overwolf or Discord, and update your graphics drivers. |
 | Something else | Press **Report** beside the message, or **Report a problem** in Help. |
 
 **Report** opens a new report on this GitHub page with the details filled in, and the name of
@@ -160,6 +170,7 @@ link opens the full result for that file. A release that Microsoft's scanner fla
 
 | Version | The app | The command-line tool |
 |---|---|---|
+| 1.0.0 | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/b665c58145e12589153f36a7f04fbf36948c9ef14610263c1fbaae6336052175) | [0 of 65 scanners flag it](https://www.virustotal.com/gui/file/07ab38234e1a0ce14ad4b6de2670ed866e0c330964b33dc07fa20bb3e4f15f25) |
 | 0.6.3 | [3 of 68 scanners flag it](https://www.virustotal.com/gui/file/8dedb148cb0fd3238a4882f7f0e5dfdedd6e7c951ea77e96b957b64f7b184a53) | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/14310c75e34df7d382fa1a8c44776e9d69bfd28a6b1087f936a4f46265a065c2) |
 | 0.6.2 | [2 of 67 scanners flag it](https://www.virustotal.com/gui/file/56a967de60cb272dfbbca6bda7c23e579479aa6a7933d97bed89210781488e92) | [1 of 68 scanners flag it](https://www.virustotal.com/gui/file/b30594a4e04745a59485cbc4e65eb14257212496fd7f0cc462d637bef4bd144d) |
 | 0.6.1 | [3 of 68 scanners flag it](https://www.virustotal.com/gui/file/a3477e1e5a0de16f942b38ee5eeb183e48cebb88e25d5ad0f9fa7e9463d59add) | [1 of 68 scanners flag it](https://www.virustotal.com/gui/file/2a359a4bd85ee47f078343b1dd2f7b3b16950c7b8f0ad1e0b6998eb9698cc3c3) |
@@ -200,7 +211,9 @@ be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHA
 FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
 
 The app's font is Inter, under the SIL Open Font License
-([assets/fonts/Inter-LICENSE.txt](assets/fonts/Inter-LICENSE.txt)).
+([assets/fonts/Inter-LICENSE.txt](assets/fonts/Inter-LICENSE.txt)). See
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for the licenses of bundled libraries, and
+[SECURITY.md](SECURITY.md) for update verification and reporting security issues.
 
 Dota 2 is a trademark of Valve Corporation. This project is not affiliated with or endorsed by
 Valve.

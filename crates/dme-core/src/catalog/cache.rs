@@ -12,7 +12,7 @@ use super::{Catalog, Effect, Effects, Entry, Gap, Hero, Rarity, Set, Sharer, Slo
 
 pub(super) const CATALOG_CACHE_VERSION: u32 = 3;
 const CACHE_MAGIC: [u8; 4] = *b"DMEC";
-const CACHE_SCHEMA_FINGERPRINT: u32 = schema_fingerprint(0x444D_4507, env!("CARGO_PKG_VERSION"));
+const CACHE_SCHEMA_FINGERPRINT: u32 = schema_fingerprint(0x444D_4508, env!("CARGO_PKG_VERSION"));
 const FIXED_HEADER_LEN: usize = 44;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREALLOC: usize = 65_536;

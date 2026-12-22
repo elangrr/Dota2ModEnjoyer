@@ -39,7 +39,7 @@ use crate::{aseq, bodies, effects, fsutil, gameinfo, map_effect, process, sounds
 
 pub const ITEMS_GAME: &str = "scripts/items/items_game.txt";
 
-const REWRITE_RULES: u32 = 26;
+const REWRITE_RULES: u32 = 27;
 
 #[derive(Default)]
 struct Contents {
@@ -364,8 +364,8 @@ impl Engine {
                     &opened
                 }
             };
-            let for_items: Vec<Pick> = picks.iter().filter(|pick| !standalone(pick)).cloned().collect();
-            self.contents(archive, picks, &for_items, effects_for)?
+            let mut for_items: Vec<Pick> = picks.iter().filter(|pick| !standalone(pick)).cloned().collect();
+            self.contents(archive, picks, &mut for_items, effects_for)?
         };
         dedup_own_files(&mut own_files);
         let mut pack_files: Vec<PackFile<'_>> = Vec::with_capacity(own_files.len() + usize::from(bytes.is_some()));
@@ -404,7 +404,7 @@ impl Engine {
         Ok(Applied { changes, missing_files: missing_others, package_len })
     }
 
-    fn contents(&self, archive: &Archive, picks: &[Pick], for_items: &[Pick], effects_for: &EffectsFor) -> Result<Contents> {
+    fn contents(&self, archive: &Archive, picks: &[Pick], for_items: &mut [Pick], effects_for: &EffectsFor) -> Result<Contents> {
         if !picks.is_empty() && for_items.is_empty() && !picks.iter().any(map_effect::is_pick) {
             let mut out = Contents::default();
             add_world_files(archive, None, picks, &mut out.changes, &mut out.own_files)?;
@@ -441,8 +441,17 @@ impl Engine {
         }
         let hero_cell = std::cell::RefCell::new((init_hero_files, all_heroes_loaded));
         let live = |hero: &str, slot: &str| hero_cell.borrow().0.has_slot(hero, slot);
-        let mut prepared = apply::prepare_for(&game, &vanilla, for_items, &live, effects_for)?;
         let compiled = |model: &str| format!("{}_c", resource::normal(model));
+        for pick in for_items.iter_mut() {
+            if pick.effect.is_none()
+                && let Some(id) = pick.default_courier_effect()
+                && let Some(effect) = game.attached_effect(id)
+                && !archive.contains(&compiled(effect.system))
+            {
+                pick.effect = Some(0);
+            }
+        }
+        let mut prepared = apply::prepare_for(&game, &vanilla, for_items, &live, effects_for)?;
         let mut missing_models: Vec<String> = prepared
             .changes
             .iter()
@@ -495,6 +504,7 @@ impl Engine {
             &exists,
         )?;
         let final_referenced = prepared.referenced_files();
+        let attached_particles = std::mem::take(&mut prepared.attached_particles);
         let bodygroups = std::mem::take(&mut prepared.bodygroups);
         let hero_skins = std::mem::take(&mut prepared.hero_skins);
         let preload_particles = std::mem::take(&mut prepared.preload_particles);
@@ -648,16 +658,13 @@ impl Engine {
             }
         }
         let mut hero_fx_files: Vec<NewFile> = Vec::new();
-        let mut seen_hero_fx: FxHashSet<u32> = FxHashSet::default();
-        for pick in for_items
-            .iter()
-            .filter(|pick| pick.hero.is_some() && pick.slot.eq_ignore_ascii_case(apply::HERO_EFFECT_SLOT))
-        {
-            if let Ok(id) = pick.item.parse::<u32>()
-                && seen_hero_fx.insert(id)
-                && let Some(effect) = game.attached_effect(id)
-                && trails::is_colorable_attached_effect(effect)
-            {
+        for (id, roshan) in attached_particles {
+            let effect = game.attached_effect(id).ok_or_else(|| Error::NotFound(format!("there is no effect numbered {id}")))?;
+            if roshan {
+                let path = compiled(effect.system);
+                let bytes = archive.read_keeping_open(&path, &open)?.ok_or(Error::NotFound(path))?;
+                hero_fx_files.push((compiled(&trails::roshan_fx_alias(id)), bytes));
+            } else {
                 hero_fx_files.extend(trails::hero_fx_files(archive, effect)?);
             }
         }
@@ -964,7 +971,7 @@ pub fn missing_files(dota: &DotaInstall, archive: &Archive, changes: &[Change]) 
             .files
             .iter()
             .filter(|file| Some(file.as_str()) != model && !apply::is_generated_particle(file));
-        missing.others.extend(others.filter(|file| !game_has_file(dota, archive, file)).cloned());
+        missing.others.extend(others.filter(|file| !game_has_file(dota, archive, file) && bodies::ambient::fallback(archive, file).is_none()).cloned());
     }
     for list in [&mut missing.models, &mut missing.others] {
         list.sort();
@@ -986,7 +993,16 @@ fn moved_files(archive: &Archive, files: &[&str]) -> Result<Vec<NewFile>> {
         let data = archive.read_keeping_open(&there, &open)?.ok_or_else(|| Error::format("the game's archive", format!("{there} is missing")))?;
         Ok((named, data))
     };
-    stand_ins.into_iter().map(copy).collect()
+    let mut out: Vec<_> = stand_ins.into_iter().map(copy).collect::<Result<_>>()?;
+    for &path in files {
+        if let Some(color) = bodies::ambient::fallback(archive, path) {
+            let target = format!("{path}_c");
+            if !out.iter().any(|(known, _)| known == &target) {
+                out.push((target, bodies::ambient::glow(color)?));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn game_has_file(dota: &DotaInstall, archive: &Archive, file: &str) -> bool {

@@ -733,7 +733,7 @@ fn change_summary(game: &ItemsGame<'_>, data: &GameData, pick: &Pick, change: &a
         }
     };
     let style = style.map(|name| format!(" ({name})")).unwrap_or_default();
-    let effect = pick.effect.and_then(|id| game.attached_effect(id));
+    let effect = pick.effective_effect().and_then(|id| game.attached_effect(id));
     let effect = effect.map(|effect| format!(" + {}", effect_name(data, effect).unwrap_or(effect.system))).unwrap_or_default();
     format!("{name}{style}{effect}")
 }
@@ -937,7 +937,7 @@ fn read_pick(game: &ItemsGame<'_>, data: &GameData, text: &str) -> Result<SetPic
             return Ok(SetPicks { picks: vec![pick], skipped: Vec::new() });
         }
         if color.is_some() {
-            bail!("colours are gone: Dota's servers decide the colour of a gem, so it never showed in a match. Leave out color=...");
+            bail!("individual items use the effect's default colour. Leave out color=... or choose a colour with <hero>.hero_effect");
         }
         if place.is_for_trees() {
             let wanted = what.to_lowercase();
@@ -956,8 +956,11 @@ fn read_pick(game: &ItemsGame<'_>, data: &GameData, text: &str) -> Result<SetPic
         if style.is_some() && (place.is_for_an_emblem() || place.is_for_the_map()) {
             bail!("what goes in {} has no styles", place.words());
         }
-        let effect = effect.map(|wanted| find_effect(game, data, wanted)).transpose()?;
-        let pick = Pick { hero: place.hero, slot: place.slot, item: item.id.to_string(), style: style.unwrap_or(first), effect };
+        let mut pick = Pick { hero: place.hero, slot: place.slot, item: item.id.to_string(), style: style.unwrap_or(first), effect: None };
+        pick.effect = match effect {
+            Some("0") if pick.default_courier_effect().is_some() => Some(0),
+            other => other.map(|wanted| find_effect(game, data, wanted)).transpose()?,
+        };
         Ok(SetPicks { picks: vec![pick], skipped: Vec::new() })
     };
     if let Some((hero, slot)) = place.split_once('.') {
@@ -966,7 +969,7 @@ fn read_pick(game: &ItemsGame<'_>, data: &GameData, text: &str) -> Result<SetPic
         one_item(Place::new(game, None, place)?)
     } else {
         if color.is_some() {
-            bail!("colours are gone: Dota's servers decide the colour of a gem, so it never showed in a match. Leave out color=...");
+            bail!("set picks use the effect's default colour. Leave out color=... or choose a colour with <hero>.hero_effect");
         }
         let hero = known_hero(game, place)?;
         if effect.is_some() {

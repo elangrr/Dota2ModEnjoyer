@@ -414,7 +414,7 @@ fn pick_display<'a>(catalog: &'a Catalog, owner: Option<&'a Hero>, pick: &'a Pic
         picture,
         band: entry.and_then(|entry| rarity::color(&catalog.rarities, entry.rarity)),
         has_warning: entry.is_some_and(|entry| !entry.gaps.is_empty()),
-        has_effect: pick.effect.is_some(),
+        has_effect: pick.effective_effect().is_some(),
         color_dot,
         gaps: entry.map(|entry| entry.gaps.as_slice()),
         target_row: Row::Slot(pick.slot.clone()),

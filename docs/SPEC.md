@@ -1656,21 +1656,36 @@ shows an item in the place of a default item, so not to one for ability effects,
 effect, for an emblem, for trees or for the map.
 
 The effect is worked into the `visuals` of the default item after it has been rewritten to look
-like the picked item (3.3, 3.4) and after any ability effects (3.14). It is added as a block the
-way an item names an effect it comes with:
+like the picked item (3.3, 3.4) and after any ability effects (3.14). A fixed-colour effect uses
+a single block, like an effect the item comes with.
 
 ```
 "asset_modifier"
 {
     "type"        "particle_create"
-    "modifier"    "particles/econ/courier/courier_trail_01/courier_trail_01.vpcf"
+    "modifier"    "<the effect's particle path>"
 }
 ```
 
-The list of 2.11 tells the game how to attach it, as it does for the effects items come with.
-An item that already comes with that very effect is given nothing. A default item without
-`visuals` is given some; what is new is laid out like the file's own. **(confirmed in game)** on
-a courier.
+The game uses the list in 2.11 to attach fixed-colour effects. The rewrite skips a duplicate
+and adds a `visuals` block if needed.
+
+For the 34 colourable gems, individual items and couriers use the same generated particle
+paths and control points as whole heroes below. They use the gem's default colour, leaving
+the item's style alone. A whole-hero choice of the same gem takes precedence over a piece.
+`Prepared::attached_particles` records which files the package needs, once per attachment type.
+
+Golden, Platinum, Lava and Ice Baby Roshan use Touch of Midas, Ionic Vapor, Touch of Flame
+and Touch of Frost respectively when the pick has no effect field. A manual choice overrides
+this, and an explicit zero turns the gem off. The app preserves this choice in saves and share
+codes. If Dota removes the default gem, Play skips it. A matching gem uses
+`particles/dme_fx/roshan_<id>.vpcf_c` with the original three eye attachments, so the same
+gem on a hero can use its own attachments in the same game.
+
+Build 7046 lacks the three Withering Pain ambient particles and Crystal Scavenger's Augmented
+Mace particle. For just these four missing paths, `bodies::ambient` generates small warm or
+blue glows using a sprite from the installation. Both the catalog and the package builder
+check that the sprite exists. A restored original takes priority. These are approximations.
 
 The effects made for couriers attach to the item's owner the way they attach to a courier, at
 its feet and to the whole of it. On what a hero wears they are offered as an experiment: they

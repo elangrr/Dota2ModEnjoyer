@@ -297,7 +297,7 @@ fn collect_wholeness_roots(
                 }
                 if let Some(visuals) = item.visuals() {
                     let blocks: Vec<kv::Pair<'_>> = visuals.pairs().collect();
-                    for target in whole_targets_for(item, &blocks) {
+                    for target in whole_targets_for(item, &blocks, archive) {
                         push_target(target);
                     }
                 }
@@ -307,7 +307,7 @@ fn collect_wholeness_roots(
             let Some(effects) = items::effects_slot(known.slot) else { continue };
             for item in game.items_for(Some(hero), known.slot) {
                 let blocks = effects_blocks_for_wholeness(item, effects.number);
-                for target in whole_targets_for(item, &blocks) {
+                for target in whole_targets_for(item, &blocks, archive) {
                     push_target(target);
                 }
             }
@@ -324,7 +324,7 @@ fn collect_wholeness_roots(
             }
             if let Some(visuals) = item.visuals() {
                 let blocks: Vec<kv::Pair<'_>> = visuals.pairs().collect();
-                for target in whole_targets_for(item, &blocks) {
+                for target in whole_targets_for(item, &blocks, archive) {
                     push_target(target);
                 }
             }
@@ -916,7 +916,7 @@ impl Reader<'_, '_> {
     }
 
     fn is_whole_for(&self, item: &Item<'_>, blocks: &[kv::Pair<'_>]) -> bool {
-        whole_targets_for(item, blocks)
+        whole_targets_for(item, blocks, self.archive)
             .into_iter()
             .all(|target| self.wholeness_map.get(&target).copied().unwrap_or(true))
     }
@@ -1177,7 +1177,7 @@ fn is_dead_remap(path: &str) -> bool {
     resource::normal_cow(path).starts_with(DEAD_REMAP_PREFIX)
 }
 
-fn whole_targets_for(item: &Item<'_>, blocks: &[kv::Pair<'_>]) -> Vec<(String, Option<u32>)> {
+fn whole_targets_for(item: &Item<'_>, blocks: &[kv::Pair<'_>], archive: &Archive) -> Vec<(String, Option<u32>)> {
     let item_skin: Option<u32> = item
         .visuals()
         .and_then(|v| v.str("skin"))
@@ -1203,7 +1203,12 @@ fn whole_targets_for(item: &Item<'_>, blocks: &[kv::Pair<'_>]) -> Vec<(String, O
         let Some(file) = whole_file_of(pair) else { continue };
         let norm = resource::normal(file);
         if !norm.ends_with(".vmdl") {
-            targets.push((norm, None));
+            let target = if crate::bodies::ambient::fallback(archive, &norm).is_some() {
+                crate::bodies::ambient::TEXTURE.to_string()
+            } else {
+                norm
+            };
+            targets.push((target, None));
             continue;
         }
         let block_style: Option<u32> = pair

@@ -459,6 +459,10 @@ pub fn hero_fx_alias(effect_id: u32) -> String {
     format!("{HERO_FX_ALIAS_PREFIX}effect_{effect_id}.vpcf")
 }
 
+pub(crate) fn roshan_fx_alias(effect_id: u32) -> String {
+    format!("{HERO_FX_ALIAS_PREFIX}roshan_{effect_id}.vpcf")
+}
+
 pub fn default_color_for_attached(effect: &AttachedEffect<'_>) -> [u8; 3] {
     match effect.id {
         73 => return [130, 50, 237],

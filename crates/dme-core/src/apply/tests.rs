@@ -772,8 +772,35 @@ fn gems(picks: &[Pick]) -> Patched {
 
 const FROSTBLOOM: &str = "particles/econ/events/fall_2021/frostbloom.vpcf";
 const TRAIL_1: &str = "particles/econ/courier/courier_trail_01/courier_trail_01.vpcf";
-const TRAIL_3: &str = "particles/econ/Courier/courier_trail_03/courier_trail_03.vpcf";
 const DRODO: &str = "courier radiant -> models/courier/drodo/drodo.vmdl";
+
+#[test]
+fn a_piece_gets_the_same_color_as_a_whole_hero_and_the_hero_choice_wins_when_shared() {
+    let piece = Pick::hero(AXE, "weapon", "20").with_effect(Some(15));
+    let result = gems(std::slice::from_ref(&piece));
+    let alias = trails::hero_fx_alias(15);
+    assert_eq!(blocks(&ItemsGame::parse(&result.bytes).unwrap(), "1"), [
+        format!("create {alias}"), format!("point 15 of {alias} = 255 120 50"), format!("point 16 of {alias} = 1 0 0")
+    ]);
+    let hero = Pick::hero(AXE, HERO_EFFECT_SLOT, "15").styled(3);
+    assert_eq!(gems(&[piece.clone(), hero.clone()]).bytes, gems(&[piece.with_effect(None), hero]).bytes);
+}
+
+#[test]
+fn baby_roshan_defaults_can_be_overridden_or_turned_off() {
+    for (item, id) in [("10096", 47), ("10374", 163), ("10478", 206), ("10479", 205)] {
+        let sample = PACKS.replace("\"30\"", &format!("\"{item}\"")).replace("\"21\"", &format!("\"{id}\""));
+        let apply = |effect| {
+            let result = patch_items_game(sample.as_bytes(), &[Pick::world("courier", item).with_effect(effect)]).unwrap();
+            blocks(&ItemsGame::parse(&result.bytes).unwrap(), "4")
+        };
+        let auto = apply(None);
+        assert_eq!(auto, apply(Some(id)));
+        assert!(auto.contains(&format!("create particles/dme_fx/roshan_{id}.vpcf")));
+        assert_eq!(apply(Some(0)), [DRODO.to_string(), format!("create {TRAIL_1}")]);
+        assert_eq!(apply(Some(826)), [DRODO.to_string(), format!("create {TRAIL_1}"), format!("create {FROSTBLOOM}")]);
+    }
+}
 
 #[test]
 fn an_effect_is_put_on_an_item_the_way_an_item_names_one_it_comes_with() {
@@ -804,31 +831,23 @@ fn an_effect_is_put_on_an_item_the_way_an_item_names_one_it_comes_with() {
     assert_eq!(blocks(&glowing, "1").len(), 6);
 
     let drodo = game_of(Pick::world("courier", "30").with_effect(Some(15)));
-    assert_eq!(blocks(&ItemsGame::parse(&drodo).unwrap(), "4"), [DRODO.to_string(), format!("create {TRAIL_1}")]);
-    assert!(drodo == game_of(Pick::world("courier", "30")), "nothing is added");
+    let alias = trails::hero_fx_alias(15);
+    assert_eq!(blocks(&ItemsGame::parse(&drodo).unwrap(), "4"), [
+        DRODO.to_string(), format!("create {alias}"), format!("point 15 of {alias} = 255 120 50"), format!("point 16 of {alias} = 1 0 0")
+    ]);
 
     assert!(game_of(Pick::hero(AXE, "weapon", "20").with_effect(None)) == game_of(Pick::hero(AXE, "weapon", "20")));
 }
 
 #[test]
-fn an_effect_put_on_an_item_with_effects_of_its_own_is_laid_out_like_them() {
+fn a_couriers_existing_particles_stay_when_adding_a_different_colored_gem() {
     let result = gems(&[Pick::world("courier", "30").with_effect(Some(21))]);
     let game = ItemsGame::parse(&result.bytes).unwrap();
-    assert_eq!(blocks(&game, "4"), [DRODO.to_string(), format!("create {TRAIL_1}"), format!("create {TRAIL_3}")]);
-    let visuals = game.item("4").unwrap().block.pairs().find(|pair| is(pair.key, "visuals")).unwrap();
-    assert!(
-        String::from_utf8_lossy(&result.bytes[visuals.start..visuals.end]).ends_with(concat!(
-            "
-				\"asset_modifier\"
-				{
-					\"type\"		\"particle_create\"",
-            "
-					\"modifier\"		\"particles/econ/Courier/courier_trail_03/courier_trail_03.vpcf\"
-				}
-			}",
-        )),
-        "laid out like the blocks the file has"
-    );
+    let alias = trails::hero_fx_alias(21);
+    assert_eq!(blocks(&game, "4"), [
+        DRODO.to_string(), format!("create {TRAIL_1}"), format!("create {alias}"),
+        format!("point 15 of {alias} = 255 66 0"), format!("point 16 of {alias} = 1 0 0")
+    ]);
 }
 
 #[test]

@@ -209,6 +209,19 @@ const GEM_NAMES: [(&str, &str); 6] = [
 ];
 
 #[test]
+fn settling_keeps_an_explicit_opt_out_only_for_couriers_with_a_matching_gem() {
+    let mut catalog = gem_catalog(&[], &GEM_NAMES);
+    let slot = catalog.world.iter_mut().find(|slot| slot.id == "courier").unwrap();
+    slot.items[0].id = "10096".into();
+    let auto = Pick::world("courier", "10096");
+    assert_eq!(catalog.settled(&auto).unwrap().effective_effect(), Some(47));
+    let off = auto.with_effect(Some(0));
+    assert_eq!(catalog.settled(&off), Some(off));
+    let weapon = Pick::hero(AXE, "weapon", "20");
+    assert_eq!(catalog.settled(&weapon.clone().with_effect(Some(0))), Some(weapon));
+}
+
+#[test]
 fn lists_the_effects_that_gems_give() {
     let catalog = gem_catalog(&[], &GEM_NAMES);
     let effect = |id: u32, name: &str, for_couriers: bool, colorable: bool, default_color: Option<[u8; 3]>| Effect {

@@ -2,6 +2,14 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 1.2.1
+
+- Couriers and individual hero items now use the default colours of all 34 colourable effects.
+- Golden, Platinum, Lava and Ice Baby Roshan start with their matching effects. You can change them or turn them off.
+- If you put the same effect on a hero and a piece of gear, the colour you chose for the hero takes priority.
+- Clinkz's Withering Pain bow, helmet and back piece use a warm glow when Dota lacks their original effects.
+- Meepo's Crystal Scavenger's Augmented Mace uses a blue glow when its original effect is missing.
+
 ## 1.2.0
 
 - Check my setup shows separate results for Dota files, the mod package and your saved choices.

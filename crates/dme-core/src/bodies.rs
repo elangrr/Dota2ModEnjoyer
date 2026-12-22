@@ -10,6 +10,7 @@ use crate::kv::{Block, Pair};
 use crate::resource;
 use crate::vpk::{Archive, Entry, OpenFiles};
 
+pub(crate) mod ambient;
 mod vmdl;
 pub use vmdl::{build_preload_vpcf, patch_vmdl_data};
 

@@ -75,6 +75,52 @@ fn a_fresh_install_is_off() {
 }
 
 #[test]
+fn a_missing_optional_gem_does_not_block_the_courier_and_off_survives_sharing() {
+    let sample = crate::effects::tests::PACKS.replace("\"30\"", "\"10096\"").replace("\"21\"", "\"47\"");
+    let fake = fake_install_of(&sample, &[
+        ("models/courier/drodo/drodo.vmdl_c", b"model"),
+        ("particles/econ/courier/courier_trail_01/courier_trail_01.vpcf_c", b"effect"),
+    ]);
+    let courier = Pick::world("courier", "10096");
+    fake.engine.apply(std::slice::from_ref(&courier)).unwrap();
+    let off = courier.with_effect(Some(0));
+    let code = crate::share::code(None, std::slice::from_ref(&off));
+    assert_eq!(crate::share::read(&code).unwrap().picks, [off]);
+}
+
+#[test]
+fn missing_ambient_particles_use_a_small_effect_only_when_its_texture_exists_and_the_original_does_not() {
+    let texture = "materials/particle/particle_glow_01.vtex";
+    for path in [
+        "particles/econ/items/clinkz/clinkz_the_faith_of_the_avengers/clinkz_the_faith_of_the_avengers_back_ambient.vpcf",
+        "particles/econ/items/clinkz/clinkz_the_faith_of_the_avengers/clinkz_the_faith_of_the_avengers_bow_ambient.vpcf",
+        "particles/econ/items/clinkz/clinkz_the_faith_of_the_avengers/clinkz_the_faith_of_the_avengers_helmet_ambient.vpcf",
+        "particles/econ/items/meepo/crystal_scavenger/crystal_scavenger.vpcf",
+    ] {
+        let sample = SAMPLE.replace("particles/econ/items/axe/vanguard/weapon.vpcf", path);
+        let run = |extra: &[&str]| {
+            let files: Vec<_> = FILES[..3].iter().chain(extra).map(|&file| (file, b"compiled".as_slice())).collect();
+            let fake = fake_install_of(&sample, &files);
+            let result = fake.engine.apply(&picks()).unwrap();
+            let archive = Archive::open(&fake.engine.dota.mod_package()).unwrap();
+            (result.missing_files.is_empty(), archive.read(&format!("{path}_c")).unwrap())
+        };
+        let (complete, particle) = run(&[&format!("{texture}_c")]);
+        assert!(complete, "{path}");
+        let bytes = particle.unwrap();
+        assert_eq!(resource::references(&bytes).unwrap(), [texture]);
+        let file = crate::kv3::Compiled::parse(&bytes).unwrap();
+        let root = crate::kv3::decode_block(file.data()).unwrap().value;
+        assert_eq!(root.get("_class").unwrap().as_str(), Some("CParticleSystemDefinition"));
+        for key in ["m_Emitters", "m_Initializers", "m_Renderers", "m_Operators"] {
+            assert!(!root.get(key).unwrap().as_array().unwrap().is_empty());
+        }
+        assert_eq!(run(&[]), (false, None));
+        assert_eq!(run(&[&format!("{path}_c"), &format!("{texture}_c")]), (true, None));
+    }
+}
+
+#[test]
 fn apply_writes_the_package_and_sets_the_game_up() {
     let fake = fake_install(&FILES);
     let dota = &fake.engine.dota;

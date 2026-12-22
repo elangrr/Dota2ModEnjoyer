@@ -6,7 +6,7 @@ use crate::kv3::{self, Value, kind};
 use crate::resource::{self, BlockInfo};
 
 const WHAT_MODEL: &str = "a compiled model";
-const WHAT_VPCF: &str = "a preload particle file";
+const WHAT_VPCF: &str = "a generated particle file";
 const RESOURCE_ID_SEED: u32 = 0xEDAB_CDEF;
 const VPCF66_FORMAT_GUID: [u8; 16] = [
     0xE4, 0x1B, 0x57, 0xDD, 0x6E, 0x58, 0x41, 0x4F,
@@ -251,13 +251,16 @@ pub fn build_preload_vpcf(vmdl_paths: &[String]) -> Result<Vec<u8>> {
         }
     }
 
-    let rerl = build_rerl_block(&models)?;
-    let data = build_preload_data_block(&models)?;
+    build_particle(&models, &preload_definition(&models))
+}
 
-    let too_big = |_| Error::format(WHAT_VPCF, "the preload particle file would be too big");
+pub(super) fn build_particle(resources: &[String], definition: &Value) -> Result<Vec<u8>> {
+    let rerl = build_rerl_block(resources)?;
+    let data = kv3::encode_block_uncompressed(VPCF66_FORMAT_GUID, definition)?;
+    let too_big = |_| Error::format(WHAT_VPCF, "the particle file would be too big");
     let rerl_start = 48usize;
     let data_start = (rerl_start + rerl.len()).div_ceil(16) * 16;
-    let total = data_start.checked_add(data.len()).ok_or_else(|| Error::format(WHAT_VPCF, "the preload particle file would be too big"))?;
+    let total = data_start.checked_add(data.len()).ok_or_else(|| Error::format(WHAT_VPCF, "the particle file would be too big"))?;
     let total_u32 = u32::try_from(total).map_err(too_big)?;
 
     let mut out = Vec::with_capacity(total);
@@ -312,7 +315,7 @@ fn build_rerl_block(paths: &[String]) -> Result<Vec<u8>> {
     Ok(rerl)
 }
 
-fn build_preload_data_block(models: &[String]) -> Result<Vec<u8>> {
+fn preload_definition(models: &[String]) -> Value {
     let text = |s: &str| Value::String(Some(s.to_string()));
     let driver = Value::Object(vec![
         ("m_iAttachType".to_string(), text("PATTACH_ABSORIGIN_FOLLOW")),
@@ -346,5 +349,5 @@ fn build_preload_data_block(models: &[String]) -> Result<Vec<u8>> {
         ]);
         members.push(("m_Renderers".to_string(), Value::Typed(kind::SHORT_ARRAY, kind::OBJECT, vec![renderer])));
     }
-    kv3::encode_block_uncompressed(VPCF66_FORMAT_GUID, &Value::Object(members))
+    Value::Object(members)
 }

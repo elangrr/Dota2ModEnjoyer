@@ -263,7 +263,7 @@ impl<'a> Page<'a> {
                     ui,
                     self.pictures,
                     &look,
-                    picked.is_some_and(|(pick, _)| pick.effect.is_some()),
+                    picked.is_some_and(|(pick, _)| pick.effective_effect().is_some()),
                     || match picked {
                         Some((pick, entry)) => in_words(slot, pick, entry).0,
                         None => Cow::Borrowed(tr!(Default)),
@@ -602,14 +602,15 @@ impl<'a> Page<'a> {
                     hero_id.unwrap_or("world"),
                     &slot.id,
                     &slot.effects,
-                    pick.effect.map(|id| (id, 0)),
+                    pick.effective_effect().filter(|&id| slot.effect(id).is_some()).map(|id| (id, 0)),
                     self.hero.is_some(),
                     false,
                     None,
                     None,
                 );
                 if let Some(next_fx) = card_action.next {
-                    self.loadout.set(pick.clone().with_effect(next_fx.map(|(id, _)| id)));
+                    let choice = next_fx.map(|(id, _)| id).or_else(|| pick.default_courier_effect().map(|_| 0));
+                    self.loadout.set(pick.clone().with_effect(choice));
                     changed = true;
                 }
             }
@@ -713,7 +714,7 @@ pub(crate) fn in_words<'a>(slot: &'a Slot, pick: &Pick, entry: &'a Entry) -> (Co
         Some(style) => Cow::Owned(tr!(InStyle, item = entry.name, style)),
         None => Cow::Borrowed(entry.name.as_str()),
     };
-    if let Some(effect) = pick.effect.and_then(|id| slot.effect(id)) {
+    if let Some(effect) = pick.effective_effect().and_then(|id| slot.effect(id)) {
         value = Cow::Owned(tr!(WithEffect, item = value, effect = effect.name));
     }
     (value, picture)

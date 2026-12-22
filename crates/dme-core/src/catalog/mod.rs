@@ -550,8 +550,8 @@ impl Catalog {
         let slot = self.slot(pick.hero.as_deref(), &pick.slot)?;
         let entry = slot.entry(&pick.item)?;
         let style = if entry.has_style(pick.style) { pick.style } else { entry.first_style() };
-        let effect = pick.effect.and_then(|id| slot.effect(id));
-        Some(Pick { style, effect: effect.map(|effect| effect.id), ..pick.clone() })
+        let effect = pick.effect.filter(|&id| slot.effect(id).is_some() || (id == 0 && pick.default_courier_effect().is_some()));
+        Some(Pick { style, effect, ..pick.clone() })
     }
 }
 

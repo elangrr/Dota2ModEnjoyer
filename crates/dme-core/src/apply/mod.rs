@@ -170,6 +170,26 @@ impl Pick {
         self
     }
 
+    pub fn default_courier_effect(&self) -> Option<u32> {
+        if self.hero.is_some() || !self.slot.eq_ignore_ascii_case("courier") {
+            return None;
+        }
+        match self.item.as_str() {
+            "10096" => Some(47),
+            "10374" => Some(163),
+            "10478" => Some(206),
+            "10479" => Some(205),
+            _ => None,
+        }
+    }
+
+    pub fn effective_effect(&self) -> Option<u32> {
+        match self.effect {
+            Some(0) if self.default_courier_effect().is_some() => None,
+            choice => choice.or_else(|| self.default_courier_effect()),
+        }
+    }
+
     pub fn with_effect(mut self, effect: Option<u32>) -> Pick {
         self.effect = effect;
         self
@@ -271,6 +291,7 @@ pub fn patch_with<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], l
 }
 
 pub struct Prepared {
+    pub(crate) attached_particles: std::collections::BTreeSet<(u32, bool)>,
     pub(super) edits: Vec<ItemEdit>,
     pub(super) skip_combine_edits: Vec<ItemEdit>,
     pub changes: Vec<Change>,
@@ -450,7 +471,8 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
                     None => pick.slot.to_ascii_lowercase(),
                 };
                 let style = if item.switches_styles_itself() { 0 } else { pick.style };
-                let effect = match pick.effect {
+                let effect = match pick.effective_effect() {
+                    Some(id) if pick.effect.is_none() => game.attached_effect(id).filter(|fx| fx.is_for_couriers()),
                     Some(id) => Some(game.attached_effect(id).ok_or_else(|| Error::NotFound(format!("there is no effect numbered {id}")))?),
                     None => None,
                 };
@@ -572,6 +594,7 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
         }
     }
 
+    let mut attached_particles = std::collections::BTreeSet::new();
     let mut edits: Vec<ItemEdit> = Vec::with_capacity(plans.len());
     let mut changes: Vec<(usize, Change)> = Vec::new();
     let mut expected = Vec::with_capacity(plans.len());
@@ -631,14 +654,16 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
                 visuals.add(Visual::new(pair, text));
             }
             added = add_effects(vanilla, &layout, &mut visuals, &plan.effects, arcana_level)?;
-            if let Some(effect) = gem {
-                for block in gem_blocks(&layout, &visuals, effect) {
-                    visuals.add(block);
-                }
-            }
-            for &(effect, style) in &plan.extra_effects {
+            let piece = gem.filter(|fx| {
+                !trails::is_colorable_attached_effect(fx) || !hero_effects.iter().any(|he| {
+                    he.effect.id == fx.id && plan.hero.as_deref().is_some_and(|h| he.hero.eq_ignore_ascii_case(h))
+                })
+            });
+            for (effect, style) in piece.map(|fx| (fx, 0)).into_iter().chain(plan.extra_effects.iter().copied()) {
                 if trails::is_colorable_attached_effect(effect) {
-                    let alias = trails::hero_fx_alias(effect.id);
+                    let roshan = plan.look.as_ref().is_some_and(|look| picks[look.index].default_courier_effect() == Some(effect.id));
+                    attached_particles.insert((effect.id, roshan));
+                    let alias = if roshan { trails::roshan_fx_alias(effect.id) } else { trails::hero_fx_alias(effect.id) };
                     let color = trails::color_for_attached(effect, style);
                     for block in rewrite::trail_blocks(&layout, &mut visuals, &alias, effect.system, color) {
                         visuals.add(block);
@@ -745,6 +770,7 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
     let (shared, dead_defaults) = placement::shared_and_dead_defaults(game, live);
 
     Ok(Prepared {
+        attached_particles,
         edits,
         skip_combine_edits: Vec::new(),
         changes,

@@ -94,7 +94,7 @@ impl App {
             theme::paint_glass(ui.painter(), ui.max_rect().expand2(vec2(14.0, 10.0)), theme::GLASS_ROUND);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if play_button(ui, facts.play_label(), facts.can_play()).clicked() {
-                    self.play();
+                    self.play(true);
                 }
                 let switch = egui::Button::new(facts.switch_label()).min_size(vec2(0.0, 40.0));
                 let hint = match facts.brings_back() {
@@ -109,7 +109,9 @@ impl App {
                     }
                 }
                 ui.add_space(8.0);
-                said(ui, &facts);
+                if said(ui, &facts) {
+                    self.open_setup(false);
+                }
             });
         });
         self.footer_top = bar.response.rect.top();
@@ -123,6 +125,7 @@ impl App {
         let Some(banner) = &mut self.banner else { return self.coming(ctx) };
         let since = *banner.since.get_or_insert(now);
         let (mut close, mut undo, mut update, mut reported) = (false, false, false, false);
+        let mut check = false;
         let (mut copied, mut report_at) = (None, None);
         if let Some(stays) = banner.stays() {
             let elapsed = (now - since).max(0.0);
@@ -147,11 +150,12 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(vec2(width, text.size().y), Sense::hover());
                 ui.painter().galley(rect.min, text, color);
                 ui.add_space(2.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                     close |= ui.button(if banner.update { tr!(Later) } else { tr!(Close) }).clicked();
                     update = banner.update && ui.button(tr!(Update)).on_hover_text(tr!(UpdateHint)).clicked();
                     undo = banner.undo.is_some() && ui.button(tr!(Undo)).on_hover_text(tr!(UndoHint)).clicked();
                     if let Some(details) = &banner.details {
+                        check = ui.small_button(tr!(CheckSetup)).clicked();
                         if ui.button(tr!(CopyDetails)).on_hover_text(tr!(CopyHint)).clicked() {
                             copied = Some(report::without_the_profile(details));
                         }
@@ -168,7 +172,9 @@ impl App {
         if let Some(address) = report_at {
             reported = self.open_page(&address);
         }
-        if reported {
+        if check {
+            self.open_setup(false);
+        } else if reported {
             self.banner = None;
         } else if undo {
             if let Some(before) = self.banner.take().and_then(|banner| banner.undo) {
@@ -219,7 +225,7 @@ impl App {
     }
 }
 
-fn said(ui: &mut Ui, facts: &Facts) {
+fn said(ui: &mut Ui, facts: &Facts) -> bool {
     let (tone, sentence) = facts.sentence();
     let width = ui.available_width().max(0.0);
     let status_badge = facts.badge();
@@ -232,7 +238,8 @@ fn said(ui: &mut Ui, facts: &Facts) {
         views::widgets::ellipsized_galley(ui.painter(), text, FontId::proportional(size), color, (width - before).max(80.0), rows)
     };
     let sentence = lay_out(&sentence, 16.0, theme::text(), 3);
-    let tip = facts.tip().map(|tip| lay_out(tip, theme::SMALL, theme::text_dim(), 2));
+    let repair = matches!(facts.mods, dme_core::engine::ModState::NeedsRepair(_) | dme_core::engine::ModState::ChangedByOther(_));
+    let tip = (repair || facts.tip().is_some()).then(|| lay_out(tr!(CheckSetup), theme::SMALL, theme::accent_text(), 1));
     let first_line = sentence.rows.first().map_or(sentence.size().y, |placed| placed.row.height());
     let height = sentence.size().y + tip.as_ref().map_or(0.0, |tip| tip.size().y + 2.0);
 
@@ -255,8 +262,13 @@ fn said(ui: &mut Ui, facts: &Facts) {
     let tip_top = top + sentence.size().y + 2.0;
     painter.galley(pos2(rect.left() + before, top), sentence, theme::text());
     if let Some(tip) = tip {
-        painter.galley(pos2(rect.left() + before, tip_top), tip, theme::text_dim());
+        let origin = pos2(rect.left() + before, tip_top);
+        let area = Rect::from_min_size(origin, tip.size());
+        painter.galley(origin, tip, theme::accent_text());
+        return ui.interact(area, ui.scope_id().with("check setup"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!(Tip)).clicked();
     }
+    false
 }
 
 fn message_frame() -> egui::Frame {

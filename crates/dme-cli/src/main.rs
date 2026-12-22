@@ -369,7 +369,7 @@ fn status(engine: &Engine) -> Result<()> {
     if status.steam_busy {
         println!("Steam:    busy with Dota's files, such as with an update. Nothing should be written until it is done.");
     }
-    let saved = engine.loadout();
+    let saved = engine.loadout()?;
     if status.undone_by_an_update() {
         let how = if status.state.is_half_undone() { "half of" } else { "all but the package of" };
         let then = if !saved.is_empty() {
@@ -381,8 +381,15 @@ fn status(engine: &Engine) -> Result<()> {
         };
         println!("Update:   a Dota update undid {how} what Play did. {then}");
     }
-    for pick in &status.picks {
-        println!("Pick:     {}", written(pick));
+    println!("Selected now: {} picks", saved.picks().len());
+    for pick in saved.picks() {
+        println!("  {}", written(pick));
+    }
+    println!("Last applied: {} picks", status.picks.len());
+    if !loadout::same_picks(saved.picks(), &status.picks) {
+        for pick in &status.picks {
+            println!("  {}", written(pick));
+        }
     }
     if !status.shop_builds_tag.is_empty() {
         println!("Builds:   in-game shop builds ({})", status.shop_builds_tag);
@@ -395,7 +402,7 @@ fn status(engine: &Engine) -> Result<()> {
     } else if !saved.is_empty() {
         let same = loadout::same_picks(saved.picks(), &status.picks) && *saved.effects_for() == status.effects_for;
         if !(status.state == ModState::On && same) {
-            println!("Waiting:  {} saved picks are not in the game as it is now. `dme play` puts them there.", saved.len());
+            println!("Waiting:  your saved selection differs from the installed mods. `dme play` applies it.");
         } else if !status.package_is_current {
             println!("Waiting:  the package in the game is from before an update of Dota or of this tool. `dme play` makes it again.");
         }
@@ -661,7 +668,7 @@ fn apply(engine: &Engine, wanted: &[String]) -> Result<()> {
 
     let mut saved = Loadout::from_picks(picks.clone());
     let picks = saved.picks().to_vec();
-    let effects_for = engine.loadout().effects_for().clone();
+    let effects_for = engine.loadout()?.effects_for().clone();
     let applied = engine.apply_for_with_archive(&picks, &effects_for, Some(&data.archive))?;
     saved.set_effects_for(effects_for);
     saved.save(&engine.loadout_file())?;
@@ -738,7 +745,7 @@ fn say_if_nobody_gets_them(picks: &[Pick], effects_for: &EffectsFor) {
 }
 
 fn effects_for(engine: &Engine, choice: Option<&str>) -> Result<()> {
-    let mut saved = engine.loadout();
+    let mut saved = engine.loadout()?;
     let Some(choice) = choice else {
         println!("The effects of events, an emblem and a walk trail go on {}.", effects_for_words(saved.effects_for()));
         return Ok(());
@@ -773,7 +780,7 @@ fn effects_for_words(effects_for: &EffectsFor) -> String {
 }
 
 fn play(engine: &Engine, start: bool, options: &launch::LaunchOptions) -> Result<()> {
-    let mut saved = engine.loadout();
+    let mut saved = engine.loadout()?;
     let was_put_away = saved.is_put_away();
     if was_put_away {
         saved.bring_back();
@@ -1174,8 +1181,15 @@ fn path_exists(path: &std::path::Path) -> bool {
 }
 
 fn restore(engine: &Engine, forget: bool) -> Result<()> {
-    let mut saved = engine.loadout();
+    let saved = engine.loadout();
     let restored = engine.restore()?;
+    let mut saved = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            eprintln!("Restore completed without changing your saved picks. {error}");
+            return Ok(());
+        }
+    };
     if forget && !(saved.is_empty() && saved.kept_away().is_empty()) {
         saved.forget();
         println!("Forgot your picks.");
@@ -1308,7 +1322,7 @@ mod tests {
         loadout.save(&engine.loadout_file()).unwrap();
 
         assert!(play(&engine, false, &launch::LaunchOptions::default()).is_err());
-        let after = Loadout::load(&engine.loadout_file());
+        let after = Loadout::load(&engine.loadout_file()).unwrap();
         assert!(after.is_put_away(), "failed make_ready must leave picks put away on disk");
         assert_eq!(after.kept_away().len(), 1);
     }

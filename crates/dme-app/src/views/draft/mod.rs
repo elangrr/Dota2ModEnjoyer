@@ -506,7 +506,19 @@ fn seats(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, draft: &mut Dr
         for enemy in [false, true] {
             let can_move = if enemy { team_has_free } else { enemy_has_free };
             ui.vertical(|ui| {
-                ui.label(dim(if enemy { tr!(TheEnemy) } else { tr!(YourTeam) }).small());
+                if mode == Mode::AllPick {
+                    let label = if enemy { tr!(EnemySide) } else { tr!(PickSide) };
+                    let free = draft.side(enemy).iter().position(Option::is_none);
+                    let button = egui::Button::selectable(draft.seat.enemy == enemy, egui::RichText::new(label).small());
+                    if ui.add_enabled(free.is_some(), button).clicked()
+                        && let Some(place) = free
+                    {
+                        let same_role = Seat { enemy, place: draft.seat.place };
+                        clicked = Some(if draft.at(same_role).is_none() { same_role } else { Seat { enemy, place } });
+                    }
+                } else {
+                    ui.label(dim(if enemy { tr!(TheEnemy) } else { tr!(YourTeam) }).small());
+                }
                 ui.horizontal(|ui| {
                     for (phase, places) in phases.iter().enumerate() {
                         for &place in *places {

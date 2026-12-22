@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -13,3 +13,6 @@ publish = false
 # and is more often taken for malware by virus scanners that go by pattern.
 strip = false
 lto = "thin"
+# Each crate is compiled whole. 1.0.0 was released this way, but the setting was only typed in
+# by hand then and was missing from here.
+codegen-units = 1

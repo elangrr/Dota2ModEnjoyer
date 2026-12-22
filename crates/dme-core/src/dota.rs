@@ -122,20 +122,20 @@ impl DotaInstall {
     }
 
     pub fn steam_is_busy(&self) -> bool {
-        let Some(bytes) = self
-            .app_manifest()
-            .and_then(|path| std::fs::read(fsutil::long_path(&path).as_ref()).ok())
-        else {
-            return false;
-        };
-        parse_state_flags(&bytes).is_some_and(|flags| flags != FULLY_INSTALLED)
+        let Some(path) = self.app_manifest() else { return false };
+        match std::fs::read(fsutil::long_path(&path).as_ref()) {
+            Ok(bytes) => parse_state_flags(&bytes) != Some(FULLY_INSTALLED),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound
+                || path.parent().and_then(Path::file_name).is_some_and(|s| s.eq_ignore_ascii_case("steamapps")),
+        }
     }
 }
 
 const FULLY_INSTALLED: u64 = 4;
 
 fn parse_state_flags(bytes: &[u8]) -> Option<u64> {
-    let state = kv::Block::document(bytes).pairs().find_map(|pair| pair.value.as_block())?;
+    kv::validate(bytes, "Steam's Dota manifest").ok()?;
+    let state = kv::Block::document(bytes).get("AppState")?.as_block()?;
     std::str::from_utf8(state.str("StateFlags")?).ok()?.trim().parse().ok()
 }
 
@@ -230,7 +230,7 @@ mod tests {
             let text = format!("\"AppState\"\n{{\n\t\"appid\"\t\t\"570\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"buildid\"\t\t\"26632873\"\n}}\n");
             std::fs::write(dota.app_manifest().unwrap(), text).unwrap();
         };
-        assert!(!dota.steam_is_busy(), "no file of Steam's: a copy of the game, with nobody to wait for");
+        assert!(dota.steam_is_busy(), "missing manifest inside a Steam library");
         manifest("4");
         assert!(!dota.steam_is_busy());
         for busy in ["6", "1026", "1030", "1048580"] {
@@ -238,7 +238,7 @@ mod tests {
             assert!(dota.steam_is_busy(), "{busy}");
         }
         std::fs::write(dota.app_manifest().unwrap(), b"not what Steam writes").unwrap();
-        assert!(!dota.steam_is_busy(), "what cannot be read says nothing");
+        assert!(dota.steam_is_busy(), "malformed manifest");
     }
 
     #[test]

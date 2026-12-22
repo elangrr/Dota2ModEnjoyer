@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/b665c58145e12589153f36a7f04fbf36948c9ef14610263c1fbaae6336052175"><img src="https://img.shields.io/badge/VirusTotal-0%20of%2069%20scanners%20flag%20it-2ea44f?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 0 of 69 scanners flag it" height="40"></a><!-- /virustotal -->
+  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/c0bfa7c2ab4ae2f47e396cfaf7faad66cfdb5469f6cefe71bd539bd1531d9254"><img src="https://img.shields.io/badge/VirusTotal-2%20of%2070%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 2 of 70 scanners flag it" height="40"></a><!-- /virustotal -->
   &nbsp;
   <a href="#support-us"><img src="assets/buttons/donate.svg" alt="Support us" height="40"></a>
 </p>
@@ -24,6 +24,19 @@
 2. Close Dota 2 if it is open. The app finds the game by itself.
 3. Choose a hero and click what it should wear.
 4. Press **Play**. Your picks are put in the game and Dota starts.
+
+To prepare the game without starting it, open **My picks** and choose **Check and apply**.
+It checks and installs the current selection. The page also shows what you added, changed or
+removed since the last install.
+
+If Dota crashes or a mod looks wrong, open **Help → Check my setup**. The file check reads
+Dota’s archive index and item database, your mod package and your saved choices. **Rebuild
+mods** installs a fresh copy without starting Dota. Steam can check the rest of the game.
+
+Use **Test a loadout** to try normal Dota or leave out World, hero picks or shop guides.
+Your picks and presets stay saved. **Use Play in the app to put your picks back** before
+your next game. Starting from Steam alone keeps the test setup. Mark the result as **Worked**
+or **Crashed** when you return. **My picks → History** lets you recover earlier selections.
 
 The first time, Windows may say "Windows protected your PC", because the file is not signed with
 a paid certificate. Click **More info**, then **Run anyway**.
@@ -54,17 +67,22 @@ change it at the top of Settings.
 - Hero walk trails (36 curated Ethereal auras and hero fire or footprint trails, 26 of them
   customizable in 16 Prismatic Gem colors), emblems, and effects of past events such as teleports,
   Blink Dagger and High Five. Walk trails and emblems sit at the top of World, go on the heroes you
-  picked something for, and Settings can make that every hero.
+  picked something for, and share a list with event effects. Use **Applies to** at the top of
+  World to see the count and choose every hero, picked heroes, or a custom list.
 - Other trees, an event's look for the whole map, and Dota launch and app behavior options in
   Settings (DirectX 11 or Vulkan, `-map dota`, `-novid`, `-high`, `-console`, `-nojoy`, custom
   flags, low-end PC mode, startup page, minimize after Play, auto-mend, and folder or cache tools).
 
-Just type to search, for heroes, items, sets and World slots such as walk trails or emblems. **My
+In a small window, click **Rarity** to filter sets or the current color name to change a
+hero effect's color. Just type to search for heroes, items, sets and World slots. **My
 picks** lists everything you picked.
 There you can save your picks as a preset, and **Share** copies a short code that a friend
 pastes under **Use a code** to get the same look.
 
 ## Draft and builds
+
+In All Pick, use **Pick for us** or **Predict enemy** to switch sides. Builds shows the
+patch and match count above the items, and other items wrap onto more rows as needed.
 
 **Draft** says which heroes to pick in a match. Choose your rank and role, then put the heroes
 in as they are picked. The list shows the heroes of your role that win more often against the
@@ -126,6 +144,8 @@ app again.
 
 | Problem | What to do |
 |---|---|
+| The app cannot read my picks or presets | Press **Try again**. If the file is damaged, choose **Use the previous copy** when available. Recovery keeps a copy of the damaged file. |
+| Dota crashed with mods on | Close Dota and press **Play** in the app to check and rebuild damaged mod files. If it happens again, try **Back to normal Dota** and include the result in your report. |
 | A pick does not show | Unequip your own item in that slot in your Dota loadout. |
 | An item has a small "!" | Dota no longer has some of its files, or the item has a known game bug (such as the fog on Aghanim's Labyrinth), so a part of it may not show. |
 | Dota says Valve Anti-Cheat could not verify your machine | Close Dota, press **Back to normal Dota**, and look for a match again. |
@@ -170,6 +190,7 @@ link opens the full result for that file. A release that Microsoft's scanner fla
 
 | Version | The app | The command-line tool |
 |---|---|---|
+| 1.2.0 | [2 of 70 scanners flag it](https://www.virustotal.com/gui/file/c0bfa7c2ab4ae2f47e396cfaf7faad66cfdb5469f6cefe71bd539bd1531d9254) | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/a2660cc183ff1292bd4b6048b125e85ec13d40043f2723c6f8106e8656d91fc2) |
 | 1.0.0 | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/b665c58145e12589153f36a7f04fbf36948c9ef14610263c1fbaae6336052175) | [0 of 65 scanners flag it](https://www.virustotal.com/gui/file/07ab38234e1a0ce14ad4b6de2670ed866e0c330964b33dc07fa20bb3e4f15f25) |
 | 0.6.3 | [3 of 68 scanners flag it](https://www.virustotal.com/gui/file/8dedb148cb0fd3238a4882f7f0e5dfdedd6e7c951ea77e96b957b64f7b184a53) | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/14310c75e34df7d382fa1a8c44776e9d69bfd28a6b1087f936a4f46265a065c2) |
 | 0.6.2 | [2 of 67 scanners flag it](https://www.virustotal.com/gui/file/56a967de60cb272dfbbca6bda7c23e579479aa6a7933d97bed89210781488e92) | [1 of 68 scanners flag it](https://www.virustotal.com/gui/file/b30594a4e04745a59485cbc4e65eb14257212496fd7f0cc462d637bef4bd144d) |

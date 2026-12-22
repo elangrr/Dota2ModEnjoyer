@@ -23,6 +23,7 @@ static NEXT_ARCHIVE_ID: AtomicUsize = AtomicUsize::new(1);
 pub struct Archive {
     id: usize,
     dir_path: PathBuf,
+    source_modified: Option<std::time::SystemTime>,
     data: Vec<u8>,
     version: u32,
     header_len: usize,
@@ -32,6 +33,14 @@ pub struct Archive {
     other_md5_len: usize,
     entries: Vec<Entry>,
     index: Vec<(u32, u32)>,
+    model_dirs: std::sync::OnceLock<Vec<ModelDir>>,
+}
+
+pub(crate) type ModelRefs = std::sync::OnceLock<Vec<String>>;
+
+struct ModelDir {
+    first: usize,
+    refs: Vec<ModelRefs>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,7 +103,20 @@ impl Archive {
     }
 
     pub fn open(dir_path: &Path) -> Result<Archive> {
-        Archive::from_bytes(dir_path.to_path_buf(), fsutil::read(dir_path)?)
+        let modified = || std::fs::metadata(fsutil::long_path(dir_path).as_ref()).ok()?.modified().ok();
+        let before = modified();
+        let mut archive = Archive::from_bytes(dir_path.to_path_buf(), fsutil::read(dir_path)?)?;
+        if before != modified() {
+            return Err(Error::format("the archive", "the file changed while it was being read"));
+        }
+        archive.source_modified = before;
+        Ok(archive)
+    }
+
+    pub(crate) fn matches_source(&self, path: &Path) -> bool {
+        self.dir_path == path && self.source_modified.is_some()
+            && std::fs::metadata(fsutil::long_path(path).as_ref()).is_ok_and(|meta|
+                meta.len() == self.data.len() as u64 && meta.modified().ok() == self.source_modified)
     }
 
     pub fn from_bytes(dir_path: PathBuf, data: Vec<u8>) -> Result<Archive> {
@@ -142,6 +164,7 @@ impl Archive {
         Ok(Archive {
             id,
             dir_path,
+            source_modified: None,
             data,
             version,
             header_len,
@@ -151,6 +174,7 @@ impl Archive {
             other_md5_len,
             entries,
             index,
+            model_dirs: Default::default(),
         })
     }
 
@@ -168,6 +192,23 @@ impl Archive {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    pub(crate) fn models_in(&self, accepts: impl Fn(&[u8]) -> bool) -> impl Iterator<Item = (&Entry, &ModelRefs)> {
+        let dirs = self.model_dirs.get_or_init(|| {
+            let mut dirs = Vec::new();
+            let mut first = 0;
+            for group in self.entries.chunk_by(|a, b| a.ext.at == b.ext.at && a.dir.at == b.dir.at) {
+                if self.entry_parts(&group[0]).2.eq_ignore_ascii_case(b"vmdl_c") {
+                    dirs.push(ModelDir { first, refs: (0..group.len()).map(|_| ModelRefs::new()).collect() });
+                }
+                first += group.len();
+            }
+            dirs
+        });
+        dirs.iter()
+            .filter(move |dir| accepts(self.entry_parts(&self.entries[dir.first]).0))
+            .flat_map(|dir| self.entries[dir.first..].iter().zip(&dir.refs))
     }
 
     pub fn path_of(&self, entry: &Entry) -> String {
@@ -372,6 +413,83 @@ impl Archive {
 
     fn chunk_path(&self, index: u16) -> Result<PathBuf> {
         chunk_path_for(&self.dir_path, index)
+    }
+
+    pub fn verify_package(&self) -> Result<String> {
+        let bad = |reason| Error::format("the mod package", reason);
+        if !self.verify_checksums().is_some_and(|s| s.all_ok()) || !self.is_external_unsigned_package()
+            || self.entries.is_empty() || !self.archive_md5_len.is_multiple_of(28)
+            || self.header_len + self.tree_len + self.archive_md5_len + OTHER_MD5_LEN != self.data.len()
+        {
+            return Err(bad("the directory is damaged"));
+        }
+        let start = self.header_len + self.tree_len;
+        let mut records = self.data[start..start + self.archive_md5_len].as_chunks::<28>().0.iter();
+        let mut buffer = vec![0; MD5_CHUNK];
+        let mut entries = self.entries.as_slice();
+        let mut index = 0u16;
+        while !entries.is_empty() {
+            let count = entries.iter().take_while(|e| e.archive == index).count();
+            if count == 0 || index >= EMBEDDED {
+                return Err(bad("unexpected data file number"));
+            }
+            let (chunk, rest) = entries.split_at(count);
+            entries = rest;
+            let mut total = 0usize;
+            for entry in chunk {
+                if entry.preload_len != 0 || entry.offset as usize != total.next_multiple_of(DATA_ALIGN) {
+                    return Err(bad("unexpected file offset"));
+                }
+                total = entry.offset as usize + entry.length as usize;
+            }
+            let path = self.chunk_path(index)?;
+            let io = |e| Error::io("read", &path, e);
+            let mut file = File::open(fsutil::long_path(&path).as_ref()).map_err(io)?;
+            if file.metadata().map_err(io)?.len() != total as u64 {
+                return Err(bad("wrong data file length"));
+            }
+            let mut pending = chunk.iter().peekable();
+            let mut crc = crc32fast::Hasher::new();
+            for offset in (0..total).step_by(MD5_CHUNK) {
+                let len = MD5_CHUNK.min(total - offset);
+                let bytes = &mut buffer[..len];
+                let record = records.next().ok_or_else(|| bad("missing data checksum"))?;
+                file.read_exact(bytes).map_err(io)?;
+                if u32_at(record, 0) != u32::from(index) || u32_at(record, 4) as usize != offset
+                    || u32_at(record, 8) as usize != len || hash::md5(bytes) != record[12..]
+                {
+                    return Err(Error::format(path.display().to_string(), format!("damaged data at byte {offset}")));
+                }
+                while let Some(entry) = pending.peek() {
+                    let from = entry.offset as usize;
+                    let end = from + entry.length as usize;
+                    if from >= offset + len {
+                        break;
+                    }
+                    crc.update(&bytes[from.saturating_sub(offset)..(end - offset).min(len)]);
+                    if end > offset + len {
+                        break;
+                    }
+                    if crc.finalize() != entry.crc {
+                        return Err(bad("the contents of a file have changed"));
+                    }
+                    crc = crc32fast::Hasher::new();
+                    pending.next();
+                }
+            }
+            if pending.any(|e| e.length != 0 || e.crc != 0) {
+                return Err(bad("missing file data"));
+            }
+            index += 1;
+        }
+        if records.next().is_some() {
+            return Err(bad("unexpected data checksum"));
+        }
+        Ok(hash::hex_upper(&hash::md5(&self.data)))
+    }
+
+    pub fn is_external_unsigned_package(&self) -> bool {
+        self.version == 2 && self.embedded_len == 0 && u32_at(&self.data, 24) == 0
     }
 
     pub fn verify_checksums(&self) -> Option<Checksums> {
@@ -1256,6 +1374,7 @@ mod tests {
         assert_eq!(archive.version(), 2);
         assert_eq!(archive.embedded_len, 0);
         assert_eq!(archive.archive_md5_len, 2 * 28, "1 MB record plus the remainder");
+        archive.verify_package().unwrap();
         assert!(archive.verify_checksums().unwrap().all_ok());
         for entry in archive.entries() {
             assert!(!entry.is_embedded());

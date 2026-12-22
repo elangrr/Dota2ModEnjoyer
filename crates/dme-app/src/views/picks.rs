@@ -27,6 +27,8 @@ pub struct Answer {
     pub share: bool,
     pub share_preset: Option<usize>,
     pub take_code: bool,
+    pub apply: bool,
+    pub history: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +58,8 @@ struct PicksCache {
     catalog: CatalogStamp,
     presets_hash: u64,
     loadout_hash: u64,
+    applied_hash: u64,
+    delta: (usize, usize, usize),
     settled: Arc<SettledPresets>,
     preset_worn: Vec<bool>,
     groups: Vec<(Option<usize>, Vec<Pick>)>,
@@ -100,14 +104,30 @@ fn group_active_picks(catalog: &Catalog, loadout: &Loadout) -> Vec<(Option<usize
     groups
 }
 
-fn refresh_cache(existing: Option<Arc<PicksCache>>, catalog: &Catalog, presets: &[Preset], loadout: &Loadout) -> Arc<PicksCache> {
+fn changes_since(applied: &[Pick], current: &[Pick]) -> (usize, usize, usize) {
+    let key = |pick: &Pick| (pick.hero.as_deref().map(str::to_ascii_lowercase), pick.slot.to_ascii_lowercase());
+    let mut slots: std::collections::HashMap<_, _> = applied.iter().map(|p| (key(p), p)).collect();
+    let (mut added, mut changed) = (0, 0);
+    for p in current {
+        match slots.remove(&key(p)) {
+            None => added += 1,
+            Some(old) if (old.item.as_str(), old.style, old.effect) != (p.item.as_str(), p.style, p.effect) => changed += 1,
+            _ => {}
+        }
+    }
+    (added, changed, slots.len())
+}
+
+fn refresh_cache(existing: Option<Arc<PicksCache>>, catalog: &Catalog, presets: &[Preset], loadout: &Loadout, applied: &[Pick]) -> Arc<PicksCache> {
     let stamp = CatalogStamp::of(catalog);
     let presets_hash = hash_presets(presets);
     let loadout_hash = hash_picks(loadout.picks());
+    let applied_hash = hash_picks(applied);
     if let Some(cached) = &existing
         && cached.catalog == stamp
         && cached.presets_hash == presets_hash
         && cached.loadout_hash == loadout_hash
+        && cached.applied_hash == applied_hash
     {
         return Arc::clone(cached);
     }
@@ -126,10 +146,14 @@ fn refresh_cache(existing: Option<Arc<PicksCache>>, catalog: &Catalog, presets: 
         .map(|settled| !active.is_empty() && !settled.is_empty() && dme_core::loadout::same_picks(active, settled))
         .collect();
     let groups = group_active_picks(catalog, loadout);
-    Arc::new(PicksCache { catalog: stamp, presets_hash, loadout_hash, settled, preset_worn, groups })
+    Arc::new(PicksCache { catalog: stamp, presets_hash, loadout_hash, applied_hash, delta: changes_since(applied, active), settled, preset_worn, groups })
 }
 
-pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &mut Loadout, pictures: &mut Pictures, presets: &[Preset], name: &mut String) -> Answer {
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    ui: &mut Ui, catalog: &Catalog, loadout: &mut Loadout, pictures: &mut Pictures, presets: &[Preset],
+    name: &mut String, game: Option<&crate::worker::GameState>, can_apply: bool,
+) -> Answer {
     let mut answer = Answer::default();
     let mut clear_all = false;
     title_bar(ui, tr!(MyPicks), Some(tr!(PresetsNote)), None, |ui| {
@@ -138,6 +162,7 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &mut Loadout, pictures: &mu
         let share = ui.add_enabled(!loadout.is_empty(), egui::Button::new(tr!(Share)));
         answer.share = share.on_hover_text(tr!(ShareHint)).on_disabled_hover_text(tr!(PickFirst)).clicked();
         answer.take_code = ui.button(tr!(UseCode)).on_hover_text(tr!(UseCodeHint)).clicked();
+        answer.history = ui.button(tr!(RecentPicks)).clicked();
     });
     if clear_all {
         loadout.clear_all();
@@ -145,11 +170,31 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &mut Loadout, pictures: &mu
     }
 
     let existing = ui.data(|data| data.get_temp::<Arc<PicksCache>>(picks_cache_id()));
-    let cache = refresh_cache(existing.clone(), catalog, presets, loadout);
+    let cache = refresh_cache(existing.clone(), catalog, presets, loadout, game.map_or(&[], |g| g.applied.as_slice()));
     if existing.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, &cache)) {
         ui.data_mut(|data| data.insert_temp(picks_cache_id(), Arc::clone(&cache)));
     }
 
+    if let Some(game) = game {
+        let (added, changed, removed) = cache.delta;
+        let scope_changed = game.effects_for != *loadout.effects_for() && loadout.picks().iter().any(dme_core::apply::is_for_heroes);
+        if !loadout.is_empty() || removed > 0 {
+            ui.horizontal_wrapped(|ui| {
+                if !loadout.is_empty() {
+                    let button = ui.add_enabled(can_apply, egui::Button::new(tr!(ApplyOnly)));
+                    answer.apply = button.on_hover_text(tr!(ApplyOnlyHint)).clicked();
+                }
+                if added + changed + removed > 0 {
+                    ui.label(RichText::new(tr!(SelectionDiff, added, changed, removed)).color(theme::accent_text()).small());
+                } else if !scope_changed {
+                    ui.label(dim(tr!(PicksUnchanged)).small());
+                }
+                if scope_changed {
+                    ui.label(dim(tr!(ScopeDiff)).small());
+                }
+            });
+        }
+    }
     preset_bar(ui, presets, &cache.preset_worn, name, loadout, &mut answer);
 
     if loadout.is_empty() {
@@ -387,6 +432,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changes_count_slots_once_regardless_of_order_and_case() {
+        let a = [Pick::world("trail", "fire"), Pick::hero("axe", "head", "1"), Pick::world("trees", "winter")];
+        let mut b = [Pick::hero("AXE", "Head", "1"), Pick::world("trail", "fire"), Pick::world("ward", "4")];
+        b[1].style = 2;
+        assert_eq!(changes_since(&a, &b), (1, 1, 1));
+        assert_eq!(changes_since(&a, &a), (0, 0, 0));
+    }
+
+    #[test]
     fn the_picks_of_an_owner_are_counted_in_words() {
         assert_eq!(count(1), "1 pick");
         assert_eq!(count(4), "4 picks");
@@ -407,14 +461,14 @@ mod tests {
         let presets = [Preset { name: "Ranked".to_string(), picks: vec![Pick::hero("npc_dota_hero_axe", "weapon", "1"), Pick::world("courier", "9")] }];
         let mut loadout = Loadout::from_picks([Pick::hero("npc_dota_hero_lina", "weapon", "2"), Pick::world("courier", "9"), Pick::hero("npc_dota_hero_axe", "weapon", "1")]);
 
-        let first = refresh_cache(None, &catalog, &presets, &loadout);
-        let second = refresh_cache(Some(Arc::clone(&first)), &catalog, &presets, &loadout);
+        let first = refresh_cache(None, &catalog, &presets, &loadout, &[]);
+        let second = refresh_cache(Some(Arc::clone(&first)), &catalog, &presets, &loadout, &[]);
         assert!(Arc::ptr_eq(&first, &second), "unchanged state reuses the entire cache");
         assert_eq!(first.groups.iter().map(|(owner, _)| *owner).collect::<Vec<_>>(), [None, Some(0), Some(1)], "world first, then hero grid order");
         assert_eq!(first.preset_worn, [false]);
 
         loadout.clear(Some("npc_dota_hero_lina"), "weapon");
-        let third = refresh_cache(Some(Arc::clone(&first)), &catalog, &presets, &loadout);
+        let third = refresh_cache(Some(Arc::clone(&first)), &catalog, &presets, &loadout, &[]);
         assert!(!Arc::ptr_eq(&first, &third));
         assert!(Arc::ptr_eq(&first.settled, &third.settled), "loadout edit reuses settled presets");
         assert_eq!(third.preset_worn, [true]);

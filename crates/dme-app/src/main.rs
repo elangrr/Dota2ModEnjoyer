@@ -161,6 +161,10 @@ const TRY_ONE_COPY: &str = "DME_TRY_ONE_COPY";
 pub const TRYING_GLASS_FILE: &str = "trying-glass";
 
 fn main() -> std::process::ExitCode {
+    if matches!(std::env::args_os().nth(1).as_deref().and_then(|s| s.to_str()), Some("--help" | "-h" | "/?")) {
+        println!("Dota 2 Mod Enjoyer opens the desktop app. Run dme --help for command line options.");
+        return std::process::ExitCode::SUCCESS;
+    }
     let options = Options::read(std::env::args().skip(1));
     let data_dir = options.data_dir.clone().unwrap_or_else(dme_core::engine::default_data_dir);
     let picture_only = options.screenshot.is_some();

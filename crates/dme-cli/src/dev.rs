@@ -2268,6 +2268,12 @@ fn check_vpk(file: &Path) -> Result<()> {
             if !sums.all_ok() {
                 bail!("the checksums do not match what the spec says they cover");
             }
+            if archive.is_external_unsigned_package() {
+                archive.verify_package()?;
+                println!("  numbered files and entry CRCs:    match");
+            } else {
+                println!("  checked directory only");
+            }
         }
     }
     Ok(())

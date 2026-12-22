@@ -35,20 +35,17 @@ pub(crate) struct ShopBuildsInput {
 
 pub enum Job {
     Load { ui_language: &'static Language, game_language: String, generation: u64, force_fresh: bool },
+    Inspect {
+        selected: dme_core::loadout::Loadout,
+        reply: Sender<Option<(dme_core::engine::SetupCheck, bool)>>,
+    },
     Play {
         picks: Vec<Pick>,
         effects_for: EffectsFor,
         start: bool,
+        force: bool,
         launch: LaunchOptions,
-        shop_builds: Option<ShopBuilds>,
-    },
-    #[allow(dead_code, reason = "adopted by app-shell to move shop_builds generation off the UI thread")]
-    PlayWithShopInput {
-        picks: Vec<Pick>,
-        effects_for: EffectsFor,
-        start: bool,
-        launch: LaunchOptions,
-        shop_builds: Option<ShopBuilds>,
+        shop_builds: Option<Arc<ShopBuilds>>,
         shop_input: Option<ShopBuildsInput>,
     },
     Restore,
@@ -56,7 +53,7 @@ pub enum Job {
     Mend {
         picks: Vec<Pick>,
         effects_for: EffectsFor,
-        shop_builds: Option<ShopBuilds>,
+        shop_builds: Option<Arc<ShopBuilds>>,
     },
 }
 
@@ -77,6 +74,7 @@ pub enum Mend {
 }
 
 pub struct Loaded {
+    pub archive_stamp: FileStamp,
     pub catalog: Arc<Catalog>,
     pub archive: Arc<Archive>,
     pub build: String,
@@ -84,6 +82,7 @@ pub struct Loaded {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameState {
+    pub archive_stamp: FileStamp,
     pub running: bool,
     pub mods: ModState,
     pub applied: Vec<Pick>,
@@ -108,6 +107,7 @@ impl GameState {
 impl From<Status> for GameState {
     fn from(status: Status) -> GameState {
         GameState {
+            archive_stamp: None,
             undone: status.undone_by_an_update(),
             running: status.running,
             mods: status.state,
@@ -187,7 +187,7 @@ impl Worker {
     }
 }
 
-type FileStamp = Option<(u64, Option<SystemTime>)>;
+pub(crate) type FileStamp = Option<(u64, Option<SystemTime>)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StatusFilesStamp {
@@ -246,7 +246,8 @@ fn tell_state(
 ) -> bool {
     let stamp = status_files_stamp(engine);
     if let Ok(Ok(status)) = catch_unwind(AssertUnwindSafe(|| engine.status())) {
-        let state: GameState = status.into();
+        let mut state: GameState = status.into();
+        state.archive_stamp = stamp.game_archive;
         *last_stamp = Some(stamp);
         if last_state.as_ref() != Some(&state) {
             *last_state = Some(state.clone());
@@ -279,7 +280,8 @@ fn run(
         let status_task = scope.spawn(|| {
             let stamp = status_files_stamp(engine);
             let status = catch_unwind(AssertUnwindSafe(|| engine.status())).ok()?.ok()?;
-            let state: GameState = status.into();
+            let mut state: GameState = status.into();
+            state.archive_stamp = stamp.game_archive;
             let _ = replies.send(Reply::Game(state.clone()));
             ctx.request_repaint();
             Some((stamp, state))
@@ -289,7 +291,7 @@ fn run(
                 if !is_stale_load(latest_load_gen, has_load_gen, generation) {
                     let outcome = guarded(engine, "reading the game's files", || load(engine, ui_language, &game_language, &loaded_archive, force_fresh));
                     if let Ok(loaded) = &outcome {
-                        cache_loaded_archive(engine, loaded, &mut loaded_archive);
+                        cache_loaded_archive(loaded, &mut loaded_archive);
                     }
                     let _ = replies.send(Reply::Loaded(generation, outcome));
                     ctx.request_repaint();
@@ -321,22 +323,25 @@ fn run(
                 }
                 let outcome = guarded(engine, "reading the game's files", || load(engine, ui_language, &game_language, &loaded_archive, force_fresh));
                 if let Ok(loaded) = &outcome {
-                    cache_loaded_archive(engine, loaded, &mut loaded_archive);
+                    cache_loaded_archive(loaded, &mut loaded_archive);
                 }
                 let _ = replies.send(Reply::Loaded(generation, outcome));
             }
-            Ok(Job::Play { picks, effects_for, start, launch, shop_builds }) => {
-                let archive = cached_archive(engine, &loaded_archive);
-                let played = guarded(engine, "putting the picks in the game", || play(engine, &picks, &effects_for, start, &launch, shop_builds.as_ref(), archive));
-                let _ = replies.send(Reply::Played(played));
-                tell_state(engine, replies, &mut last_state, &mut last_stamp);
+            Ok(Job::Inspect { selected, reply }) => {
+                let checked = catch_unwind(AssertUnwindSafe(|| {
+                    let check = engine.check_setup(&selected);
+                    let presets = crate::presets::Presets::load(&engine.data_dir.join(crate::app::PRESETS_FILE)).is_ok();
+                    (check, presets)
+                }));
+                let _ = reply.send(checked.ok());
             }
-            Ok(Job::PlayWithShopInput { picks, effects_for, start, launch, shop_builds, shop_input }) => {
+            Ok(Job::Play { picks, effects_for, start, force, launch, shop_builds, shop_input }) => {
                 let archive = cached_archive(engine, &loaded_archive);
                 let played = guarded(engine, "putting the picks in the game", || {
                     let mut generated = None;
-                    let shop = resolve_shop_builds(shop_builds.as_ref(), shop_input.as_ref(), &mut generated);
-                    play(engine, &picks, &effects_for, start, &launch, shop, archive)
+                    let shop = resolve_shop_builds(shop_builds.as_deref(), shop_input.as_ref(), &mut generated);
+                    let options = ApplyOptions { effects_for, archive, shop_builds: shop };
+                    play(engine, &picks, start, &launch, &options, force)
                 });
                 let _ = replies.send(Reply::Played(played));
                 tell_state(engine, replies, &mut last_state, &mut last_stamp);
@@ -354,7 +359,7 @@ fn run(
             Ok(Job::Mend { picks, effects_for, shop_builds }) => {
                 let doing = "putting the picks back in after a Dota update";
                 let archive = cached_archive(engine, &loaded_archive);
-                let options = ApplyOptions { effects_for, archive, shop_builds: shop_builds.as_ref() };
+                let options = ApplyOptions { effects_for, archive, shop_builds: shop_builds.as_deref() };
                 let mended = guarded(engine, doing, || engine.mend_with(&picks, &options)).map(|mended| match mended {
                     Mended::Back(_) => Mend::Back,
                     Mended::Later => Mend::Later,
@@ -393,10 +398,9 @@ fn guarded<T>(engine: &Engine, doing: &str, work: impl FnOnce() -> dme_core::Res
     }
 }
 
-fn cache_loaded_archive(engine: &Engine, loaded: &Loaded, slot: &mut Option<CachedArchive>) {
+fn cache_loaded_archive(loaded: &Loaded, slot: &mut Option<CachedArchive>) {
     if !loaded.build.is_empty() {
-        let stamp = file_stamp(&engine.dota.game_archive());
-        *slot = Some((loaded.build.clone(), stamp, Arc::clone(&loaded.archive)));
+        *slot = Some((loaded.build.clone(), loaded.archive_stamp, Arc::clone(&loaded.archive)));
     }
 }
 
@@ -422,7 +426,7 @@ fn load(
         _ => Arc::new(Archive::open(&archive_path)?),
     };
     let catalog = Arc::new(Catalog::load_cached(&engine.dota, &archive, game_language, &CatalogWords(ui_language), &engine.data_dir)?);
-    Ok(Loaded { catalog, archive, build })
+    Ok(Loaded { catalog, archive, build, archive_stamp: current_stamp })
 }
 
 fn cached_archive<'a>(engine: &Engine, cache: &'a Option<CachedArchive>) -> Option<&'a Archive> {
@@ -444,16 +448,13 @@ fn resolve_shop_builds<'a>(ready: Option<&'a ShopBuilds>, input: Option<&ShopBui
 }
 
 fn play(
-    engine: &Engine,
-    picks: &[Pick],
-    effects_for: &EffectsFor,
-    start: bool,
-    launch: &LaunchOptions,
-    shop_builds: Option<&ShopBuilds>,
-    archive: Option<&Archive>,
+    engine: &Engine, picks: &[Pick], start: bool, launch: &LaunchOptions, options: &ApplyOptions<'_>, force: bool,
 ) -> dme_core::Result<Played> {
-    let options = ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds };
-    let ready = engine.make_ready_with(picks, &options)?;
+    let ready = if force && (!picks.is_empty() || options.shop_builds.is_some()) {
+        Ready::Applied(engine.apply_with(picks, options)?)
+    } else {
+        engine.make_ready_with(picks, options)?
+    };
     let started = start && !process::is_dota_running();
     if started {
         launch::start_dota_with(launch)?;
@@ -567,6 +568,12 @@ mod tests {
         assert!(rx.try_recv().is_err());
         let stamp_before = status_files_stamp(&engine);
         assert_eq!(last_stamp.as_ref(), Some(&stamp_before));
+
+        std::fs::write(engine.dota.game_archive(), b"changed directory").unwrap();
+        assert!(tell_state(&engine, &tx, &mut last_state, &mut last_stamp));
+        let Reply::Game(hotfix) = rx.try_recv().unwrap() else { panic!("expected hotfix") };
+        assert_eq!(hotfix.build, first.build);
+        assert_ne!(hotfix.archive_stamp, first.archive_stamp);
 
         std::fs::write(engine.dota.steam_inf(), "ClientVersion=7036\nVersionDate=Dec 2 2026\n").unwrap();
         assert_ne!(status_files_stamp(&engine), stamp_before);

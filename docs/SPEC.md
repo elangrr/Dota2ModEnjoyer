@@ -835,6 +835,11 @@ hero's slots for ability effects (3.14), for the effect an event had for somethi
 emblem or a walk trail (3.19), for other trees (3.17), for another look of the map (3.20) and for
 a persona (3.22). A pick for an item can also name an effect to put on the item (3.15).
 
+If the selection consists only of trees, a map shader or shop guides in any combination,
+package only their files. Trees and guides require no item database. A shader needs a read
+to resolve its material. Keep slot validation, duplicate detection, ordered change reporting
+and the normal verification and installation steps. For picks that edit items, follow these steps.
+
 1. Read `scripts/items/items_game.txt` from the game archive.
 2. For each pick, find the slot's default item (section 2.6). Stop if the slot has none, if the
    item does not fit the slot, if the item has no such style, or if a slot is picked twice.
@@ -861,6 +866,12 @@ a persona (3.22). A pick for an item can also name an effect to put on the item 
    or another look for the map where they are picked (3.17, 3.20), and a copy of any file that the
    picks name and that is one folder away from where it is named (2.13), under the name it is asked
    for by.
+
+The game archive groups model entries by directory on first use. Each successful dependency
+read retains the referenced model paths for later preparations using that archive. Each run
+still checks these paths against its own targets and reads matching stock models. Replacing
+the archive discards the index and cached references. Shop guides are shared with the worker
+and borrowed when packing.
 
 Two heroes cannot both have a pick for a slot whose default item they share (2.6), because the one
 item can show one thing. Such picks are refused with a sentence that names both heroes.
@@ -1021,12 +1032,11 @@ Before the first edit, copies of both original files are saved under
 
 ### 3.7 Restore
 
-1. Remove our lines from `gameinfo_branchspecific.gi` and check the SHA-1 against Valve's line.
-   If our markers are damaged, or if `dota.signatures` itself was truncated or lost its `DIGEST`
-   line, fall back to the saved backup for the exact current game build (`backup\<game build>\`):
-   each backed-up file is checked against Valve's `dota.signatures` line (SHA-1 and CRC) before
-   being restored, and a wrong-build or unverified backup is refused so another program's edits
-   are never overwritten blindly.
+1. Remove our marked lines from `gameinfo_branchspecific.gi`. Preserve other edits and tell
+   the player if the result differs from Valve's original. If the markers cannot be read,
+   save the damaged file separately and restore the same build's backup only after checking
+   its SHA-1 and CRC against Valve's entry. If only the signature file is damaged, keep the
+   edits outside the markers when recovering with that backup.
 2. Cut `dota.signatures` back to the end of the `DIGEST` line (or restore the verified backup).
 3. Delete `game\mod_enjoyer` (including any in-game shop builds in `game\mod_enjoyer\itembuilds\`).
 
@@ -1046,10 +1056,15 @@ The tool decides what state the game is in from the files alone:
 
 ### 3.9 Safety rules
 
-- Refuse to write while `dota2.exe` is running or while Steam is busy with Dota's files
-  (`StateFlags` other than `4` in `appmanifest_570.acf`). Both are checked before work starts and
-  again right before the first write, and also before restoring.
-- Work everything out in memory and check it before the first write.
+- Allow only one writer per Dota installation. Stop if Dota is running, its process list
+  cannot be checked, or Steam's manifest cannot confirm that the game is ready. A standalone
+  copy outside Steam may have no manifest.
+- Prepare the new package and its loose shop guides together under `game\mod_enjoyer.dme-work`.
+  Check the directory, every data block and entry, and the guide contents. Check Dota, Steam,
+  the build, the archive stamp and both configuration files again before switching folders.
+- Keep the previous folder until the settings and state are written. If the switch fails,
+  roll back when safe. If the app stops mid-switch, the next operation that writes checks
+  the generation in `state.json` to decide which folder to keep.
 - Never write a game file in place: write a temporary file next to it, then rename. The
   temporary file's name has the number of the process that writes it
   (`dota.signatures.1234.dme-tmp`), so that two programs writing one file at once never
@@ -1238,16 +1253,17 @@ Two files keep apart what the player wants and what is in the game.
 - `state.json` is written when a package is. It holds the picks in the package, the game build it
   was made from, the number of the rewrite rules it was made by, which heroes got the effects
   of events, the tag of any in-game shop builds (`shop_builds_tag`, 6.6), and the byte length and
-  modification timestamp in Unix seconds of Valve's `pak01_dir.vpk` (`pak01_dir_len`,
+  modification timestamp in Unix nanoseconds of Valve's `pak01_dir.vpk` (`pak01_dir_len`,
   `pak01_dir_mtime`) when the package was built. Comparing `pak01_dir_len` and `pak01_dir_mtime`
   invalidates `package_is_current` even on same-build Valve hotfixes that update `items_game.txt`
   without bumping `ClientVersion` or resetting `gameinfo_branchspecific.gi`. The app's background
   worker (`worker.rs`) also stamps all numbered `pak01_*.vpk` chunks under `game\mod_enjoyer` so
-  multi-chunk changes are always noticed. The rewrite-rules number goes up whenever sections 3.3,
-  3.4, 3.14 to 3.26 or 6.6 change what is written for the same picks; it is 25 now. The file is
-  deleted before the first of the game's files is written and written again after the last, so
-  that a write that fails on the way leaves no picks that pass for the ones in the game, and the
-  next Play writes them all. Going back to normal Dota deletes it too.
+  changes to the package can be noticed. The rewrite-rules number goes up whenever sections 3.3,
+  3.4, 3.14 to 3.26 or 6.6 change what is written for the same picks. It is 26 now.
+  The last write records the installation generation and the verified package fingerprint.
+  Play checks the contents and compares that fingerprint before reusing the package.
+  The first Play after upgrading from a version without a fingerprint rebuilds it.
+  Going back to normal Dota deletes the state file.
 
 A pick in `picks.json` is a slot, an item and, where they are not the plain ones, a style and
 an effect:
@@ -1277,6 +1293,9 @@ a style that is gone or not supported by a non-colorable trail or special effect
 item's first (`0`), and an effect that is gone, or that the slot cannot take, is left out.
 
 If there is no `picks.json`, the picks in `state.json` count as the player's.
+A damaged picks or presets file stops normal startup. The player can retry, use a readable
+`.previous.json` copy if available, or start fresh. Recovery saves the damaged bytes separately
+before replacing the file. A normal save keeps the previous readable copy.
 
 Going back to normal Dota restores the game's files (3.7) and puts the picks away. Picks that
 are put away are kept and nothing more: nothing is picked, in the game or in the app, and Play
@@ -1285,13 +1304,37 @@ back my picks") or with `dme play` on the command line. A new pick made while pi
 starts over instead: the ones put away are dropped, which the app lets the player undo. Without
 picks there is nothing to put away.
 
-Play makes the game show the picks in use, writing only if it has to, and then starts the game:
+My picks compares the current selection with the last applied slots. A change of color, style,
+effect or item in one slot counts once. The list of heroes receiving World effects is reported
+separately. Check and apply uses the same preparation and checks as Play with launch disabled.
+The World page uses the same recipient list as Settings and shows the number of heroes reached.
+
+Help opens Check my setup. The file worker verifies the base archive directory checksums and
+the item database CRC. Steam handles full game verification. The worker also checks the active
+package against its saved fingerprint, compares each installed shop guide with its packaged
+bytes, compares picks on disk with the selection and reads presets. A valid installation can
+differ from the current picks. The report preview includes the build, check results, guide
+state, effects scope and item IDs with styles and effects. Copying it is optional. The check
+does not write game files. Rebuild mods forces a fresh install without launching the game.
+
+Test a loadout passes a temporary selection to Play. Normal Dota omits all mods and guides.
+The other modes omit one group at a time. Without hero picks, World effects restricted to
+heroes with picks keep their original recipients. A test never edits the saved selection,
+presets or guide switch. The test setup stays in the game until the next install or restore.
+
+The app keeps up to eight previous nonempty selections, the last nonempty regular install and
+eight recent tests in recent.json in its data folder. Only the player marks tests Worked or
+Crashed. History can restore the latest nonempty test marked Worked, the last full install or
+a previous selection. It checks picks against the current catalog and offers Undo. Restoring
+a selection leaves game files and the guide switch alone. Unreadable history is left in place.
+
+Play makes the game show the picks in use, writing only if it has to, and then starts the game.
 
 | The game is | Play does |
 |---|---|
 | Nothing to show, state Off | Nothing |
 | Nothing to show, anything of ours in the game | Restore (3.7) |
-| State On, with these picks and these heroes for the effects of events, made from this game build by these rules | Nothing |
+| State On, same picks, effects, guides, game files and rules, with verified package contents | Reuse the package |
 | Anything else: other picks, a Dota update, older rules, a state that needs repair | Build the package (3.2) and enable it (3.6) |
 
 A Dota update shows as a new game build in `steam.inf`, or as `dota.signatures` put back to
@@ -1503,7 +1546,7 @@ For testing, the app can work itself and take a picture of its own window, which
 meanwhile. Nobody's screen is captured.
 
 ```
-Dota2ModEnjoyer.exe --screenshot out.png [--size 1180x760] [--open hero:axe:weapon | world:courier | picks | draft | builds:axe | help | settings | support | share]
+Dota2ModEnjoyer.exe --screenshot out.png [--size 1180x760] [--open hero:axe:weapon | world:courier | picks | draft | builds:axe | help | setup | history | settings | support | share]
                     [--click X,Y] [--right-click X,Y] [--rest X,Y] [--type TEXT] [--scroll X,Y,DOWN] [--wait SECONDS] ...
                     [--dota FOLDER] [--data-dir FOLDER] [--no-start] [--ignore-running] [--no-glass]
                     [--update-from MANIFEST] [--pretend-version VERSION] [--no-restart]

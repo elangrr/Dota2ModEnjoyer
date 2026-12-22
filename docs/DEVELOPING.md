@@ -34,6 +34,20 @@ holds them to a readable contrast.
 
 ## The code
 
+For package regressions, use a disposable installation and a separate data folder. Compare
+trees alone, a shader alone, both together, then a hero with trees. The first three should
+omit the item database. Compare the individual material bytes and run `dme dev check-vpk`
+against each generated directory. Test **My picks → Check and apply** on that copy with
+launch disabled. At 760 × 560, check the rarity and hero color menus as well as the first
+row of sets. At 1280 × 820, check the inline filters and swatches.
+
+On the disposable copy, use `--dota <copy> --data-dir <scratch> --no-start --no-glass
+--no-restart --screenshot out.png --size 760x560 --open setup`. Alter a byte of a generated
+mod chunk and check that File check reports damage before Rebuild mods restores it. Test
+normal Dota, then a selection without World. Compare selected and applied items with
+`dme status` using the same folders. The picks and preset files should be unchanged.
+Reopen with `--open history` to check that previous selections survive a restart.
+
 The code is three crates: `dme-core` (everything that reads and writes files), `dme-cli` (`dme`)
 and `dme-app` (the window, made with `egui`).
 
@@ -42,7 +56,8 @@ check the format descriptions in the spec against a real install and only read. 
 are for releases of the app (see below) and have nothing to do with the game:
 
 ```
-dme dev check-vpk               recompute the checksums in the game's archive
+dme dev check-vpk               check the game's archive directory
+dme dev check-vpk <path>        for a generated pak01_dir.vpk, also check numbered data files and entry CRCs
 dme dev check-signatures        recompute the hash of every file dota.signatures declares
 dme dev try-all                 build every item, style, set, effect, gem and emblem, in memory; fails if a pick does
 dme dev copied-keys             which keys a default item takes from a picked item; run after a Dota update

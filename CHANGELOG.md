@@ -2,6 +2,28 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 1.2.0
+
+- Check my setup shows separate results for Dota files, the mod package and your saved choices.
+- Rebuild mods recreates the package without launching Dota.
+- Test a loadout starts Dota with a group of mods left out or with no mods at all.
+- Mark a test as working or crashed and return to recent picks in History.
+- Preview a setup report before copying it. Nothing is sent automatically.
+- Trees and map shaders alone now install without copying the entire item database.
+- Editing hero picks reuses model lookups, and Play shares the prepared shop guides.
+- World shows who gets your effects and lets you change that list beside your selection.
+- Hero sets have more room, and My picks shows what changed since the last install.
+- Check and apply in My picks installs your selection without starting Dota.
+- Draft labels both sides clearly and Builds wraps other items to fit the window.
+- The command line shows selected picks separately from the last ones installed.
+- Asking the desktop app for help on the command line no longer opens a window or loads your settings.
+- Play checks the actual mod files and rebuilds damaged or missing files before starting Dota.
+- A failed install keeps your previous mod package and shop guides together.
+- The app waits if it cannot tell whether Steam is updating Dota.
+- You can recover damaged picks and presets from the previous copy.
+- Back to normal Dota keeps edits outside the app's marked lines.
+- Hero pictures and item lists refresh after a Dota update even when the build number stays the same.
+
 ## 1.0.0
 
 - Added 36 Walk Trails at the top of World beside Emblems (26 Ethereal auras like Ethereal Flame and Trail of Burning Doom plus 10 hero fire and footprint trails) that stack with Emblems and Special Effects in Demo and online matches.

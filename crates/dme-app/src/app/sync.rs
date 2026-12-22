@@ -43,7 +43,9 @@ impl App {
                     if archive_changed {
                         self.pictures.use_archive(loaded.archive);
                     }
+                    self.archive_stamp = loaded.archive_stamp;
                     (self.read_at, self.reading_again) = (Some(loaded.build), false);
+                    self.read_again.1 = 0;
                     self.take_catalog(loaded.catalog);
                     self.prewarm_hero_portraits();
                     if rebuilt && self.banner.is_none() {
@@ -65,6 +67,13 @@ impl App {
                     self.mend_after_an_update();
                 }
                 Reply::Game(game) => {
+                    if self.game.is_none() && self.history.last_applied.is_none() && self.history.tests.is_empty()
+                        && game.mods == dme_core::engine::ModState::On && game.package_is_current && !game.applied.is_empty()
+                    {
+                        let mut previous = dme_core::loadout::Loadout::from_picks(game.applied.iter().cloned());
+                        previous.set_effects_for(game.effects_for.clone());
+                        self.history.last_applied = Some(previous);
+                    }
                     if game.running || game.steam_busy {
                         self.starting_until = None;
                     }
@@ -91,6 +100,7 @@ impl App {
                 }
                 Reply::Played(Ok(played)) => {
                     self.busy = None;
+                    self.history.success(&self.data_dir);
                     if played.started {
                         self.starting_until = Some(now + STARTING_SECONDS);
                         if self.settings.minimize_on_play && self.options.screenshot.is_none() {
@@ -134,10 +144,12 @@ impl App {
                 }
                 Reply::Played(Err(failure)) | Reply::Restored(Err(failure)) => {
                     self.busy = None;
+                    self.history.cancel();
                     self.banner = Some(Banner::failure(failure));
                 }
                 Reply::Stopped { failure, spawn_failed } => {
                     self.busy = None;
+                    self.history.cancel();
                     self.pending_load = false;
                     self.cache_rebuild_gen = None;
                     self.reading_again = false;
@@ -199,7 +211,7 @@ impl App {
                 Ok(generated) => {
                     let key = *key;
                     if self.shop_builds_attempted == Some(key) {
-                        self.shop_builds_cache = (!generated.files.is_empty()).then_some((key, generated));
+                        self.shop_builds_cache = (!generated.files.is_empty()).then_some((key, Arc::new(generated)));
                     }
                     self.shop_builds_coming = None;
                     shop_builds_settled = true;
@@ -272,7 +284,7 @@ impl App {
         }
     }
 
-    pub(super) fn current_shop_builds(&self) -> Option<ShopBuilds> {
+    pub(super) fn current_shop_builds(&self) -> Option<&Arc<ShopBuilds>> {
         active_shop_builds(
             self.settings.shop_builds,
             self.shop_builds_cache.as_ref(),
@@ -280,7 +292,6 @@ impl App {
             self.settings.draft_rank,
             self.settings.draft_role,
         )
-        .cloned()
     }
 
     pub(super) fn shop_builds_loading(&self) -> bool {
@@ -398,7 +409,7 @@ impl App {
             return;
         }
         let (tries, catalog_is_new, given_up) = self.mend_tries(game);
-        let shop_builds = self.current_shop_builds();
+        let shop_builds = self.current_shop_builds().cloned();
         let has_mods = !self.loadout.is_empty() || shop_builds.is_some();
         match after_an_update(has_mods, catalog_is_new, given_up, tries) {
             AfterAnUpdate::Wait => {}
@@ -419,7 +430,8 @@ impl App {
 
     pub(super) fn mend_tries(&self, game: &GameState) -> (u32, bool, bool) {
         let tries = if self.mends.0 == game.build { self.mends.1 } else { 0 };
-        let catalog_is_new = self.catalog.is_some() && !self.reading_again && self.read_at.as_deref() == Some(game.build.as_str());
+        let catalog_is_new = self.catalog.is_some() && !self.reading_again && self.archive_stamp == game.archive_stamp
+            && self.read_at.as_deref() == Some(game.build.as_str());
         let read_again = self.read_again.0 == game.build && self.read_again.1 >= MOST_READS_AGAIN;
         let given_up = !self.reading_again && (self.load_failure.is_some() || read_again) && !catalog_is_new;
         (tries, catalog_is_new, given_up)
@@ -428,7 +440,8 @@ impl App {
     fn read_again_after_an_update(&mut self) {
         let (Some(game), Some(read_at)) = (&self.game, &self.read_at) else { return };
         let tries = if self.read_again.0 == game.build { self.read_again.1 } else { 0 };
-        if self.reading_again || !reads_again(read_at, &game.build, game.steam_busy, tries) {
+        let different_stamp = self.archive_stamp != game.archive_stamp;
+        if self.reading_again || !reads_again(read_at, &game.build, different_stamp, game.steam_busy, tries) {
             return;
         }
         (self.reading_again, self.read_again) = (true, (game.build.clone(), tries + 1));
@@ -438,11 +451,11 @@ impl App {
 
 pub(super) fn active_shop_builds<'a>(
     enabled: bool,
-    cache: Option<&'a (ShopBuildsKey, ShopBuilds)>,
+    cache: Option<&'a (ShopBuildsKey, Arc<ShopBuilds>)>,
     builds: Option<&Builds>,
     rank: Rank,
     role: Option<Role>,
-) -> Option<&'a ShopBuilds> {
+) -> Option<&'a Arc<ShopBuilds>> {
     if !enabled {
         return None;
     }
@@ -468,8 +481,8 @@ fn after_an_update(picks: bool, catalog_is_new: bool, given_up: bool, tries: u32
     }
 }
 
-fn reads_again(read_at: &str, build: &str, steam_busy: bool, tries: u32) -> bool {
-    read_at != build && !steam_busy && tries < MOST_READS_AGAIN
+fn reads_again(read_at: &str, build: &str, different_stamp: bool, steam_busy: bool, tries: u32) -> bool {
+    (different_stamp || read_at != build) && !steam_busy && tries < MOST_READS_AGAIN
 }
 
 #[cfg(test)]
@@ -489,10 +502,11 @@ mod tests {
 
     #[test]
     fn the_games_files_are_read_again_once_a_dota_update_is_in() {
-        assert!(!reads_again("6983", "6983", false, 0), "the same build: what was read is what is there");
-        assert!(reads_again("6983", "6986", false, 0), "Dota was updated while the app was open");
-        assert!(!reads_again("6983", "6986", true, 0), "not while Steam is still putting the update in place");
-        assert!(reads_again("6983", "6986", false, MOST_READS_AGAIN - 1) && !reads_again("6983", "6986", false, MOST_READS_AGAIN));
-        assert!(reads_again("", "6986", false, 0), "a build that could not be told when they were read");
+        assert!(!reads_again("6983", "6983", false, false, 0), "the same build: what was read is what is there");
+        assert!(reads_again("6983", "6983", true, false, 0), "same-build archive replacement");
+        assert!(reads_again("6983", "6986", false, false, 0), "Dota was updated while the app was open");
+        assert!(!reads_again("6983", "6986", false, true, 0), "not while Steam is still putting the update in place");
+        assert!(reads_again("6983", "6986", false, false, MOST_READS_AGAIN - 1) && !reads_again("6983", "6986", false, false, MOST_READS_AGAIN));
+        assert!(reads_again("", "6986", false, false, 0), "a build that could not be told when they were read");
     }
 }

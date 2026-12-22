@@ -1,6 +1,6 @@
 #[cfg(windows)]
 pub fn is_dota_running() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
@@ -8,7 +8,7 @@ pub fn is_dota_running() -> bool {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-            return false;
+            return true;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -29,8 +29,9 @@ pub fn is_dota_running() -> bool {
             }
             more = Process32NextW(snapshot, &mut entry) != 0;
         }
+        let busy = found || GetLastError() != ERROR_NO_MORE_FILES;
         CloseHandle(snapshot);
-        found
+        busy
     }
 }
 

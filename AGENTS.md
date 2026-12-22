@@ -69,14 +69,14 @@ whether a request is one of the above, ask the person before writing code.
 | `apply/{mod,placement,persona,rewrite,tests}.rs` | Picks to an edited item database, covering default item rewrites, model placement, persona handling (SPEC 3.2 to 3.4, 3.14, 3.15, 3.21, 3.22), and its checks |
 | `effects.rs`, `trees.rs`, `map_effect.rs` | Event effects and emblems, other trees, another look for the map |
 | `sounds.rs`, `sounds/tests.rs`, `bodies.rs`, `bodies/tests.rs` | The picked items' sounds in the place of the heroes' own, and the bodies they give heroes where the heroes' own are (SPEC 3.25, 3.26) |
-| `engine/{mod,tests}.rs`, `fsutil.rs`, `error.rs` | Play, back to normal, backups, which state the game is in, safe Windows file writes and errors |
+| `engine/{mod,install,tests}.rs`, `fsutil.rs`, `error.rs` | Play, Check and apply, standalone World materials, package checks, installation and rollback, restore, save recovery and file errors |
 | `gameinfo.rs`, `signatures.rs` | The two game files that are edited |
 | `dota.rs`, `process.rs`, `launch.rs` | Finding Dota, whether it runs, starting it through Steam |
 | `update.rs` | The app updating itself, covering the manifest, checks, and putting the new file in place (SPEC 4) |
 | `draft.rs` | The draft helper, reading its file of numbers and finding which heroes to pick against and beside which (SPEC 5) |
 | `builds/{mod,texts,tests}.rs`, `shop_builds.rs` | The build helper, reading its file of builds, what the game's own files call the items, skills and talents in them, and generating in-game shop guides (SPEC 6) |
 | `crates/dme-app/src/` | The window, made with `egui`/`eframe` |
-| `app/{mod,chrome,sync,actions,sheets}.rs`, `views/` | The app's state, side bar, bottom bar, worker sync, actions and messages; sheets that open in front of the window (notice, tour, what is new, help, settings, support); and the pages for the hero grid and search, slots and tiles, all picks and presets, rarity chips, settings, shared widgets, and the drawings beside the pages' names |
+| `app/{mod,chrome,sync,actions,sheets,setup,history}.rs`, `views/` | Setup checks, test loadouts, recent picks, app state, side bar, bottom bar, worker sync, actions and messages; sheets that open in front of the window (notice, tour, what is new, help, settings, support); and the pages for the hero grid and search, slots and tiles, all picks and presets, rarity chips, settings, shared widgets, and the drawings beside the pages' names |
 | `worker.rs` | The one thread that reads and writes game files |
 | `lang/{mod,en,ru,words}.rs` | The window's languages and plain-word translations for errors and catalogue labels (SPEC 3.28) |
 | `http.rs`, `update.rs`, `changelog.rs` | Fetching with WinHTTP, asking for updates on background threads with download progress and restart, and what is new in each version from `CHANGELOG.md` |

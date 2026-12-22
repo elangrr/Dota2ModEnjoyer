@@ -14,20 +14,19 @@ pub struct Preset {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Presets {
-    #[serde(default)]
     presets: Vec<Preset>,
 }
 
 impl Presets {
-    pub fn load(path: &Path) -> Presets {
-        std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    pub fn load(path: &Path) -> dme_core::Result<Presets> {
+        Ok(fsutil::read_saved(path)?.unwrap_or_default())
     }
 
     pub fn save(&self, path: &Path) -> dme_core::Result<()> {
         if let Some(folder) = path.parent() {
             fsutil::create_dir_all(folder)?;
         }
-        fsutil::write_atomic(path, &serde_json::to_vec_pretty(self).expect("presets are plain data"))
+        fsutil::save_with_backup(path, self)
     }
 
     pub fn all(&self) -> &[Preset] {
@@ -65,7 +64,7 @@ mod tests {
     fn presets_are_kept_under_their_names_and_between_runs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deeper").join("presets.json");
-        assert_eq!(Presets::load(&path), Presets::default());
+        assert_eq!(Presets::load(&path).unwrap(), Presets::default());
 
         let ranked = [Pick::hero("npc_dota_hero_axe", "weapon", "5675"), Pick::world("courier", "10096")];
         let mut presets = Presets::default();
@@ -82,10 +81,13 @@ mod tests {
         assert_eq!(presets.get(0).unwrap().picks, ranked[1..]);
 
         presets.save(&path).unwrap();
-        assert_eq!(Presets::load(&path), presets);
+        assert_eq!(Presets::load(&path).unwrap(), presets);
         assert_eq!(presets.forget(0).map(|preset| preset.name), Some("ranked LOOK".to_string()));
         assert_eq!(presets.forget(5), None);
         std::fs::write(&path, b"not json").unwrap();
-        assert_eq!(Presets::load(&path), Presets::default());
+        assert!(Presets::load(&path).is_err());
+        assert!(presets.save(&path).is_err());
+        fsutil::recover_saved::<Presets>(&path, true).unwrap();
+        assert_eq!(Presets::load(&path).unwrap().all().len(), 2);
     }
 }

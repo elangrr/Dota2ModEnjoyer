@@ -170,6 +170,7 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
         return answer;
     };
 
+    ui.label(dim(tr!(BuildSample, patch = builds.patch, count = with_spaces(build.matches))).small());
     let own = texts.talents(&hero.id);
     let (grows, stays) = if cached.neutrals.is_some() { (GROWS + NEUTRAL_GROWS, STAYS + NEUTRAL_STAYS) } else { (GROWS, STAYS) };
     let larger = ((ui.available_height() - stays) / grows).clamp(1.0, MOST_LARGER);
@@ -270,51 +271,49 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
             });
         });
 
-        let other_high = line + 10.0;
+        let other_rows = wrap_item_rows(&cached.others, item, content_wide, |_| 1);
+        let other_high = row_stack_height(line, other_rows.len());
         part(ui, tr!(PartOther), if enemies.is_empty() { tr!(PartOtherNote) } else { tr!(PartOtherDraft) }, other_high, |ui| {
             if cached.others.is_empty() {
                 ui.label(dim(tr!(NoOther)).small());
                 return;
             }
-            ui.allocate_ui_with_layout(vec2(content_wide, other_high), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("other items")
-                    .max_width(content_wide)
-                    .max_height(other_high)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = GAP;
-                            for entry in &cached.others {
-                                let countered = !entry.other.against.is_empty();
-                                let ink = if countered { theme::good() } else { theme::text_dim() };
-                                let shown = Shown {
-                                    picture: &entry.picture,
-                                    copies: 1,
-                                    corner: None,
-                                    under: &entry.under,
-                                    ink,
-                                    face: entry.face.as_deref(),
-                                    extra_faces: entry.other.against.len().saturating_sub(1),
-                                    highlight_good: countered,
-                                };
-                                if let Some(tile) = item_tile(ui, pictures, item, &shown, true) {
-                                    tile.on_hover_ui(|ui| {
-                                        let usually = builds.bought_against(&entry.other.item.item);
-                                        let lead = good_vs_summary(&entry.other, catalog);
-                                        said_item(
-                                            ui,
-                                            &texts.item_name(&entry.other.item.item),
-                                            texts.item_cost(&entry.other.item.item),
-                                            1,
-                                            lead.as_deref(),
-                                            &other_words(build, &entry.other, &usually, catalog),
-                                        );
-                                    });
-                                }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = GAP;
+                for row in &other_rows {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        for &idx in row {
+                            let entry = &cached.others[idx];
+                            let countered = !entry.other.against.is_empty();
+                            let ink = if countered { theme::good() } else { theme::text_dim() };
+                            let shown = Shown {
+                                picture: &entry.picture,
+                                copies: 1,
+                                corner: None,
+                                under: &entry.under,
+                                ink,
+                                face: entry.face.as_deref(),
+                                extra_faces: entry.other.against.len().saturating_sub(1),
+                                highlight_good: countered,
+                            };
+                            if let Some(tile) = item_tile(ui, pictures, item, &shown, true) {
+                                tile.on_hover_ui(|ui| {
+                                    let usually = builds.bought_against(&entry.other.item.item);
+                                    let lead = good_vs_summary(&entry.other, catalog);
+                                    said_item(
+                                        ui,
+                                        &texts.item_name(&entry.other.item.item),
+                                        texts.item_cost(&entry.other.item.item),
+                                        1,
+                                        lead.as_deref(),
+                                        &other_words(build, &entry.other, &usually, catalog),
+                                    );
+                                });
                             }
-                        });
+                        }
                     });
+                }
             });
         });
 

@@ -634,6 +634,9 @@ fn break_reference_cycles_in_archive_parallel_scan_and_redirect_is_deterministic
     let mut placed_files = vec![(format!("{tiny_01}_c"), picked_tiny)];
     let redirected = break_reference_cycles_in_archive(&mut placed_files, &archive, &open).unwrap();
     assert_eq!(redirected, 6);
+    let mut repeated = vec![placed_files[0].clone()];
+    assert_eq!(break_reference_cycles_in_archive(&mut repeated, &archive, &open).unwrap(), redirected);
+    assert_eq!(repeated, placed_files);
     let alias = alias_path(tiny_01).unwrap();
     let extra_paths: Vec<&str> = placed_files[1..7].iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(

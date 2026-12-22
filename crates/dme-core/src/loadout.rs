@@ -8,7 +8,6 @@ use crate::fsutil;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Loadout {
-    #[serde(default)]
     picks: Vec<Pick>,
     #[serde(default, rename = "off", skip_serializing_if = "std::ops::Not::not")]
     away: bool,
@@ -168,25 +167,21 @@ impl Loadout {
         }
     }
 
-    pub fn load(path: &Path) -> Loadout {
-        let saved: Option<Loadout> = std::fs::read(fsutil::long_path(path).as_ref())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let saved = saved.unwrap_or_default();
+    pub fn load(path: &Path) -> Result<Loadout> {
+        let saved: Loadout = fsutil::read_saved(path)?.unwrap_or_default();
         let mut loadout = Loadout::from_picks(saved.picks);
         if saved.away {
             loadout.put_away();
         }
         loadout.effects_for = saved.effects_for;
-        loadout
+        Ok(loadout)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(folder) = path.parent() {
             fsutil::create_dir_all(folder)?;
         }
-        let json = serde_json::to_vec_pretty(self).expect("picks are plain data");
-        fsutil::write_atomic(path, &json)
+        fsutil::save_with_backup(path, self)
     }
 }
 
@@ -262,11 +257,11 @@ mod tests {
 
         loadout.set_effects_for(EffectsFor::These(vec!["npc_dota_hero_axe".to_string()]));
         loadout.save(&path).unwrap();
-        assert_eq!(Loadout::load(&path), loadout);
+        assert_eq!(Loadout::load(&path).unwrap(), loadout);
         loadout.set_effects_for(EffectsFor::Every);
         loadout.save(&path).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"effects_for\": \"every\""));
-        assert_eq!(*Loadout::load(&path).effects_for(), EffectsFor::Every);
+        assert_eq!(*Loadout::load(&path).unwrap().effects_for(), EffectsFor::Every);
 
         loadout.forget();
         assert!(loadout.is_empty());
@@ -345,16 +340,22 @@ mod tests {
     fn picks_survive_saving_and_loading() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deep").join("picks.json");
-        assert!(Loadout::load(&path).is_empty(), "no file yet");
+        assert!(Loadout::load(&path).unwrap().is_empty(), "no file yet");
 
         let loadout = Loadout::from_picks([Pick::hero(AXE, "head", "9500").styled(1), Pick::world("courier", "10003")]);
         loadout.save(&path).unwrap();
-        assert_eq!(Loadout::load(&path), loadout);
+        assert_eq!(Loadout::load(&path).unwrap(), loadout);
 
         std::fs::write(&path, b"not json").unwrap();
-        assert!(Loadout::load(&path).is_empty(), "an unreadable file is no picks");
+        assert!(Loadout::load(&path).is_err());
+        assert!(Loadout::default().save(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+        fsutil::recover_saved::<Loadout>(&path, true).unwrap();
+        assert_eq!(Loadout::load(&path).unwrap(), loadout);
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(Loadout::load(&path).is_err());
         std::fs::write(&path, br#"{"picks":[{"slot":"ward","item":"1"},{"slot":"WARD","item":"2"}]}"#).unwrap();
-        assert_eq!(places(&Loadout::load(&path)), ["the WARD slot=2"], "one pick per slot");
+        assert_eq!(places(&Loadout::load(&path).unwrap()), ["the WARD slot=2"], "one pick per slot");
     }
 
     #[test]
@@ -378,7 +379,7 @@ mod tests {
 
         loadout.save(&path).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"off\": true"));
-        assert_eq!(Loadout::load(&path), loadout, "being put away survives saving and loading");
+        assert_eq!(Loadout::load(&path).unwrap(), loadout, "being put away survives saving and loading");
 
         assert!(!loadout.clear(Some(AXE), "head"));
         loadout.clear_owner(None);

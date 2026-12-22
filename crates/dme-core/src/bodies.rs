@@ -711,21 +711,15 @@ fn break_reference_cycles_inner(
         let candidate_dirs = candidate_dirs_for_targets(&placed_targets);
         if !candidate_dirs.is_empty() {
             let mut seen_candidates: FxHashSet<String> = FxHashSet::default();
-            let mut candidates: Vec<(&Entry, String)> = Vec::new();
-            for entry in archive.entries() {
-                let (dir, _, ext) = archive.entry_parts(entry);
-                if !ext.eq_ignore_ascii_case(b"vmdl_c") {
-                    continue;
-                }
-                if !candidate_dirs.iter().any(|prefix| dir_has_prefix(dir, prefix.as_bytes())) {
-                    continue;
-                }
+            let mut candidates = Vec::new();
+            let in_scope = |dir: &[u8]| candidate_dirs.iter().any(|prefix| dir_has_prefix(dir, prefix.as_bytes()));
+            for (entry, cached) in archive.models_in(in_scope) {
                 let path = archive.path_of(entry);
                 let norm_path = resource::normal(&path);
                 if placed_paths.contains(&norm_path) || !seen_candidates.insert(norm_path.clone()) {
                     continue;
                 }
-                candidates.push((entry, norm_path));
+                candidates.push((entry, norm_path, cached));
             }
 
             struct ArchiveHit {
@@ -733,10 +727,17 @@ fn break_reference_cycles_inner(
                 refs: Vec<String>,
                 stock_bytes: Vec<u8>,
             }
-            let scan_slice = |slice: &[(&Entry, String)], open_files: &OpenFiles| -> Result<Vec<ArchiveHit>> {
+            let scan_slice = |slice: &[(&Entry, String, &crate::vpk::ModelRefs)], open_files: &OpenFiles| -> Result<Vec<ArchiveHit>> {
                 let mut found = Vec::new();
-                for (entry, norm_path) in slice {
-                    let Some((refs, maybe_bytes)) = read_entry_rerl_paths(archive, entry, open_files) else { continue };
+                for (entry, norm_path, cached) in slice {
+                    let mut maybe_bytes = None;
+                    if cached.get().is_none() {
+                        let Some((mut refs, bytes)) = read_entry_rerl_paths(archive, entry, open_files) else { continue };
+                        refs.retain(|r| resource::normal_cow(r).ends_with(".vmdl"));
+                        maybe_bytes = bytes;
+                        let _ = cached.set(refs);
+                    }
+                    let refs = cached.get().expect("model references initialized above");
                     if !refs.iter().any(|r| placed_targets.contains(resource::normal_cow(r).as_ref())) {
                         continue;
                     }
@@ -744,7 +745,7 @@ fn break_reference_cycles_inner(
                         Some(bytes) => bytes,
                         None => archive.read_entry_range_keeping_open(entry, open_files, 0..entry.size())?,
                     };
-                    found.push(ArchiveHit { norm_path: norm_path.clone(), refs, stock_bytes });
+                    found.push(ArchiveHit { norm_path: norm_path.clone(), refs: refs.clone(), stock_bytes });
                 }
                 Ok(found)
             };

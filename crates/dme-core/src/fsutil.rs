@@ -74,6 +74,54 @@ fn extend_windows_path(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(out))
 }
 
+pub fn read_saved<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(long_path(path).as_ref()) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e|
+            Error::format(path.display().to_string(), format!("{e}. Open the app to recover this file."))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("read", path, e)),
+    }
+}
+
+pub fn save_with_backup<T: serde::Serialize + serde::de::DeserializeOwned>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| Error::format("saved choices", e.to_string()))?;
+    let backup = path.with_extension("previous.json");
+    match fs::read(long_path(path).as_ref()) {
+        Ok(previous) => {
+            serde_json::from_slice::<T>(&previous).map_err(|e| Error::format(path.display().to_string(), e.to_string()))?;
+            if previous == bytes {
+                return Ok(());
+            }
+            write_atomic(&backup, &previous)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_atomic(&backup, &bytes)?;
+        }
+        Err(e) => return Err(Error::io("read", path, e)),
+    }
+    write_atomic(path, &bytes)
+}
+
+pub fn recover_saved<T: serde::Serialize + serde::de::DeserializeOwned + Default>(path: &Path, previous: bool) -> Result<()> {
+    let damaged = read(path)?;
+    if serde_json::from_slice::<T>(&damaged).is_ok() {
+        return Ok(());
+    }
+    let value = if previous {
+        read_saved::<T>(&path.with_extension("previous.json"))?
+            .ok_or_else(|| Error::Refused("The previous copy is missing.".into()))?
+    } else {
+        T::default()
+    };
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|e| Error::format("saved choices", e.to_string()))?;
+    let copy = path.with_extension(format!("damaged-{}.json", crate::hash::sha1_hex(&damaged)));
+    write_atomic(&copy, &damaged)?;
+    if read(path)? != damaged {
+        return Err(Error::Refused("The file changed. Try again.".into()));
+    }
+    write_atomic(path, &bytes)
+}
+
 pub fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(long_path(path).as_ref()).map_err(|e| Error::io("read", path, e))
 }

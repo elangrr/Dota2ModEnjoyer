@@ -45,8 +45,13 @@ const UPDATES_HELP: (T, T) = (T::HelpUpdates, T::HelpUpdatesText);
 impl App {
     pub(super) fn show_sheet(&mut self, ctx: &egui::Context) {
         match self.sheet.take() {
+            Some(Sheet::Setup(mut panel)) => {
+                if !self.setup_sheet(ctx, &mut panel) {
+                    self.sheet = Some(Sheet::Setup(panel));
+                }
+            }
             Some(Sheet::Help) => {
-                if !self.help(ctx) {
+                if !self.help(ctx) && self.sheet.is_none() {
                     self.sheet = Some(Sheet::Help);
                 }
             }
@@ -79,6 +84,9 @@ impl App {
         let mut open_report = false;
         let (_, closed) = modal_sheet(ctx, "help", 540.0, tr!(GoodToKnow), tr!(Close), true, |ui| {
             ui.add_space(8.0);
+            if ui.button(tr!(CheckSetup)).clicked() {
+                self.open_setup(false);
+            }
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 for (heading, answer) in HELP.into_iter().chain(updates) {
@@ -533,7 +541,7 @@ impl App {
     }
 }
 
-fn modal_sheet<R>(
+pub(super) fn modal_sheet<R>(
     ctx: &egui::Context,
     id: &str,
     width: f32,

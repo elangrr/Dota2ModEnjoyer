@@ -387,7 +387,16 @@ impl<'a> Page<'a> {
         slot_title_bar(ui, tr!(WholeSets), None, self.search, tr!(FindSetHint));
         let existing = ui.data(|data| data.get_temp::<Arc<ChoiceCache>>(choice_cache_id()));
         let meta = self.slot_meta(existing.as_ref(), &hero.sets, |s| s.rarity, Some(&hero.sets));
-        rarity::chips(ui, self.rarities, &meta.present, self.asked);
+        if ui.available_height() < 460.0 && (meta.present.iter().take(2).count() > 1 || !self.asked.is_empty()) {
+            let label = if self.asked.is_empty() { tr!(FilterRarity).to_string() } else { format!("{} ({})", tr!(FilterRarity), self.asked.len()) };
+            let trigger = ui.button(label);
+            egui::Popup::from_toggle_button_response(&trigger).show(|ui| {
+                ui.set_width(320.0);
+                rarity::chips(ui, self.rarities, &meta.present, self.asked);
+            });
+        } else {
+            rarity::chips(ui, self.rarities, &meta.present, self.asked);
+        }
 
         let hero_id = Some(hero.id.as_str());
         let mut answer = Answer::default();
@@ -452,7 +461,12 @@ impl<'a> Page<'a> {
         let default_first = cache.default_first;
 
         let bare = !self.loadout.of(hero_id).any(|pick| !pick.slot.eq_ignore_ascii_case(HERO_EFFECT_SLOT));
-        tiles::grid(ui, ("sets", &hero.id), cache.shown.len() + usize::from(default_first), SET_LOOK, |ui, index, look| {
+        let look = if ui.available_height() < 280.0 {
+            Look { picture: vec2(110.0, 112.0), name_lines: 2, ..SET_LOOK }
+        } else {
+            SET_LOOK
+        };
+        tiles::grid(ui, ("sets", &hero.id), cache.shown.len() + usize::from(default_first), look, |ui, index, look| {
             if default_first && index == 0 {
                 let tile = Tile { picture: hero.picture.as_deref(), name: tr!(DefaultLook), note: None, badge: None, band: None, picked: bare, faint: true, warning: None, detail: None, mark: None };
                 if tiles::tile(ui, self.pictures, look, &tile).clicked() && !bare {
@@ -514,6 +528,9 @@ impl<'a> Page<'a> {
             ui.add_space(6.0);
         }
         let for_heroes = self.hero.is_none() && (slot.is_for_an_event() || slot.is_for_an_emblem() || slot.is_for_trails());
+        if for_heroes && let Some(entry) = current_entry {
+            ui.label(RichText::new(&entry.name).strong().color(theme::accent()));
+        }
         if for_heroes && let Some(why) = reaching_nobody(self.loadout) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(why).color(theme::warn()).size(theme::SMALL));
@@ -1660,8 +1677,9 @@ fn special_effect_card(
     let active_style = active.map_or(0, |(_, style)| style);
     let active_effect = active_id.and_then(|id| pool.iter().find(|effect| effect.id == id));
     let active_color = active_effect.filter(|_| allow_prismatic).and_then(|effect| effect_color(effect, active_style));
+    let compact_color = allow_prismatic && pane_avail_h < 380.0 && active_effect.is_some_and(|e| e.colorable);
     let active_label = active_effect.map(|effect| {
-        if allow_prismatic {
+        if allow_prismatic && !compact_color {
             effect_in_words(effect, active_style)
         } else {
             Cow::Borrowed(effect.name.as_str())
@@ -1818,11 +1836,31 @@ fn special_effect_card(
             }
 
             let left_resp = left_resp.on_hover_cursor(CursorIcon::PointingHand);
+            let compact = inner_w < 560.0 || pane_avail_h < 380.0;
             if badge_elided && let Some(label) = &active_label {
                 left_resp.on_hover_text(label.as_ref());
+            } else if compact && let Some(hint) = whole_set_hint {
+                left_resp.on_hover_text(hint);
             }
 
-            match (whole_set_hint, global_trail) {
+            if let Some(effect) = active_effect.filter(|_| compact_color) {
+                ui.horizontal(|ui| {
+                    let label = trails::PRISMATIC_COLORS.iter().find(|c| c.index == active_style)
+                        .map_or_else(crate::lang::words::trail_default_color, crate::lang::words::prismatic_color);
+                    let trigger = ui.button(RichText::new(label).small()).on_hover_text(tr!(PrismaticColor));
+                    egui::Popup::from_toggle_button_response(&trigger).show(|ui| {
+                        ui.set_width(340.0);
+                        let colors = hero_effect_swatches(effect);
+                        if let Some(style) = prismatic_swatch_strip(ui, &colors, active_style, Some(base_id)) {
+                            action.next = Some(Some((effect.id, style)));
+                        }
+                    });
+                    if let Some(trail) = global_trail && global_trail_shortcut_pill(ui, trail, ui.available_width()).clicked() {
+                        action.open_global_trail = true;
+                    }
+                });
+            }
+            match (whole_set_hint.filter(|_| !compact), global_trail.filter(|_| !compact_color)) {
                 (Some(hint), Some(trail)) => {
                     ui.add_space(3.0);
                     let hint_w = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(theme::SMALL - 0.5), theme::text_dim()).size().x;
@@ -1861,7 +1899,7 @@ fn special_effect_card(
                 ui.label(RichText::new(tr!(CourierEffectNote)).size(theme::SMALL - 0.5).color(theme::text_dim()));
             }
 
-            if allow_prismatic
+            if allow_prismatic && !compact_color
                 && let Some(effect) = active_effect.filter(|effect| effect.colorable)
             {
                 ui.add_space(5.0);

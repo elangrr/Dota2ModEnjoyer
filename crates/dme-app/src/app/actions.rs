@@ -17,13 +17,17 @@ use crate::views;
 use crate::worker::{Job, ShopBuildsInput};
 
 impl App {
-    pub(super) fn play(&mut self) {
-        if self.shop_builds_loading() {
+    pub(super) fn play(&mut self, launch_game: bool) {
+        self.prepare_game(launch_game, false, None);
+    }
+
+    pub(super) fn prepare_game(&mut self, launch_game: bool, force: bool, trial: Option<super::history::Trial>) {
+        if self.shop_builds_loading() || self.busy.is_some() {
             return;
         }
         let (shop_builds, shop_input) = play_shop_plan(
-            self.settings.shop_builds,
-            self.current_shop_builds(),
+            self.settings.shop_builds && trial.is_none_or(|mode| mode.includes_guides()),
+            self.current_shop_builds().cloned(),
             self.builds.get(),
             self.texts.as_ref(),
             self.settings.draft_rank,
@@ -32,15 +36,13 @@ impl App {
         let Some(worker) = &self.worker else { return };
         self.busy = Some(Busy::Playing);
         self.banner = None;
-        let picks = self.loadout.picks().to_vec();
-        let effects_for = self.loadout.effects_for().clone();
-        let start = !self.options.no_start;
+        let selected = trial.map_or_else(|| self.loadout.clone(), |mode| mode.selection(&self.loadout));
+        let picks = selected.picks().to_vec();
+        let effects_for = selected.effects_for().clone();
+        self.history.begin(selected, trial, self.game.as_ref().map(|g| g.build.clone()).unwrap_or_default());
+        let start = launch_game && !self.options.no_start;
         let launch = self.settings.launch_options();
-        let job = match shop_input {
-            Some(input) => Job::PlayWithShopInput { picks, effects_for, start, launch, shop_builds: None, shop_input: Some(input) },
-            None => Job::Play { picks, effects_for, start, launch, shop_builds },
-        };
-        worker.send(job);
+        worker.send(Job::Play { picks, effects_for, start, force, launch, shop_builds, shop_input });
     }
 
     pub(super) fn back_to_normal(&mut self) {
@@ -110,7 +112,10 @@ impl App {
         let Some(engine) = &self.engine else { return false };
         let dota = engine.dota.root().to_path_buf();
         match self.loadout.save(&engine.loadout_file()) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.history.changed(&self.data_dir, &self.loadout);
+                true
+            }
             Err(error) => {
                 let error = crate::lang::words::error(&error, &dota);
                 self.banner = Some(Banner::new(Tone::Warn, tr!(PicksNotSaved, error)));
@@ -218,12 +223,12 @@ impl App {
 
 fn play_shop_plan(
     enabled: bool,
-    cached: Option<ShopBuilds>,
+    cached: Option<Arc<ShopBuilds>>,
     builds: Option<&Arc<Builds>>,
     texts: Option<&Arc<GameTexts>>,
     rank: Rank,
     role: Option<Role>,
-) -> (Option<ShopBuilds>, Option<ShopBuildsInput>) {
+) -> (Option<Arc<ShopBuilds>>, Option<ShopBuildsInput>) {
     if !enabled {
         return (None, None);
     }
@@ -239,7 +244,7 @@ fn play_shop_plan(
     (None, input)
 }
 
-fn apply_pick(loadout: &mut Loadout, catalog: &Catalog, pick: Pick) {
+pub(super) fn apply_pick(loadout: &mut Loadout, catalog: &Catalog, pick: Pick) {
     if let Some(slot) = catalog.slot(pick.hero.as_deref(), &pick.slot) {
         views::loadout::make_way(loadout, slot);
     }
@@ -313,13 +318,13 @@ mod tests {
     fn play_offloads_uncached_shop_builds_generation_to_worker_input() {
         let builds = Arc::new(Builds::parse(br#"{"format":2,"made":1,"patch":"7.42","items":[],"skills":[],"heroes":{}}"#).unwrap());
         let texts = Arc::new(GameTexts::default());
-        let ready = ShopBuilds { tag: "v1:1:7.42:3:9".to_string(), files: vec![] };
+        let ready = Arc::new(ShopBuilds { tag: "v1:1:7.42:3:9".to_string(), files: vec![] });
 
         let (sb, input) = play_shop_plan(false, Some(ready.clone()), Some(&builds), Some(&texts), Rank::Legend, None);
         assert!(sb.is_none() && input.is_none());
 
         let (sb, input) = play_shop_plan(true, Some(ready.clone()), Some(&builds), Some(&texts), Rank::Legend, None);
-        assert_eq!(sb, Some(ready));
+        assert!(Arc::ptr_eq(&sb.unwrap(), &ready));
         assert!(input.is_none());
 
         let (sb, input) = play_shop_plan(true, None, Some(&builds), Some(&texts), Rank::Immortal, Some(Role::Mid));

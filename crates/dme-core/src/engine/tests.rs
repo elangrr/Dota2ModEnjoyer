@@ -152,8 +152,9 @@ fn other_trees_go_in_the_package_as_files_of_their_own() {
     assert!(matches!(fake.engine.make_ready(&both, &EffectsFor::Every).unwrap(), Ready::Already));
     assert!(matches!(fake.engine.make_ready(std::slice::from_ref(&autumn), &EffectsFor::Every).unwrap(), Ready::Applied(applied) if applied.changes.len() == 1));
     let package = Archive::open(&dota.mod_package()).unwrap();
-    assert_eq!(package.len(), 9);
-    assert_eq!(package.read(ITEMS_GAME).unwrap().unwrap(), SAMPLE.as_bytes());
+    assert_eq!(package.len(), 8);
+    assert!(!package.contains(ITEMS_GAME));
+    package.verify_package().unwrap();
     assert!(fake.engine.restore().unwrap().package_removed);
     assert!(!dota.mod_dir().exists());
 
@@ -184,7 +185,9 @@ fn another_look_for_the_map_goes_in_the_package_as_a_file_of_its_own() {
 
     fake.engine.apply(std::slice::from_ref(&graphic)).unwrap();
     let package = Archive::open(&dota.mod_package()).unwrap();
-    assert_eq!(package.read(ITEMS_GAME).unwrap().unwrap(), MAP_EFFECTS.as_bytes());
+    assert!(!package.contains(ITEMS_GAME));
+    assert_eq!(package.read(OWN_FILE).unwrap().unwrap(), b"the graphic look");
+    package.verify_package().unwrap();
     assert!(fake.engine.restore().unwrap().package_removed);
 
     for wrong in ["18381", "600", "99999"] {
@@ -652,7 +655,70 @@ fn getting_ready_writes_only_when_something_has_to_change() {
 }
 
 #[test]
-fn picks_whose_writing_failed_half_way_are_not_taken_for_those_in_the_game() {
+fn play_repairs_a_changed_byte_and_rejects_a_different_valid_package() {
+    let fake = fake_install(&FILES);
+    let engine = &fake.engine;
+    engine.apply(&picks()).unwrap();
+    let chunk = engine.dota.mod_dir().join("pak01_000.vpk");
+    let original = std::fs::read(&chunk).unwrap();
+    let mut changed = original.clone();
+    changed[0] ^= 1;
+    std::fs::write(&chunk, changed).unwrap();
+    assert!(matches!(engine.make_ready(&picks(), &EffectsFor::Every).unwrap(), Ready::Applied(_)));
+    assert_eq!(std::fs::read(&chunk).unwrap(), original);
+    vpk::write_package(&engine.dota.mod_package(), &[PackFile { path: "test/a.txt", data: b"wrong" }]).unwrap();
+    assert!(matches!(engine.make_ready(&picks(), &EffectsFor::Every).unwrap(), Ready::Applied(_)));
+    assert_eq!(std::fs::read(&chunk).unwrap(), original);
+}
+
+#[test]
+fn restore_keeps_an_edit_outside_our_markers() {
+    let fake = fake_install(&FILES);
+    fake.engine.apply(&picks()).unwrap();
+    let path = fake.engine.dota.gameinfo_branch();
+    let extra = "// added by someone else\r\n";
+    std::fs::write(&path, format!("{}{extra}", read(path.clone()))).unwrap();
+    let done = fake.engine.restore().unwrap();
+    assert!(done.notes.contains(&Note::BranchNotValves));
+    assert_eq!(read(path), format!("{BRANCH_TEXT}{extra}"));
+}
+
+#[test]
+fn a_second_writer_cannot_change_the_same_install() {
+    let fake = fake_install(&FILES);
+    let guard = fake.engine.begin_write().unwrap();
+    let mut other = fake.engine.clone();
+    other.data_dir = other.data_dir.join("elsewhere");
+    assert!(matches!(other.restore(), Err(Error::Refused(_))));
+    drop(guard);
+    other.restore().unwrap();
+}
+
+#[test]
+fn play_recovers_a_directory_swap_interrupted_before_or_after_state_commit() {
+    let fake = fake_install(&FILES);
+    let engine = &fake.engine;
+    engine.apply(&picks()).unwrap();
+    let live = engine.dota.mod_dir();
+    let work = live.with_file_name("mod_enjoyer.dme-work");
+    let old = work.join("previous");
+    for step in 0..3 {
+        std::fs::create_dir_all(&work).unwrap();
+        if step == 2 {
+            std::fs::write(work.join("generation"), engine.load().generation).unwrap();
+            std::fs::create_dir_all(&old).unwrap();
+        } else {
+            std::fs::write(work.join("generation"), "uncommitted").unwrap();
+            std::fs::rename(&live, &old).unwrap();
+            std::fs::create_dir_all(if step == 1 { live.clone() } else { work.join("next") }).unwrap();
+        }
+        assert!(matches!(engine.make_ready(&picks(), &EffectsFor::Every).unwrap(), Ready::Already));
+        assert!(!work.exists());
+    }
+}
+
+#[test]
+fn a_failed_apply_preserves_the_previous_package_and_state() {
     let fake = fake_install(&FILES);
     let dota = &fake.engine.dota;
     let package = || std::fs::read(dota.mod_package()).unwrap();
@@ -686,33 +752,31 @@ fn picks_whose_writing_failed_half_way_are_not_taken_for_those_in_the_game() {
         }
     };
     assert!(matches!(failed, Err(Error::Io { .. })), "{failed:?}");
-    assert!(!fake.engine.state_file().exists(), "state.json must be forgotten before writing starts");
-    assert!(fake.engine.status().unwrap().picks.is_empty());
-    assert_ne!(package(), of_fewer, "the package of the picks that failed is in the game");
-
-    assert!(matches!(fake.engine.make_ready(fewer, &EffectsFor::Every).unwrap(), Ready::Applied(_)));
+    assert_eq!(fake.engine.status().unwrap().picks, fewer);
+    assert_eq!(package(), of_fewer);
+    assert!(matches!(fake.engine.make_ready(fewer, &EffectsFor::Every).unwrap(), Ready::Already));
     assert_eq!(package(), of_fewer);
 }
 
 #[test]
 fn picks_never_saved_are_the_ones_in_the_game() {
     let fake = fake_install(&FILES);
-    assert!(fake.engine.loadout().is_empty(), "nothing saved, nothing in the game");
+    assert!(fake.engine.loadout().unwrap().is_empty(), "nothing saved, nothing in the game");
 
     fake.engine.apply(&picks()).unwrap();
-    assert!(same_picks(fake.engine.loadout().picks(), &picks()));
+    assert!(same_picks(fake.engine.loadout().unwrap().picks(), &picks()));
 
     let saved = Loadout::from_picks([Pick::world("courier", "10003")]);
     saved.save(&fake.engine.loadout_file()).unwrap();
-    assert_eq!(fake.engine.loadout(), saved);
+    assert_eq!(fake.engine.loadout().unwrap(), saved);
     Loadout::default().save(&fake.engine.loadout_file()).unwrap();
-    assert!(fake.engine.loadout().is_empty());
+    assert!(fake.engine.loadout().unwrap().is_empty());
 
     saved.save(&fake.engine.loadout_file()).unwrap();
     fake.engine.restore().unwrap();
-    assert_eq!(fake.engine.loadout(), saved);
+    assert_eq!(fake.engine.loadout().unwrap(), saved);
     std::fs::remove_file(fake.engine.loadout_file()).unwrap();
-    assert!(fake.engine.loadout().is_empty());
+    assert!(fake.engine.loadout().unwrap().is_empty());
 }
 
 #[test]
@@ -775,6 +839,10 @@ fn nothing_is_written_while_steam_is_updating_dota() {
     assert!(matches!(engine.apply(&picks()), Err(Error::SteamBusy)));
     assert!(matches!(engine.restore(), Err(Error::SteamBusy)));
     assert!(!engine.dota.mod_dir().exists());
+
+    std::fs::write(&manifest, b"\"AppState\" { \"StateFlags\" \"4\"").unwrap();
+    assert!(matches!(engine.apply(&picks()), Err(Error::SteamBusy)));
+    assert!(matches!(engine.restore(), Err(Error::SteamBusy)));
 
     std::fs::write(&manifest, "\"AppState\"\n{\n\t\"StateFlags\"\t\"4\"\n}\n").unwrap();
     engine.apply(&picks()).unwrap();
@@ -842,6 +910,18 @@ fn shop_builds_work_alone_and_alongside_cosmetics_and_clean_up_on_restore() {
     assert!(package.contains("itembuilds/default_axe.txt"));
     assert!(!package.contains(ITEMS_GAME), "no cosmetic picks means items_game.txt is untouched");
     assert!(matches!(fake.engine.make_ready_with_options(&[], &EffectsFor::Every, None, Some(&shop)).unwrap(), Ready::Already));
+
+    let check = fake.engine.check_setup(&Loadout::default());
+    assert_eq!(check.package, PackageCheck::Verified);
+    assert_eq!(check.installed_guides, Some(true));
+    assert_eq!(check.installed_matches, Some(true));
+    assert_eq!(fake.engine.check_setup(&Loadout::from_picks(picks())).installed_matches, Some(false));
+    let guide = dota.mod_itembuilds_dir().join("default_axe.txt");
+    std::fs::write(&guide, b"changed").unwrap();
+    assert_eq!(fake.engine.check_setup(&Loadout::default()).package, PackageCheck::Repair);
+    assert_eq!(std::fs::read(&guide).unwrap(), b"changed");
+    std::fs::remove_file(guide).unwrap();
+    assert!(matches!(fake.engine.make_ready_with_options(&[], &EffectsFor::Every, None, Some(&shop)).unwrap(), Ready::Applied(_)));
 
     assert!(matches!(fake.engine.make_ready_with_options(&picks(), &EffectsFor::Every, None, Some(&shop)).unwrap(), Ready::Applied(_)));
     let package = Archive::open(&dota.mod_package()).unwrap();
@@ -1082,7 +1162,7 @@ fn write_loose_shop_builds_uses_clean_error_grammar_and_cleans_staging_on_error(
     let mod_dir = fake.engine.dota.mod_dir();
     std::fs::create_dir_all(&mod_dir).unwrap();
     let target = fake.engine.dota.mod_itembuilds_dir();
-    let staging = target.with_file_name("itembuilds.dme-new");
+    let staging = mod_dir.with_file_name("mod_enjoyer.dme-work");
     let shop = ShopBuilds {
         tag: "v1:err".to_string(),
         files: vec![("itembuilds/default_axe.txt".to_string(), b"\"itembuilds\" {}\n".to_vec())],
@@ -1091,13 +1171,13 @@ fn write_loose_shop_builds_uses_clean_error_grammar_and_cleans_staging_on_error(
     {
         let bad_shop = ShopBuilds {
             tag: "v1:err".to_string(),
-            files: vec![("itembuilds/bad?name.txt".to_string(), b"x".to_vec())],
+            files: vec![("itembuilds/default_bad?name.txt".to_string(), b"x".to_vec())],
         };
-        let err = fake.engine.write_loose_shop_builds(Some(&bad_shop)).unwrap_err();
+        let err = fake.engine.apply_for_with_options(&[], &EffectsFor::Every, None, Some(&bad_shop)).unwrap_err();
         assert!(matches!(err, Error::Io { action: "write", .. }), "expected 'write' grammar, got {err:?}");
         assert!(!staging.exists(), "staging dir must be cleaned up after write error");
     }
-    fake.engine.write_loose_shop_builds(Some(&shop)).unwrap();
+    fake.engine.apply_for_with_options(&[], &EffectsFor::Every, None, Some(&shop)).unwrap();
     assert!(target.join("default_axe.txt").is_file());
     assert!(!staging.exists());
 }
@@ -1381,4 +1461,29 @@ fn apply_packs_walk_trail_preload_vpcf_and_bakes_vanilla_and_swapped_hero_bodies
     let sw_mdat = sw_blocks.iter().find(|b| &b.name == b"MDAT").unwrap();
     let sw_mdat_val = kv3::decode_block(&patched_swapped[sw_mdat.start..sw_mdat.end().unwrap()]).unwrap().value;
     assert_eq!(sw_mdat_val.get("m_material"), Some(&Value::String(Some("materials/axe/body_s1.vmat".to_string()))));
+}
+
+#[test]
+fn setup_checks_are_independent_and_do_not_repair_the_package() {
+    let fake = fake_install(&FILES);
+    let engine = &fake.engine;
+    let selection = Loadout::from_picks(picks());
+    let initial = engine.check_setup(&selection);
+    assert_eq!(initial.package, PackageCheck::Off);
+    assert!(initial.archive_ok && !initial.picks_ok);
+    selection.save(&engine.loadout_file()).unwrap();
+    engine.apply(&picks()).unwrap();
+    assert_eq!(engine.check_setup(&selection).package, PackageCheck::Verified);
+    let chunk = engine.dota.mod_dir().join("pak01_000.vpk");
+    let mut bytes = std::fs::read(&chunk).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&chunk, &bytes).unwrap();
+    let bad = engine.check_setup(&selection);
+    assert_eq!(bad.package, PackageCheck::Repair);
+    assert!(bad.archive_ok && bad.picks_ok);
+    assert_eq!(std::fs::read(chunk).unwrap(), bytes);
+    std::fs::write(engine.loadout_file(), b"{").unwrap();
+    assert!(!engine.check_setup(&selection).picks_ok);
+    std::fs::write(engine.dota.game_archive(), b"bad directory").unwrap();
+    assert!(!engine.check_setup(&selection).archive_ok);
 }

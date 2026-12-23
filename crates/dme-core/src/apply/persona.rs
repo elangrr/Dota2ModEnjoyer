@@ -12,7 +12,7 @@ const PERSONA_DIRECT_SLOTS: &[&str] = &["shapeshift", "summon", "voice"];
 
 pub fn persona_takes_the_place_of(slot: &str) -> bool {
     let slot = slot.to_ascii_lowercase();
-    slot == HERO_BASE || carries_an_emblem(&slot)
+    slot == HERO_BASE || slot == "taunt" || carries_an_emblem(&slot)
 }
 
 pub(super) struct Persona<'g, 'a> {

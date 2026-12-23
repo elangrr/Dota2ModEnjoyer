@@ -163,7 +163,7 @@ pub(super) fn with_looks<'a>(src: &'a [u8], default: Block<'a>, item: &Item<'a>,
         copied.push((b"visuals".as_slice(), Cow::Owned(new_block_pair(src, default, "visuals", &skip))));
     }
     let style_model = baked.as_ref().and_then(|baked| baked.model);
-    if let Some(model) = style_model
+    if let Some(model) = style_model.or(item.model.map(str::as_bytes))
         && !copied.iter().any(|(key, _)| is(key, "model_player"))
     {
         copied.push((b"model_player".as_slice(), Cow::Owned(string_pair("model_player", model))));
@@ -577,7 +577,7 @@ fn for_everybody(src: &[u8], pair: &Pair<'_>) -> Vec<u8> {
     }
 }
 
-fn made_block(layout: &Layout<'_>, fields: &[(&str, &[u8])]) -> Visual {
+pub(super) fn made_block(layout: &Layout<'_>, fields: &[(&str, &[u8])]) -> Visual {
     Visual::made(made_pair(layout, "asset_modifier", fields))
 }
 

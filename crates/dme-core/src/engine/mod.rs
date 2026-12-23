@@ -39,7 +39,7 @@ use crate::{aseq, bodies, effects, fsutil, gameinfo, map_effect, process, sounds
 
 pub const ITEMS_GAME: &str = "scripts/items/items_game.txt";
 
-const REWRITE_RULES: u32 = 27;
+const REWRITE_RULES: u32 = 28;
 
 #[derive(Default)]
 struct Contents {
@@ -51,6 +51,49 @@ struct Contents {
 
 fn standalone(pick: &Pick) -> bool {
     trees::is_pick(pick) || map_effect::is_pick(pick)
+}
+
+fn world_particles(archive: &Archive, game: &ItemsGame<'_>, picks: &[Pick], open: &vpk::OpenFiles) -> Result<Vec<NewFile>> {
+    let mut swaps = std::collections::BTreeMap::new();
+    for pick in picks.iter().filter(|p| p.hero.is_none() && matches!(p.slot.as_str(), "ancient" | "tormentor")) {
+        let Some(item) = game.item(&pick.item) else { continue };
+        for pair in item.supplementary_visuals(&pick.slot) {
+            let Some(block) = pair.value.as_block() else { continue };
+            let Some(source) = block.str("modifier").and_then(apply::as_text).filter(|p| p.ends_with(".vpcf")) else { continue };
+            let target = match block.str("type") {
+                Some(b"particle_create") if source.starts_with("particles/econ/world/ancient/") => crate::items::ANCIENT_AMBIENT,
+                Some(b"particle" | b"particle_clientside") => block.str("asset").and_then(apply::as_text).unwrap_or(""),
+                _ => continue,
+            };
+            if target.starts_with("particles/") && target.ends_with(".vpcf") && archive.contains(&format!("{target}_c")) {
+                swaps.insert(target, source);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    'root: for (&target, &source) in &swaps {
+        let mut todo = vec![source.to_string()];
+        let mut seen = FxHashSet::default();
+        let mut root = None;
+        while let Some(path) = todo.pop() {
+            if swaps.contains_key(path.as_str()) || seen.len() >= 512 {
+                continue 'root;
+            }
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let Some(bytes) = archive.read_keeping_open(&format!("{path}_c"), open)? else { continue 'root };
+            let Ok(refs) = resource::references(&bytes) else { continue 'root };
+            todo.extend(refs.into_iter().filter(|p| p.ends_with(".vpcf")).map(|p| resource::normal(&p)));
+            if root.is_none() {
+                root = Some(bytes);
+            }
+        }
+        if let Some(bytes) = root {
+            files.push((format!("{target}_c"), bytes));
+        }
+    }
+    Ok(files)
 }
 
 fn add_world_files(
@@ -682,6 +725,7 @@ impl Engine {
         own_files.extend(emblem_files);
         own_files.extend(trail_files);
         own_files.extend(hero_fx_files);
+        own_files.extend(world_particles(archive, &game, for_items, &open)?);
         add_world_files(archive, Some(&game), picks, &mut changes, &mut own_files)?;
         Ok(Contents { bytes: Some(bytes), own_files, changes, missing_others })
     }

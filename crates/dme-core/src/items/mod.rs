@@ -116,7 +116,37 @@ pub struct Style<'a> {
     pub block: Block<'a>,
 }
 
+pub const TAUNTS: [&str; 2] = ["taunt", "taunt_persona_1"];
+pub(crate) const ANCIENT_AMBIENT: &str = "particles/radiant_fx2/good_ancient001_ambient.vpcf";
+
+pub fn supplementary(hero: Option<&str>, slot: &str) -> bool {
+    match hero {
+        Some(_) => TAUNTS.contains(&slot),
+        None => matches!(slot, "tormentor" | "ancient" | "pet_effigy" | "head_effect" | "courier_effect" | "death_effect"),
+    }
+}
+
 impl<'a> Item<'a> {
+    pub fn supplementary_visuals(&self, slot: &str) -> Vec<crate::kv::Pair<'a>> {
+        self.visuals().into_iter().flat_map(|v| v.pairs()).filter(|pair| {
+            let Some(block) = pair.value.as_block() else { return false };
+            let kind = block.str("type").and_then(as_str).unwrap_or("");
+            let asset = block.str("asset").and_then(as_str).unwrap_or("");
+            let modifier = block.str("modifier").and_then(as_str).unwrap_or("");
+            match slot {
+                "taunt" | "taunt_persona_1" => self.has_prefab("taunt") && kind == "activity"
+                    && asset.eq_ignore_ascii_case("ACT_DOTA_TAUNT") && !modifier.is_empty(),
+                "tormentor" | "ancient" => matches!(kind, "entity_clientside_model" | "particle" | "particle_clientside"
+                    | "particle_create" | "sound" | "sound_clientside" | "gameevent_ancient_animation"),
+                "pet_effigy" => kind == "pet" && asset.starts_with("models/pets/poogie/") && asset.ends_with(".vmdl"),
+                "death_effect" => kind == "particle" && matches!(asset, "death_effect_pre" | "death_effect_post"),
+                "head_effect" => kind == "diretide_effect" && asset == "extra_cosmetic" && modifier.ends_with(".vpcf"),
+                "courier_effect" => kind == "diretide_effect" && matches!(asset, "courier_material" | "courier_particles"),
+                _ => false,
+            }
+        }).collect()
+    }
+
     pub fn is_default(&self) -> bool {
         self.has_prefab("default_item")
     }
@@ -167,7 +197,7 @@ impl<'a> Item<'a> {
     }
 
     fn is_pickable_hero_prefab(&self) -> bool {
-        self.prefab.is_none() || self.has_prefab("wearable")
+        self.prefab.is_none() || self.has_prefab("wearable") || self.has_prefab("taunt")
     }
 
     pub fn used_by(&self, hero: &str) -> bool {
@@ -486,6 +516,7 @@ impl<'a> ItemsGame<'a> {
         game.world_defaults = defaults.world_defaults;
         game.default_item_indices = defaults.default_item_indices;
         if full {
+            game.complete_sets();
             game.add_bundle_sets();
             game.build_indexes();
         }
@@ -573,6 +604,42 @@ impl<'a> ItemsGame<'a> {
         self.world_items = world_items;
         self.sets_by_key = sets_by_key;
         self.sets_by_hero = sets_by_hero;
+    }
+
+    fn complete_sets(&mut self) {
+        let mut sets = std::mem::take(&mut self.sets);
+        for set in &mut sets {
+            let Some(parts) = self.set_items(set).into_iter().collect::<Option<Vec<_>>>() else { continue };
+            let Some(hero) = parts.iter().find(|p| p.has_prefab("wearable") && p.heroes.len() == 1).map(|p| p.heroes[0]) else { continue };
+            if !parts.iter().all(|p| p.used_by(hero) || (p.heroes.is_empty() && self.world_slot(p).is_some())) {
+                continue;
+            }
+            set.item_names.retain(|name| self.item_named(name).is_some_and(|p| p.used_by(hero)));
+            let Some(bundle) = set.bundle.and_then(|name| self.item_named(name)).and_then(|b| b.bundle) else { continue };
+            let mut slots = FxHashSet::default();
+            let mut pieces = Vec::new();
+            for pair in bundle.pairs().filter(|p| p.value.as_str().is_some_and(|v| v != b"0")) {
+                let Some(name) = as_str(pair.key) else { continue };
+                let Some(piece) = self.item_named(name).filter(|p| p.has_prefab("wearable")) else { continue };
+                let Some(slot) = self.slot(piece) else { continue };
+                if piece.heroes.len() != 1 || !piece.used_by(hero) || !slots.insert(slot)
+                    || contains_ascii_ci(name.as_bytes(), b"DO NOT USE")
+                {
+                    pieces.clear();
+                    break;
+                }
+                pieces.push(name);
+            }
+            let shared = pieces.iter().filter(|p| set.item_names.contains(p)).count();
+            if shared < set.item_names.len().min(2) || shared == pieces.len() {
+                continue;
+            }
+            set.item_names.retain(|name| self.item_named(name).is_none_or(|p| {
+                !p.has_prefab("wearable") || self.slot(p).is_none_or(|slot| !slots.contains(&slot))
+            }));
+            set.item_names.extend(pieces);
+        }
+        self.sets = sets;
     }
 
     fn add_bundle_sets(&mut self) {
@@ -1076,6 +1143,16 @@ fn read_item_cursor<'a>(cursor: &mut Cursor<'a>, key: &'a [u8]) -> Result<Option
     })?;
 
     let Some(id) = as_str(key) else { return Ok(None) };
+    if id == "5971" && own_slot == Some("ability2") && model.is_none()
+        && heroes.contains(&"npc_dota_hero_gyrocopter")
+        && let Some(missile) = visuals.and_then(|v| v.pairs().find_map(|p| {
+            let b = p.value.as_block()?;
+            (b.str("asset")? == b"npc_dota_gyrocopter_homing_missile").then(|| as_str(b.str("modifier")?))?
+        }))
+    {
+        own_slot = Some("offhand_weapon");
+        model = Some(missile);
+    }
     Ok(Some(Item {
         id,
         block,

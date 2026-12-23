@@ -433,6 +433,12 @@ pub(crate) fn rewrite_visuals(
             continue;
         }
 
+        if is_world && kind_str == "pet" && asset.starts_with("models/pets/poogie/") && asset.ends_with(".vmdl") {
+            let base = "models/pets/poogie/poogie.vmdl";
+            if asset != base && (ctx.exists)(asset) && (ctx.exists)(base) {
+                claim_model(ctx.claimed, ctx.placed, ctx.exists, base, asset);
+            }
+        }
         if modifier.is_empty() {
             if matches!(kind_str, "entity_model" | "entity_clientside_model") && resource::normal_cow(asset).ends_with(".vmdl") {
                 let already_vanilla = own_blocks.iter().any(|(k, a, m)| k == kind_str && a.eq_ignore_ascii_case(asset) && m.is_empty());
@@ -456,6 +462,15 @@ pub(crate) fn rewrite_visuals(
             Outcome::Keep
         } else if !style_zero {
             if modifier_norm.ends_with(".vmdl") { Outcome::Strip } else { Outcome::Keep }
+        } else if is_world && kind_str == "entity_clientside_model"
+            && modifier_norm.starts_with("models/mh_monsters/") && modifier_norm.ends_with(".vmdl")
+            && !asset.is_empty() && (ctx.exists)(modifier)
+            && vis_block.pairs().filter_map(|p| p.value.as_block()).any(|event| {
+                event.str("type") == Some(b"gameevent_ancient_animation")
+                    && event.block("random_clientside_model_assets").and_then(|names| names.str(asset)) == Some(b"1")
+            })
+        {
+            Outcome::Keep
         } else if is_hero
             && matches!(kind_str, "entity_model" | "entity_clientside_model")
             && upgrade_placed_body(ctx.claimed, ctx.placed, ctx.exists, asset, modifier, is_rubick)

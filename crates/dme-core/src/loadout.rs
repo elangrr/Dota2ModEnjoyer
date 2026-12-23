@@ -228,6 +228,17 @@ mod tests {
     }
 
     #[test]
+    fn hero_and_persona_taunts_are_mutually_exclusive() {
+        let mut loadout = Loadout::default();
+        loadout.set(Pick::hero(AXE, "taunt", "1"));
+        loadout.set(Pick::hero(AXE, "taunt_persona_1", "2"));
+        assert_eq!(loadout.len(), 1);
+        loadout.set(Pick::hero(AXE, "taunt", "1"));
+        assert_eq!(loadout.len(), 1);
+        assert!(loadout.get(Some(AXE), "taunt").is_some());
+    }
+
+    #[test]
     fn a_persona_and_what_its_hero_wears_of_its_own_take_each_others_place() {
         const PUDGE: &str = "npc_dota_hero_pudge";
         let mut loadout = Loadout::default();

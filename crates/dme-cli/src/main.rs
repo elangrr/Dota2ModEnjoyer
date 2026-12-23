@@ -242,7 +242,8 @@ impl Place {
         let of_ours = hero.is_none()
             && (effects::kind_of(&slot).is_some()
                 || [trees::SLOT, trails::SLOT, effects::EMBLEM_SLOT, map_effect::SLOT].contains(&slot.as_str()));
-        if for_effects || for_hero_effect || of_ours || game.default_item(hero.as_deref(), &slot).is_some() {
+        let extra = items::supplementary(hero.as_deref(), &slot) && !game.items_for(hero.as_deref(), &slot).is_empty();
+        if for_effects || for_hero_effect || of_ours || extra || game.default_item(hero.as_deref(), &slot).is_some() {
             return Ok(Place { hero, slot });
         }
         match &hero {
@@ -454,6 +455,12 @@ fn slots(dota: &DotaInstall, hero: &str) -> Result<()> {
     for (slot, default) in live {
         println!("{slot:<28} {:<44} {}", data.item_name(default), game.items_for(Some(&hero), slot).len());
     }
+    for slot in items::TAUNTS {
+        let count = game.items_for(Some(&hero), slot).len();
+        if count > 0 && game.default_item(Some(&hero), slot).is_none() {
+            println!("{slot:<28} {:<44} {count}", "no taunt");
+        }
+    }
     for slot in game.effects_slots(&hero) {
         let ability = data.ability_name(&hero, &slot).unwrap_or("an ability");
         println!("{slot:<28} {:<44} {}", format!("the effects of {ability}"), game.items_for(Some(&hero), &slot).len());
@@ -486,6 +493,9 @@ fn world(dota: &DotaInstall) -> Result<()> {
                 println!("{slot:<28} {:<44} {}", data.item_name(default), game.items_for(None, slot).len());
             }
             None if slot.eq_ignore_ascii_case(effects::EMBLEM_SLOT) || slot.eq_ignore_ascii_case(map_effect::SLOT) => {}
+            None if items::supplementary(None, slot) => {
+                println!("{slot:<28} {:<44} {}", "no override", game.items_for(None, slot).len());
+            }
             None => fixed.push(slot),
         }
     }
@@ -979,7 +989,7 @@ fn read_pick(game: &ItemsGame<'_>, data: &GameData, text: &str) -> Result<SetPic
         let style = style.unwrap_or(0);
         let mut found = apply::set_picks(game, &hero, set.key, style)?;
         found.picks.retain(|pick| {
-            let live = data.heroes.has_slot(&hero, &pick.slot);
+            let live = data.heroes.has_slot(&hero, &pick.slot) || items::supplementary(Some(&hero), &pick.slot);
             if !live {
                 let item_name = game.item(&pick.item).map_or(pick.item.as_str(), |item| data.item_name(item));
                 found.skipped.push(apply::Skipped {

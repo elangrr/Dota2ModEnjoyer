@@ -567,6 +567,29 @@ fn place_all_rewrites_bodygroup_visibility_and_default_idle_expression_assets() 
 }
 
 #[test]
+fn ancient_events_keep_only_declared_and_available_client_models() {
+    let before = br#""items_game" {
+        "player_loadout_slots" { "0" "roshan" }
+        "items" { "1" { "name" "Default Roshan" "baseitem" "1" "item_slot" "roshan" } }
+    }"#;
+    let after = br#""items_game" {
+        "player_loadout_slots" { "0" "roshan" }
+        "items" { "1" { "name" "Default Roshan" "baseitem" "1" "item_slot" "roshan" "visuals" {
+            "asset_modifier" { "type" "gameevent_ancient_animation" "random_clientside_model_assets" { "bird" "1" "missing" "1" } }
+            "asset_modifier" { "type" "entity_clientside_model" "asset" "bird" "modifier" "models/mh_monsters/bird.vmdl" }
+            "asset_modifier" { "type" "entity_clientside_model" "asset" "other" "modifier" "models/mh_monsters/other.vmdl" }
+            "asset_modifier" { "type" "entity_clientside_model" "asset" "missing" "modifier" "models/mh_monsters/missing.vmdl" }
+        } } }
+    }"#;
+    let game = ItemsGame::parse(before).unwrap();
+    let mut patched = Patched { bytes: after.to_vec(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    place_all(&game, &mut patched, &|_| None, &|_| None, &|path| !path.contains("missing")).unwrap();
+    let result = std::str::from_utf8(&patched.bytes).unwrap();
+    assert!(result.contains("bird.vmdl"));
+    assert!(!result.contains("missing.vmdl") && !result.contains("other.vmdl"));
+}
+
+#[test]
 fn place_all_handles_empty_modifier_and_strips_replace_animations_on_rewritten_clientside_models() {
     let before = "\"items_game\"\n{\n\"player_loadout_slots\" { \"0\" \"direcreeps\" \"1\" \"pet_effigy\" }\n\"prefabs\" { \"direcreeps\" { \"item_slot\" \"direcreeps\" \"baseitem\" \"1\" } \"pet\" { \"item_slot\" \"pet_effigy\" \"baseitem\" \"1\" } }\n\"items\"\n{\n\"597\"\n{\n\"name\" \"Default Dire Creeps\"\n\"prefab\" \"direcreeps\"\n\"visuals\" {}\n}\n\"598\"\n{\n\"name\" \"Default Pet\"\n\"prefab\" \"pet\"\n\"visuals\" {}\n}\n}\n}\n";
     let after = "\"items_game\"\n{\n\"player_loadout_slots\" { \"0\" \"direcreeps\" \"1\" \"pet_effigy\" }\n\"prefabs\" { \"direcreeps\" { \"item_slot\" \"direcreeps\" \"baseitem\" \"1\" } \"pet\" { \"item_slot\" \"pet_effigy\" \"baseitem\" \"1\" } }\n\"items\"\n{\n\"597\"\n{\n\"name\" \"Default Dire Creeps\"\n\"prefab\" \"direcreeps\"\n\"visuals\"\n{\n\"asset_modifier0\"\n{\n\"type\" \"entity_clientside_model\"\n\"asset\" \"npc_dota_creep_badguys_melee\"\n\"modifier\" \"models/creeps/lane_creeps/creep_dc_dire/creep_dc_dire_melee.vmdl\"\n\"replace_animations\" \"1\"\n\"portrait_activity\" \"ACT_DOTA_IDLE\"\n}\n}\n}\n\"598\"\n{\n\"name\" \"Default Pet\"\n\"prefab\" \"pet\"\n\"visuals\"\n{\n\"asset_modifier0\" { \"type\" \"entity_model\" \"asset\" \"models/pets/poogie/poogie.vmdl\" }\n\"asset_modifier1\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_neutral_kobold\" \"modifier\" \"\" }\n}\n}\n}\n}\n";

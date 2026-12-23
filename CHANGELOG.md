@@ -2,6 +2,16 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 1.3.0
+
+- Seven missing hero sets are back, including both Crownfall sets. Picking a set keeps your World choices.
+- 24 sets now include missing bundle pieces such as summons, wards and companions.
+- Choose from 123 taunts. Dota still controls when the animation plays.
+- World adds three Tormentor looks, three Ancient looks, six Poogie outfits, Pumpkin Head, Ghostly Courier and the Diretide death effect.
+- Some World effects need an active pet or event. Ancient Mainspring Ticker may show a missing material on the Dire side.
+- Find Gyrocopter's Emerging Dragon Missile under Homing Missile and search old Tiny part names to find their current sets.
+- Heroic Effigies, multikill banners and two hero items with missing files are marked view only.
+
 ## 1.2.1
 
 - Couriers and individual hero items now use the default colours of all 34 colourable effects.

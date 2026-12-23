@@ -359,6 +359,9 @@ pub fn names_file(file: &str, language: &str) -> String {
 }
 
 pub trait Words: Sync {
+    fn preview(&self, slot: &str) -> String {
+        format!("{slot} (view only)")
+    }
     fn persona(&self, slot: &str) -> String {
         format!("Persona {slot}")
     }
@@ -548,6 +551,9 @@ impl Catalog {
             return Some(Pick { item, style, effect: None, ..pick.clone() });
         }
         let slot = self.slot(pick.hero.as_deref(), &pick.slot)?;
+        if slot.is_preview_only() {
+            return None;
+        }
         let entry = slot.entry(&pick.item)?;
         let style = if entry.has_style(pick.style) { pick.style } else { entry.first_style() };
         let effect = pick.effect.filter(|&id| slot.effect(id).is_some() || (id == 0 && pick.default_courier_effect().is_some()));
@@ -556,6 +562,10 @@ impl Catalog {
 }
 
 impl Slot {
+    pub fn is_preview_only(&self) -> bool {
+        self.id.starts_with("preview_")
+    }
+
     pub fn entry(&self, item: &str) -> Option<&Entry> {
         self.items.iter().find(|entry| entry.id == item)
     }
@@ -606,7 +616,7 @@ pub enum Group {
 
 impl Group {
     pub(super) fn of(slot: &str) -> Group {
-        if slot == trails::SLOT || slot == effects::EMBLEM_SLOT {
+        if slot == trails::SLOT || slot == effects::EMBLEM_SLOT || matches!(slot, "head_effect" | "death_effect") {
             return Group::HeroOverlays;
         }
         if effects::kind_of(slot).is_some() {

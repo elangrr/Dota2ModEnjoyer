@@ -1155,6 +1155,26 @@ fn cached_item_fields_chained_prefabs_and_default_iterators_match_full_scan() {
 }
 
 #[test]
+fn hero_sets_keep_world_picks_separate_and_fill_unambiguous_bundle_slots() {
+    let text = br#""items_game" {
+        "player_loadout_slots" { "0" "ward" }
+        "items" {
+            "1" { "name" "Hat" "prefab" "wearable" "item_slot" "head" "used_by_heroes" { "npc_dota_hero_axe" "1" } }
+            "2" { "name" "Weapon" "prefab" "wearable" "item_slot" "weapon" "used_by_heroes" { "npc_dota_hero_axe" "1" } }
+            "3" { "name" "Cape" "prefab" "wearable" "item_slot" "back" "used_by_heroes" { "npc_dota_hero_axe" "1" } }
+            "4" { "name" "Ward" "item_slot" "ward" }
+            "5" { "name" "Kit" "prefab" "bundle" "bundle" { "Hat" "1" "Weapon" "1" "Cape" "1" "Ward" "1" } }
+        }
+        "item_sets" {
+            "kit" { "store_bundle" "Kit" "items" { "Ward" "1" "Hat" "1" "Weapon" "1" } }
+        }
+    }"#;
+    let game = ItemsGame::parse(text).unwrap();
+    assert_eq!(game.sets_for("npc_dota_hero_axe").len(), 1);
+    assert_eq!(game.set("kit").unwrap().item_names, ["Hat", "Weapon", "Cape"]);
+}
+
+#[test]
 fn non_wearable_prefabs_do_not_fit_hero_slots_while_wearables_and_prefabless_items_do() {
     let text = r##""items_game" {
         "prefabs" {

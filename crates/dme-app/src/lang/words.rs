@@ -155,6 +155,10 @@ fn prismatic_color_in(language: &Language, color: &trails::PrismaticColor) -> &'
 pub struct CatalogWords(pub &'static Language);
 
 impl catalog::Words for CatalogWords {
+    fn preview(&self, slot: &str) -> String {
+        lang::fill_in(self.0, lang::text_in(self.0, T::PreviewSlot), &[("slot", &slot)])
+    }
+
     fn persona(&self, slot: &str) -> String {
         lang::fill_in(self.0, lang::text_in(self.0, T::PersonaSlot), &[("slot", &slot)])
     }

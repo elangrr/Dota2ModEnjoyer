@@ -249,6 +249,11 @@ fn build_with_hero_files(
     world.extend(effects::KINDS.iter().filter_map(|kind| reader.event_slot(kind, &events, &pictures, &mut world_english)));
     world.extend(reader.trees_slot());
     world.extend(reader.map_slot(&mut world_english));
+    for slot in ["heroic_statue", "multikill_banner"] {
+        if game.default_item(None, slot).is_none() {
+            world.extend(reader.preview(None, slot, &game.items_for(None, slot), &mut world_english));
+        }
+    }
     for (k, v) in world_english {
         english_found.insert(k, v);
     }
@@ -315,7 +320,7 @@ fn collect_wholeness_roots(
     }
 
     for &slot in game.world_slots() {
-        if game.default_item(None, slot).is_none() {
+        if game.default_item(None, slot).is_none() && !items::supplementary(None, slot) {
             continue;
         }
         for item in game.items_for(None, slot) {
@@ -379,6 +384,11 @@ impl Reader<'_, '_> {
     fn hero(&self, id: &str, english_found: &mut Vec<(String, String)>) -> Hero {
         let worn = self.game.hero_slots(id).into_iter().filter(|(slot, _)| self.hero_files.has_slot(id, slot));
         let mut slots: Vec<Slot> = worn.filter_map(|(slot, _)| self.slot(Some(id), slot, english_found)).collect();
+        for slot in items::TAUNTS {
+            if self.game.default_item(Some(id), slot).is_none() {
+                slots.extend(self.slot(Some(id), slot, english_found));
+            }
+        }
         slots.extend(
             self.hero_files
                 .ability_slots(id)
@@ -387,6 +397,17 @@ impl Reader<'_, '_> {
         );
         slots.sort_by_key(|slot| (list_place(&slot.id), self.hero_files.place(id, &slot.id).unwrap_or(usize::MAX)));
         self.tell_apart(&mut slots);
+        let missing = match id {
+            "npc_dota_hero_arc_warden" => Some(("19007", "ambient_effects")),
+            "npc_dota_hero_pudge" => Some(("36174", "arms_persona_1")),
+            _ => None,
+        };
+        if let Some((key, slot)) = missing
+            && let Some(item) = self.game.item(key).filter(|item| item.used_by(id))
+            && slots.iter().all(|s| s.entry(key).is_none())
+        {
+            slots.extend(self.preview(Some(id), slot, &[item], english_found));
+        }
         let mut sets: Vec<Set> = self
             .game
             .sets_for(id)
@@ -427,8 +448,52 @@ impl Reader<'_, '_> {
         }
     }
 
+    fn preview(&self, hero: Option<&str>, slot: &str, entries: &[&Item<'_>], english: &mut Vec<(String, String)>) -> Option<Slot> {
+        if entries.is_empty() {
+            return None;
+        }
+        let name = self.words.preview(&self.slot_name(hero, slot));
+        let items = entries.iter().map(|item| self.plain_entry(item, english)).collect();
+        Some(Slot {
+            id: format!("preview_{slot}"), default: self.nothing(&name, None), name, items,
+            effects: Effects::empty(), shared_with: Vec::new(),
+        })
+    }
+
     fn slot(&self, hero: Option<&str>, slot: &str, english_found: &mut Vec<(String, String)>) -> Option<Slot> {
-        let default = self.game.default_item(hero, slot)?;
+        let Some(default) = self.game.default_item(hero, slot) else {
+            if !items::supplementary(hero, slot) {
+                return None;
+            }
+            let mut items = Vec::new();
+            for item in self.game.items_for(hero, slot) {
+                let blocks = item.supplementary_visuals(slot);
+                if blocks.is_empty() || !item_has_model(self.archive, item, slot) {
+                    continue;
+                }
+                if blocks.iter().any(|p| {
+                    let Some(block) = p.value.as_block() else { return false };
+                    let key = if slot == "pet_effigy" { "asset" } else { "modifier" };
+                    block.str(key).and_then(text).is_some_and(|v| {
+                        (v.ends_with(".vmdl") || v.ends_with(".vpcf")) && !archive_contains_compiled(self.archive, v)
+                    })
+                }) {
+                    continue;
+                }
+                let mut entry = self.plain_entry(item, english_found);
+                entry.gaps = self.gaps(item, &blocks);
+                items.push(entry);
+            }
+            if items.is_empty() {
+                return None;
+            }
+            items.sort_by_cached_key(|entry| entry.name.to_lowercase());
+            let name = self.slot_name(hero, slot);
+            return Some(Slot {
+                id: slot.to_string(), default: self.nothing(&name, None), name, items,
+                effects: Effects::empty(), shared_with: Vec::new(),
+            });
+        };
         let shares = |other: &&str| {
             hero.is_some_and(|hero| !other.eq_ignore_ascii_case(hero))
                 && self.hero_files.has_slot(other, slot)
@@ -834,7 +899,8 @@ impl Reader<'_, '_> {
     fn set(&self, hero: &str, set: &ItemSet<'_>, english_found: &mut Vec<(String, String)>) -> Option<Set> {
         let found = apply::set_picks(self.game, hero, set.key, 0).ok()?;
         let can_show = |pick: &Pick| {
-            self.hero_files.has_slot(hero, &pick.slot) && self.game.item(&pick.item).is_some_and(|item| item_has_model(self.archive, item, &pick.slot))
+            (self.hero_files.has_slot(hero, &pick.slot) || items::supplementary(Some(hero), &pick.slot))
+                && self.game.item(&pick.item).is_some_and(|item| item_has_model(self.archive, item, &pick.slot))
         };
         let mut pieces: Vec<Pick> = found.picks.into_iter().filter(can_show).collect();
         let first = self.game.item(&pieces.first()?.item)?;
@@ -850,6 +916,25 @@ impl Reader<'_, '_> {
             None => title(set.key),
         };
         self.note_english(set.key, set.name_token, &name, english_found);
+        if hero == "npc_dota_hero_tiny" {
+            let old: &[&str] = match set.key {
+                "elemental_ice" => &["6866", "6867", "6868", "6869"],
+                "scarlet_quarry" => &["6886", "6998", "6999", "7000"],
+                "tiny_igneous_stone" => &["7266", "7267", "7268", "7274"],
+                _ => &[],
+            };
+            if !old.is_empty() {
+                let mut aliases = vec![name.as_str()];
+                if let Some(english) = self.english.and_then(|en| en.get(set.name_token?)) {
+                    aliases.push(plain(english));
+                }
+                for part in old.iter().filter_map(|id| self.game.item(id)).filter(|item| item.used_by(hero)) {
+                    aliases.extend(part.name);
+                    aliases.extend(part.item_name().and_then(|token| self.name(token)).map(plain));
+                }
+                english_found.push((set.key.to_string(), aliases.join(" ")));
+            }
+        }
         let own_picture = set
             .portrait
             .and_then(|image| self.picture(&format!("{image}_small")).or_else(|| self.picture(image)))

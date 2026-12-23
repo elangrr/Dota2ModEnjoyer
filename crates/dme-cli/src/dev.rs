@@ -1557,6 +1557,26 @@ fn try_all(dota: &DotaInstall) -> Result<()> {
     println!("\nEFFECTS PUT ON ITEMS: {} slots, {} picks", gem_slots.len(), gem_slots.iter().flatten().count());
     failed += run_rounds(&game, &bytes, &made, &in_rounds(&gem_slots)).report(dota, &archive);
 
+    let mut extras = Vec::new();
+    let mut persona_taunts = Vec::new();
+    for (owner, slots) in catalog.heroes.iter().map(|h| (Some(h.id.as_str()), h.slots.as_slice())).chain([(None, catalog.world.as_slice())]) {
+        for slot in slots.iter().filter(|s| items::supplementary(owner, &s.id)) {
+            let choices: Vec<Vec<Pick>> = slot.items.iter().map(|entry| vec![match owner {
+                Some(hero) => Pick::hero(hero, &slot.id, &entry.id),
+                None => Pick::world(&slot.id, &entry.id),
+            }]).collect();
+            if items::persona_of(&slot.id).is_empty() {
+                extras.push(choices);
+            } else {
+                persona_taunts.push(choices);
+            }
+        }
+    }
+    let mut rounds = in_rounds(&extras);
+    rounds.extend(in_rounds(&persona_taunts));
+    println!("\nTAUNTS AND EXTRA WORLD PICKS: {} picks", rounds.iter().map(Vec::len).sum::<usize>());
+    failed += run_rounds(&game, &bytes, &made, &rounds).report(dota, &archive);
+
     let mut event_slots: Vec<Vec<Vec<Pick>>> = Vec::new();
     for slot in catalog.world.iter().filter(|slot| slot.is_for_an_event()) {
         let mut candidates = Vec::new();

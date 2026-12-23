@@ -29,6 +29,40 @@ fn no_key_is_on_both_lists() {
 }
 
 #[test]
+fn supplementary_visuals_share_existing_defaults_and_validate_their_owners() {
+    let src = br#""items_game" {
+        "player_loadout_slots" { "0" "courier" "1" "courier_effect" "2" "tormentor" "3" "roshan" }
+        "prefabs" { "roshan" { "item_slot" "roshan" } }
+        "items" {
+            "1" { "name" "Axe" "prefab" "default_item" "item_slot" "weapon" "used_by_heroes" { "npc_dota_hero_axe" "1" } }
+            "2" { "name" "Dance" "prefab" "taunt" "item_slot" "taunt" "used_by_heroes" { "npc_dota_hero_axe" "1" }
+                "visuals" { "asset_modifier" { "type" "activity" "asset" "ACT_DOTA_TAUNT" "modifier" "dance" } } }
+            "3" { "name" "Default Courier" "baseitem" "1" "item_slot" "courier" }
+            "4" { "name" "Ghost" "item_slot" "courier_effect" "visuals" {
+                "asset_modifier" { "type" "diretide_effect" "asset" "courier_particles" "modifier" "particles/ghost.vpcf" } } }
+            "5" { "name" "Roshan" "prefab" "roshan" "baseitem" "1" "item_slot" "weapon" }
+            "6" { "name" "Eye" "item_slot" "tormentor" "visuals" {
+                "asset_modifier" { "type" "entity_clientside_model" "asset" "npc_dota_miniboss" "modifier" "models/eye.vmdl" } } }
+            "7" { "name" "Donkey" "item_slot" "courier" "visuals" {
+                "asset_modifier" { "type" "courier" "modifier" "models/donkey.vmdl" } } }
+        }
+    }"#;
+    let dance = Pick::hero(AXE, "taunt", "2");
+    let ghost = Pick::world("courier_effect", "4");
+    let picks = [dance.clone(), ghost.clone(), Pick::world("tormentor", "6"), Pick::world("courier", "7")];
+    let result = patch_items_game(src, &picks).unwrap();
+    assert_eq!(result.changes.len(), picks.len());
+    let after = ItemsGame::parse(&result.bytes).unwrap();
+    assert!(text_of(&result.bytes, &after, "1").contains("ACT_DOTA_TAUNT"));
+    assert!(text_of(&result.bytes, &after, "5").contains("npc_dota_miniboss"));
+    let courier = text_of(&result.bytes, &after, "3");
+    assert!(courier.contains("models/donkey.vmdl") && courier.contains("particle_create") && courier.contains("particles/ghost.vpcf"));
+    assert!(patch_items_game(src, &[dance.clone(), dance]).is_err());
+    assert!(patch_items_game(src, &[ghost.styled(1)]).is_err());
+    assert!(patch_items_game(src, &[Pick::world("tormentor", "4")]).is_err());
+}
+
+#[test]
 fn a_set_becomes_one_pick_per_piece_with_a_slot() {
     let set = set_picks(&game(), AXE, "armor_of_the_vanguard", 0).unwrap();
     assert_eq!(

@@ -516,8 +516,12 @@ impl<'a> Page<'a> {
         let mut changed = false;
         let current = self.loadout.get(hero_id, &slot.id).cloned();
         let current_entry = current.as_ref().and_then(|pick| slot.entry(&pick.item));
-        let in_the_open = slot.id == dme_core::apply::PERSONA_SELECTOR || !slot.shared_with.is_empty();
+        let preview = slot.is_preview_only();
+        let in_the_open = preview || dme_core::items::supplementary(hero_id, &slot.id)
+            || slot.id == dme_core::apply::PERSONA_SELECTOR || !slot.shared_with.is_empty();
         let note = match () {
+            () if preview && hero_id.is_some() => Some(tr!(PreviewMissing).to_string()),
+            () if preview => Some(tr!(PreviewAccount).to_string()),
             () if slot.is_for_effects() => Some(effects_note(current_entry)),
             () if !slot.shared_with.is_empty() && note_of(slot).is_none() => Some(shared_note(slot)),
             () => note_of(slot).map(str::to_string),
@@ -527,7 +531,8 @@ impl<'a> Page<'a> {
             ui.label(dim(note));
             ui.add_space(6.0);
         }
-        let for_heroes = self.hero.is_none() && (slot.is_for_an_event() || slot.is_for_an_emblem() || slot.is_for_trails());
+        let for_heroes = self.hero.is_none() && (slot.is_for_an_event() || slot.is_for_an_emblem()
+            || slot.is_for_trails() || matches!(slot.id.as_str(), "head_effect" | "death_effect"));
         if for_heroes && let Some(entry) = current_entry {
             ui.label(RichText::new(&entry.name).strong().color(theme::accent()));
         }
@@ -623,7 +628,7 @@ impl<'a> Page<'a> {
         let Some(cache) = self.cached_choices(ui, existing, meta, &slot.items, |e| (&e.id, &e.name), |e| e.rarity, tr!(NothingNamed), tr!(NothingOfRarity)) else {
             return changed;
         };
-        let default_first = cache.default_first;
+        let default_first = cache.default_first && !preview;
 
         tiles::grid(ui, ("items", hero_id, &slot.id), cache.shown.len() + usize::from(default_first), ITEM_LOOK, |ui, index, look| {
             if default_first && index == 0 {
@@ -695,7 +700,7 @@ impl<'a> Page<'a> {
                     }
                 }
             });
-            if response.clicked() && picked.is_none() {
+            if !preview && response.clicked() && picked.is_none() {
                 if let Some(hero) = hero_id {
                     equip_persona_for(self.loadout, hero, &slot.id, self.slots);
                 }
@@ -2073,7 +2078,13 @@ fn group_name(group: Group, on_a_hero: bool) -> &'static str {
 }
 
 fn note_of(slot: &Slot) -> Option<&'static str> {
-    if slot.id == dme_core::apply::PERSONA_SELECTOR {
+    if dme_core::items::TAUNTS.contains(&slot.id.as_str()) {
+        Some(tr!(TauntNote))
+    } else if slot.id == "pet_effigy" {
+        Some(tr!(PetNote))
+    } else if dme_core::items::supplementary(None, &slot.id) {
+        Some(tr!(SeasonalNote))
+    } else if slot.id == dme_core::apply::PERSONA_SELECTOR {
         Some(tr!(PersonaNote))
     } else if slot.is_for_an_event() {
         Some(tr!(EventNote))

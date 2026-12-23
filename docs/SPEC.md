@@ -877,9 +877,29 @@ Two heroes cannot both have a pick for a slot whose default item they share (2.6
 item can show one thing. Such picks are refused with a sentence that names both heroes.
 
 A set is shorthand for one pick per piece. A piece is left out, and reported, if the hero has no
-default item in its slot (taunts, bundles) or if an earlier piece of the set already fills the
+default item in its slot (except for taunts) or if an earlier piece of the set already fills the
 slot. Asking for style N of a set gives style N to the pieces that have one and the first style to
 the rest.
+
+Whole Sets keep World rewards separate. The catalog fills out a single hero's set from its
+named store bundle when the wearable slots are unique and the two lists share at least two
+entries, or the only entry of a one-piece set. The bundle wins on a shared slot when it
+completes the outfit. Tiny's retired part names find the corresponding sets of growth stages.
+Gyrocopter's Emerging Dragon Missile uses the current offhand slot and the model from its
+Homing Missile modifier.
+
+Taunts use the hero's own worn default, including a matching persona when needed. They
+change the activity requested by Dota. They do not trigger a taunt. The first taunt in
+a set wins if the set lists more than one. Pumpkin Head and the death effects follow
+the World hero selection. The ghost effect goes on the courier. Other extra World visuals
+share the Roshan default without replacing its own look. Tormentor and Ancient model
+swaps use the unit mappings in 3.26. Event animations can retain client models named
+in the event's own random list when their files exist. Poogie swaps only its own model.
+The original shield and Ancient particle paths can carry the selected effects when the
+replacement tree does not refer back to a replaced root.
+
+The catalog uses view-only entries for Heroic Effigy tools, multikill banners and two
+incomplete hero cosmetics. These appear in search and cannot enter a settled loadout.
 
 ### 3.3 The block rewrite rule
 

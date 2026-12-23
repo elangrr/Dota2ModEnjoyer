@@ -149,7 +149,7 @@ impl EffectsFor {
 pub fn is_for_heroes(pick: &Pick) -> bool {
     effects::is_emblem_pick(pick)
         || trails::is_pick(pick)
-        || (pick.hero.is_none() && effects::kind_of(&pick.slot).is_some())
+        || (pick.hero.is_none() && (effects::kind_of(&pick.slot).is_some() || matches!(pick.slot.as_str(), "head_effect" | "death_effect")))
 }
 
 pub fn reach_nobody(picks: &[Pick], effects_for: &EffectsFor) -> bool {
@@ -256,7 +256,8 @@ pub fn set_picks(game: &ItemsGame<'_>, hero: &str, set_key: &str, style: u32) ->
             skip("it has no slot".to_string());
             continue;
         };
-        if game.default_item(Some(hero), &slot).is_none() {
+        let taunt = items::TAUNTS.contains(&slot.as_str()) && !item.supplementary_visuals(&slot).is_empty();
+        if !taunt && game.default_item(Some(hero), &slot).is_none() {
             skip(if item.has_prefab("wearable") {
                 format!("the hero has no built-in item in the {slot} slot")
             } else {
@@ -328,6 +329,7 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
     let mut plan_index: FxHashMap<&'a str, usize> = FxHashMap::default();
     let mut effects_taken = FxHashSet::default();
     let mut for_all: Vec<ForAll<'_, 'a>> = Vec::new();
+    let mut extras = Vec::new();
     let mut emblem: Option<Emblem<'_, 'a>> = None;
     let mut trail: Option<(usize, &'static trails::Trail, u32)> = None;
     let mut hero_effects: Vec<HeroEffect<'_, 'a>> = Vec::new();
@@ -381,6 +383,20 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
             continue;
         }
         let find_item = || game.item(&pick.item).ok_or_else(|| Error::NotFound(format!("there is no item with id {}", pick.item)));
+
+        let slot = pick.slot.to_ascii_lowercase();
+        if items::supplementary(hero, &slot) && game.default_item(hero, &slot).is_none() {
+            let item = find_item()?;
+            let blocks = item.supplementary_visuals(&slot);
+            if !game.fits(item, hero, &slot) || blocks.is_empty() || pick.style != 0 || pick.effect.is_some() {
+                return Err(Error::NotFound(format!("{} cannot supply this look for {place}", item.name.unwrap_or(item.id))));
+            }
+            if !effects_taken.insert((hero.unwrap_or("").to_ascii_lowercase(), slot.clone())) {
+                return Err(Error::Refused(format!("{place} is picked more than once")));
+            }
+            extras.push(ForAll { index, slot, item, style: 0, blocks });
+            continue;
+        }
 
         if effects::is_emblem_pick(pick) {
             let item = find_item()?;
@@ -533,7 +549,8 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
         }
     }
     for_all.sort_by(|one, other| one.slot.cmp(&other.slot));
-    let carriers = if emblem.is_some() || trail.is_some() || !hero_effects.is_empty() {
+    let needs_carrier = extras.iter().any(|extra| picks[extra.index].hero.is_some() || is_for_heroes(&picks[extra.index]));
+    let carriers = if emblem.is_some() || trail.is_some() || !hero_effects.is_empty() || needs_carrier {
         emblem_carriers_with_personas(game, picks, live, &personas)
     } else {
         Vec::new()
@@ -597,6 +614,31 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
     let mut attached_particles = std::collections::BTreeSet::new();
     let mut edits: Vec<ItemEdit> = Vec::with_capacity(plans.len());
     let mut changes: Vec<(usize, Change)> = Vec::new();
+    for extra in extras {
+        let pick = &picks[extra.index];
+        let mut default_id = String::new();
+        if let Some(hero) = pick.hero.as_deref() {
+            let carrier = carriers.iter().find(|c| c.hero.eq_ignore_ascii_case(hero) && c.default.heroes.len() == 1)
+                .ok_or_else(|| Error::NotFound(format!("no individual carrier for {}", pick.place())))?;
+            default_id = carrier.default.id.to_string();
+            plan_for(&mut plans, &mut plan_index, carrier.default, Some(hero)).extra_visuals.extend(&extra.blocks);
+        } else if is_for_heroes(pick) {
+            for c in carriers.iter().filter(|c| reaches(c.hero) && reaches_all(c.default)) {
+                plan_for(&mut plans, &mut plan_index, c.default, Some(c.hero)).extra_visuals.extend(&extra.blocks);
+            }
+        } else {
+            let slot = if extra.slot == "courier_effect" { "courier" } else { "roshan" };
+            let default = game.default_item(None, slot).ok_or_else(|| Error::NotFound(format!("no default {slot}")))?;
+            default_id = default.id.to_string();
+            plan_for(&mut plans, &mut plan_index, default, None).extra_visuals.extend(&extra.blocks);
+        }
+        let texts = event_texts(vanilla, &extra.blocks);
+        changes.push((extra.index, Change {
+            hero: pick.hero.clone(), slot: extra.slot, default_id, item_id: extra.item.id.to_string(),
+            item_name: extra.item.name.unwrap_or(extra.item.id).to_string(), style: 0, model: None,
+            files: referenced_files(&texts.join(b"\n".as_slice())),
+        }));
+    }
     let mut expected = Vec::with_capacity(plans.len());
     let mut bare = HashSet::new();
     let mut persona_base_ids = FxHashSet::default();
@@ -641,10 +683,34 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
             || trail_pick.is_some()
             || plan.persona_base
             || !plan.persona_visuals.is_empty()
+            || !plan.extra_visuals.is_empty()
         {
             let mut visuals = Visuals::of(&rewritten.parts)?;
             if plan.persona_base {
                 visuals.shown.retain(|visual| visual.kind.as_deref() != Some(PERSONA_TYPE));
+            }
+            for pair in &plan.extra_visuals {
+                let Some(block) = pair.value.as_block() else { continue };
+                if block.str("type") == Some(b"particle_create")
+                    && let Some(system) = block.str("modifier").filter(|m| m.starts_with(b"particles/econ/world/ancient/"))
+                {
+                    visuals.add(rewrite::made_block(&layout, &[
+                        ("type", b"particle_clientside"), ("asset", items::ANCIENT_AMBIENT.as_bytes()), ("modifier", system),
+                    ]));
+                    continue;
+                }
+                if block.str("type") == Some(b"diretide_effect")
+                    && let Some(system) = block.str("modifier").filter(|m| m.ends_with(b".vpcf"))
+                {
+                    visuals.add(rewrite::made_block(&layout, &[("type", b"particle_create"), ("modifier", system)]));
+                    continue;
+                }
+                let text = if block.get("style").is_some() {
+                    without_key(vanilla, pair, block, "style")
+                } else {
+                    vanilla[pair.start..pair.end].to_vec()
+                };
+                visuals.add(Visual::new(pair, text));
             }
             for pair in &plan.persona_visuals {
                 let text = match pair.value.as_block().filter(|b| b.get("style").is_some()) {
@@ -721,6 +787,7 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
             hero: plan.hero.clone(),
             slot: match &plan.look {
                 Some(look) => look.slot.clone(),
+                None if plan.hero.is_none() => game.world_slot(default).unwrap_or_default(),
                 None => game.slot(default).unwrap_or_default(),
             },
             model,
@@ -883,6 +950,7 @@ struct Plan<'g, 'a> {
     bare: bool,
     persona_base: bool,
     persona_visuals: Vec<Pair<'a>>,
+    extra_visuals: Vec<Pair<'a>>,
 }
 
 fn plan_for<'p, 'g, 'a>(plans: &'p mut Vec<Plan<'g, 'a>>, index: &mut FxHashMap<&'a str, usize>, default: &'g Item<'a>, hero: Option<&str>) -> &'p mut Plan<'g, 'a> {
@@ -899,6 +967,7 @@ fn plan_for<'p, 'g, 'a>(plans: &'p mut Vec<Plan<'g, 'a>>, index: &mut FxHashMap<
             bare: false,
             persona_base: false,
             persona_visuals: Vec::new(),
+            extra_visuals: Vec::new(),
         });
         at
     });

@@ -59,7 +59,7 @@ are for releases of the app (see below) and have nothing to do with the game:
 dme dev check-vpk               check the game's archive directory
 dme dev check-vpk <path>        for a generated pak01_dir.vpk, also check numbered data files and entry CRCs
 dme dev check-signatures        recompute the hash of every file dota.signatures declares
-dme dev try-all                 build every item, style, set, effect, gem and emblem, in memory; fails if a pick does
+dme dev try-all                 build items, styles, sets, taunts, World picks, effects, gems and emblems in memory
 dme dev copied-keys             which keys a default item takes from a picked item; run after a Dota update
 dme dev catalog                 count what the app offers, read every picture it would show, list the files that are gone
 dme dev effects                 how the game describes ability effects worn apart from their item

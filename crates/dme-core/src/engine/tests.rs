@@ -89,6 +89,101 @@ fn a_missing_optional_gem_does_not_block_the_courier_and_off_survives_sharing() 
 }
 
 #[test]
+fn a_couriers_models_carry_its_own_effect_and_its_gem_in_the_package() {
+    use crate::bodies::courier::tests::{model, particle};
+    let (courier, effect) = (model(None), particle("preview"));
+    let fake = fake_install_of(crate::effects::tests::PACKS, &[
+        ("models/courier/drodo/drodo.vmdl_c", &courier),
+        ("models/props_gameplay/donkey.vmdl_c", &courier),
+        ("models/props_gameplay/donkey_dire.vmdl_c", &courier),
+        ("models/props_gameplay/donkey_wings.vmdl_c", &courier),
+        ("models/props_gameplay/donkey_dire_wings.vmdl_c", &courier),
+        ("particles/econ/courier/courier_trail_01/courier_trail_01.vpcf_c", &effect),
+        ("particles/econ/courier/courier_trail_03/courier_trail_03.vpcf_c", &effect),
+    ]);
+    fake.engine.apply(&[Pick::world("courier", "30").with_effect(Some(21))]).unwrap();
+    let package = Archive::open(&fake.engine.dota.mod_package()).unwrap();
+    let walking = package.read("models/props_gameplay/donkey.vmdl_c").unwrap().unwrap();
+    let effects: Vec<String> = resource::references(&walking).unwrap().into_iter().filter(|path| path.ends_with(".vpcf")).collect();
+    assert_eq!(effects.len(), 2, "{effects:?}");
+    assert!(effects.iter().all(|path| package.contains(&format!("{path}_c"))));
+    let items = package.read(ITEMS_GAME).unwrap().unwrap();
+    let game = ItemsGame::parse(&items).unwrap();
+    let default = game.default_item(None, "courier").unwrap();
+    assert!(default.visuals_of_type("particle_create", true).is_empty(), "the item does not create them again");
+}
+
+#[test]
+#[ignore = "requires a local Dota 2 installation"]
+fn every_selectable_courier_effect_is_attached_to_all_four_baby_roshan_models() {
+    let dota = crate::dota::DotaInstall::find().expect("Dota 2 install found");
+    let archive = Archive::open(&dota.game_archive()).unwrap();
+    let catalog = crate::catalog::Catalog::load(&archive).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let engine = Engine { dota, data_dir: data.path().to_path_buf(), refuse_while_running: true };
+    let effects = &catalog.slot(None, "courier").unwrap().effects;
+    assert!(!effects.is_empty());
+    for effect in effects.iter() {
+        let picks = [Pick::world("courier", "10091").with_effect(Some(effect.id))];
+        let built = engine.contents(&archive, &picks, &mut picks.clone(), &EffectsFor::Picked).unwrap();
+        let file = |path: &str| built.own_files.iter().find(|(known, _)| known == path).map(|(_, bytes)| bytes);
+        let alias = "particles/dme_fx/courier_0.vpcf";
+        let particle = file(&format!("{alias}_c")).unwrap_or_else(|| panic!("missing effect {}", effect.id));
+        let decode = |file: &[u8]| crate::kv3::decode_block(resource::block(file, b"DATA").unwrap().unwrap()).unwrap().value;
+        let particle = decode(particle);
+        let configs = particle.get("m_controlPointConfigurations").unwrap().as_array().unwrap();
+        if matches!(effect.id, 47 | 163 | 205 | 206) {
+            let mut attachments = Vec::new();
+            particle.for_each_string(&mut |key, value| {
+                if key == Some("m_attachmentName") {
+                    attachments.push(value);
+                }
+            });
+            for eye in ["attach_eye_l", "attach_eye_m", "attach_eye_r"] {
+                assert!(attachments.contains(&eye), "effect {} lost {eye}", effect.id);
+            }
+        }
+        for at in ["donkey", "donkey_dire", "donkey_wings", "donkey_dire_wings"] {
+            let model = file(&format!("models/props_gameplay/{at}.vmdl_c")).unwrap();
+            assert!(resource::references(model).unwrap().iter().any(|path| path == alias), "{} on {at}", effect.id);
+            let model = decode(model);
+            let keys = model.get("m_modelInfo").unwrap().get("m_keyValueText").unwrap().as_str().unwrap();
+            assert_eq!(keys.matches(alias).count(), 1, "{} on {at}", effect.id);
+            assert!(configs.iter().any(|config| {
+                let Some(name) = config.get("m_name").and_then(|name| name.as_str()) else { return false };
+                keys.contains(&format!("config = \"{name}\""))
+            }), "no matching configuration for {} on {at}", effect.id);
+        }
+    }
+    println!("{} courier effects checked on four models each", effects.len());
+}
+
+#[test]
+#[ignore = "requires a local Dota 2 installation"]
+fn baby_roshans_of_the_game_carry_their_gems_beside_a_hero_with_the_same_one() {
+    let dota = crate::dota::DotaInstall::find().expect("Dota 2 install found");
+    let archive = Archive::open(&dota.game_archive()).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let engine = Engine { dota, data_dir: data.path().to_path_buf(), refuse_while_running: true };
+    for (item, gem) in [("10096", "47"), ("10374", "163"), ("10478", "206"), ("10479", "205"), ("25614", "15"), ("13775", "15"), ("ghost", "15")] {
+        let courier = if item == "ghost" { Pick::world("courier_effect", "18372") } else { Pick::world("courier", item).with_effect((gem == "15").then_some(15)) };
+        let picks = [courier, Pick::hero("npc_dota_hero_axe", crate::apply::HERO_EFFECT_SLOT, gem)];
+        let built = engine.contents(&archive, &picks, &mut picks.clone(), &EffectsFor::Picked).unwrap();
+        let file = |path: &str| built.own_files.iter().find(|(known, _)| known == path).map(|(_, bytes)| bytes);
+        assert!(file(&format!("particles/dme_fx/effect_{gem}.vpcf_c")).is_some(), "the hero's own is there too");
+        for at in ["donkey", "donkey_dire", "donkey_wings", "donkey_dire_wings"] {
+            let model = file(&format!("models/props_gameplay/{at}.vmdl_c")).unwrap();
+            let effects: Vec<String> = resource::references(model).unwrap().into_iter().filter(|path| path.starts_with("particles/dme_fx/courier_")).collect();
+            assert!(!effects.is_empty(), "{item} has no effect on {at}");
+            for path in effects {
+                assert!(file(&format!("{path}_c")).is_some(), "{path} is not in the package");
+            }
+        }
+        assert!(built.missing_others.is_empty(), "{:?}", built.missing_others);
+    }
+}
+
+#[test]
 fn missing_ambient_particles_use_a_small_effect_only_when_its_texture_exists_and_the_original_does_not() {
     let texture = "materials/particle/particle_glow_01.vtex";
     for path in [

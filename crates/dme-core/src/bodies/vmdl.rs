@@ -169,7 +169,7 @@ pub fn patch_vmdl_data(
     replace_blocks_by_index(bytes, &blocks, &replacements).map(Some)
 }
 
-fn replace_blocks_by_index(file: &[u8], blocks: &[BlockInfo], replacements: &[(usize, Vec<u8>)]) -> Result<Vec<u8>> {
+pub(super) fn replace_blocks_by_index(file: &[u8], blocks: &[BlockInfo], replacements: &[(usize, Vec<u8>)]) -> Result<Vec<u8>> {
     let cut_short = || Error::format(WHAT_MODEL, "the file is cut short");
     let table_end = blocks
         .iter()
@@ -285,7 +285,7 @@ pub(super) fn build_particle(resources: &[String], definition: &Value) -> Result
     Ok(out)
 }
 
-fn build_rerl_block(paths: &[String]) -> Result<Vec<u8>> {
+pub(super) fn build_rerl_block(paths: &[String]) -> Result<Vec<u8>> {
     let too_big = |_| Error::format(WHAT_VPCF, "the RERL table would be too big");
     if paths.is_empty() {
         return Ok(vec![0u8; 8]);

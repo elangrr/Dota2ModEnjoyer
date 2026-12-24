@@ -1279,7 +1279,7 @@ Two files keep apart what the player wants and what is in the game.
   without bumping `ClientVersion` or resetting `gameinfo_branchspecific.gi`. The app's background
   worker (`worker.rs`) also stamps all numbered `pak01_*.vpk` chunks under `game\mod_enjoyer` so
   changes to the package can be noticed. The rewrite-rules number goes up whenever sections 3.3,
-  3.4, 3.14 to 3.26 or 6.6 change what is written for the same picks. It is 26 now.
+  3.4, 3.14 to 3.26 or 6.6 change what is written for the same picks. It is 29 now.
   The last write records the installation generation and the verified package fingerprint.
   Play checks the contents and compares that fingerprint before reusing the package.
   The first Play after upgrading from a version without a fingerprint rebuilds it.
@@ -1698,9 +1698,14 @@ the item's style alone. A whole-hero choice of the same gem takes precedence ove
 Golden, Platinum, Lava and Ice Baby Roshan use Touch of Midas, Ionic Vapor, Touch of Flame
 and Touch of Frost respectively when the pick has no effect field. A manual choice overrides
 this, and an explicit zero turns the gem off. The app preserves this choice in saves and share
-codes. If Dota removes the default gem, Play skips it. A matching gem uses
+codes. If Dota removes the default gem, Play skips it. Any of these four gems on a
+Baby Roshan, including one selected by hand on another variant, uses
 `particles/dme_fx/roshan_<id>.vpcf_c` with the original three eye attachments, so the same
 gem on a hero can use its own attachments in the same game.
+
+For a courier, these files are inputs to the model attachments in 3.26. A separate copy
+of the effect follows the courier itself and carries the chosen colour. This also applies
+to a gem chosen by hand and to the Ghostly Courier effect on the default courier.
 
 Build 7046 lacks the three Withering Pain ambient particles and Crystal Scavenger's Augmented
 Mace particle. For just these four missing paths, `bodies::ambient` generates small warm or
@@ -2402,6 +2407,20 @@ four kinds of blocks in `visuals`:
   unit names so all Tier-4 tower blocks resolve and place).
 - `courier` and `courier_flying` on the world courier default item, placed at Valve's default
   courier paths (`models/props_gameplay/donkey*.vmdl`).
+
+Players reported the right courier with no effect in normal matches, even when both
+showed in Demo. After placement, `bodies::courier::keep_on_models` puts the effects on
+the models that appear in the match. It reads the final visuals of item 595, respects
+ground, flight and team restrictions, and leaves loadout-only effects alone. A selected
+skin uses material group zero on models that have the requested group.
+
+The model lists each new particle in both its resource references and the
+`particle_cfg_list` in `m_modelInfo.m_keyValueText`, alongside its existing effects.
+Each `particles/dme_fx/courier_<n>.vpcf_c` uses the game configuration if present,
+then preview, then the first available configuration. Its drivers bind to `self`
+and include the item's control points. The item drops a moved effect and its control
+points to avoid duplicates in Demo. Unsupported effects stay on the item. If a required
+model is missing or cannot take the effects, the item keeps them all.
 
 After the rewrite and 3.24, `bodies::place_all` (and `Prepared::place_models_and_bodies`) places
 each picked model at the server-precached default path (`models/heroes/`, `particles/models/heroes/`,

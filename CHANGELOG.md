@@ -2,6 +2,11 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 1.3.1
+
+- Courier effects now follow the ground and flying models on both teams. This change targets effects that appeared in Demo but went missing in normal matches.
+- Baby Roshan keeps its eye effects when you choose Touch of Midas, Ionic Vapor, Touch of Flame or Touch of Frost on another variant.
+
 ## 1.3.0
 
 - Seven missing hero sets are back, including both Crownfall sets. Picking a set keeps your World choices.

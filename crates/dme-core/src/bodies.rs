@@ -11,6 +11,7 @@ use crate::resource;
 use crate::vpk::{Archive, Entry, OpenFiles};
 
 pub(crate) mod ambient;
+pub(crate) mod courier;
 mod vmdl;
 pub use vmdl::{build_preload_vpcf, patch_vmdl_data};
 

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{KIND_MASK, MARK, MAX_DEPTH, MAX_PREALLOC, SUBTYPE, StringTable, TRAILER, Value, align, checked_take, kind, lz4, read_c_strings, u32_at_what};
 use crate::error::{Error, Result};
 
@@ -36,6 +38,31 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
 
 pub fn is_earlier(block: &[u8]) -> bool {
     block.len() >= 4 && (2..=4).contains(&block[0]) && &block[1..4] == b"3VK"
+}
+
+pub(super) fn from_the_first_version(block: &[u8]) -> Result<Cow<'_, [u8]>> {
+    const HEADER: usize = 40;
+    if block.get(..4) != Some(b"\x013VK".as_slice()) {
+        return Ok(Cow::Borrowed(block));
+    }
+    let cut_short = || Error::format(WHAT, "its values are cut short");
+    let packed = block.get(HEADER..).ok_or_else(cut_short)?;
+    let [compression, bytes, ints, eights, size] = [20, 24, 28, 32, 36].map(|at| u32_at(block, at).unwrap_or(u32::MAX));
+    let buffer = match compression {
+        UNPACKED => packed.get(..size as usize).ok_or_else(cut_short)?.to_vec(),
+        LZ4 => lz4::unpack(packed, size as usize)?,
+        _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
+    };
+    let eights_at = (u64::from(bytes).div_ceil(4) * 4 + 4 * u64::from(ints)).div_ceil(8) * 8;
+    let strings_and_kinds = u64::from(size).checked_sub(eights_at + 8 * u64::from(eights) + 4).ok_or_else(cut_short)?;
+    let mut out = b"\x023VK".to_vec();
+    out.extend_from_slice(&block[4..20]);
+    out.resize(64, 0);
+    for (at, number) in [(at::BYTES, bytes), (at::INTS, ints), (at::EIGHTS, eights), (at::STRINGS_AND_KINDS, strings_and_kinds as u32), (at::SIZE, size), (at::PACKED, size)] {
+        out[at..at + 4].copy_from_slice(&number.to_le_bytes());
+    }
+    out.extend_from_slice(&buffer);
+    Ok(Cow::Owned(out))
 }
 
 fn unpack(block: &[u8]) -> Result<(usize, Vec<u8>)> {
@@ -418,6 +445,22 @@ mod tests {
             ("m_vecOffset", Value::Typed(kind::SHORT_ARRAY, kind::DOUBLE, vec![Value::Double(1.0), Value::Double(0.0), Value::Double(0.5)])),
             ("m_Operators", Value::Array(vec![object(&[("_class", text("C_OP_Decay"))]), Value::Plain(kind::INT_ONE), Value::Typed(LONG_ARRAY, kind::INT32, vec![])])),
         ])
+    }
+
+    #[test]
+    fn a_block_of_the_first_version_reads_as_one_of_the_second() {
+        for compression in [UNPACKED, LZ4] {
+            let second = Document::made(2, compression, system()).write().unwrap();
+            let mut first = b"\x013VK".to_vec();
+            first.extend_from_slice(&second[4..24]);
+            first.extend_from_slice(&second[at::BYTES..at::STRINGS_AND_KINDS]);
+            first.extend_from_slice(&second[at::SIZE..at::PACKED]);
+            first.extend_from_slice(&second[64..]);
+            assert_eq!(read(&from_the_first_version(&first).unwrap()).unwrap().root, system());
+            assert!(from_the_first_version(&first[..50]).is_err() && from_the_first_version(&first[..30]).is_err());
+        }
+        let fifth = b"\x053VK".as_slice();
+        assert_eq!(from_the_first_version(fifth).unwrap().as_ref(), fifth);
     }
 
     #[test]

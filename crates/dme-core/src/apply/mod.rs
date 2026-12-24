@@ -727,7 +727,15 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
             });
             for (effect, style) in piece.map(|fx| (fx, 0)).into_iter().chain(plan.extra_effects.iter().copied()) {
                 if trails::is_colorable_attached_effect(effect) {
-                    let roshan = plan.look.as_ref().is_some_and(|look| picks[look.index].default_courier_effect() == Some(effect.id));
+                    let roshan = matches!(effect.id, 47 | 163 | 205 | 206) && plan.look.as_ref().is_some_and(|look| {
+                        let pick = &picks[look.index];
+                        pick.default_courier_effect().is_some() || (pick.hero.is_none() && pick.slot.eq_ignore_ascii_case("courier")
+                            && look.item.visuals_of_type("courier", true).iter().any(|block| {
+                                block.str("modifier").and_then(as_text).is_some_and(|path| {
+                                    crate::resource::normal_cow(path).starts_with("models/courier/baby_rosh/")
+                                })
+                            }))
+                    });
                     attached_particles.insert((effect.id, roshan));
                     let alias = if roshan { trails::roshan_fx_alias(effect.id) } else { trails::hero_fx_alias(effect.id) };
                     let color = trails::color_for_attached(effect, style);
@@ -857,6 +865,20 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
 }
 
 impl Prepared {
+    pub(crate) fn world_item(&self, game: &ItemsGame<'_>, slot: &str) -> Option<&[u8]> {
+        let default = game.default_item(None, slot)?;
+        self.edits.iter().find(|edit| edit.id == default.id).map(|edit| edit.content.as_slice())
+    }
+
+    pub(crate) fn set_world_item(&mut self, game: &ItemsGame<'_>, slot: &str, content: Vec<u8>) {
+        let index = game.default_item(None, slot).and_then(|default| self.edits.iter().position(|edit| edit.id == default.id));
+        if let Some(index) = index {
+            self.expected[index].blocks = Block::document(&content).block("visuals").map(|v| v.pairs().count());
+            self.edits[index].content = content;
+            self.expected[index].marked.clear();
+        }
+    }
+
     pub fn referenced_files(&self) -> Vec<String> {
         let mut files = Vec::new();
         for edit in &self.edits {

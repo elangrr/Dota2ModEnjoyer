@@ -39,7 +39,7 @@ use crate::{aseq, bodies, effects, fsutil, gameinfo, map_effect, process, sounds
 
 pub const ITEMS_GAME: &str = "scripts/items/items_game.txt";
 
-const REWRITE_RULES: u32 = 28;
+const REWRITE_RULES: u32 = 29;
 
 #[derive(Default)]
 struct Contents {
@@ -129,6 +129,7 @@ fn add_world_files(
     Ok(())
 }
 
+const COURIER: &str = "courier";
 const BRANCH_FILE: &str = "gameinfo_branchspecific.gi";
 
 #[derive(Clone, Debug)]
@@ -551,6 +552,35 @@ impl Engine {
         let bodygroups = std::mem::take(&mut prepared.bodygroups);
         let hero_skins = std::mem::take(&mut prepared.hero_skins);
         let preload_particles = std::mem::take(&mut prepared.preload_particles);
+        let open = crate::vpk::OpenFiles::default();
+        let mut hero_fx_files: Vec<NewFile> = Vec::new();
+        for (id, roshan) in attached_particles {
+            let effect = game.attached_effect(id).ok_or_else(|| Error::NotFound(format!("there is no effect numbered {id}")))?;
+            if roshan {
+                let path = compiled(effect.system);
+                let bytes = archive.read_keeping_open(&path, &open)?.ok_or(Error::NotFound(path))?;
+                hero_fx_files.push((compiled(&trails::roshan_fx_alias(id)), bytes));
+            } else {
+                hero_fx_files.extend(trails::hero_fx_files(archive, effect)?);
+            }
+        }
+        let courier = match prepared.world_item(&game, COURIER) {
+            Some(item) => bodies::courier::keep_on_models(item, &bodies_placed, &|path| {
+                let path = compiled(path);
+                if let Some((_, made)) = hero_fx_files.iter().find(|(known, _)| *known == path) {
+                    return Ok(Some(made.clone()));
+                }
+                archive.read_keeping_open(model_stand_ins.get(&path).unwrap_or(&path), &open)
+            })?,
+            None => None,
+        };
+        let (courier_models, courier_particles) = match courier {
+            Some(kept) => {
+                prepared.set_world_item(&game, COURIER, kept.item);
+                (kept.models, kept.particles)
+            }
+            None => Default::default(),
+        };
         let (patched, swaps) = prepared.finish(&game, &vanilla, true)?;
         let placed_targets: FxHashSet<String> = patched
             .placed
@@ -595,8 +625,12 @@ impl Engine {
             .collect();
         missing_others.sort();
         missing_others.dedup();
-        let open = crate::vpk::OpenFiles::default();
-        let all_placed: Vec<&apply::Placed> = patched.placed.iter().chain(&bodies_placed).collect();
+        let all_placed: Vec<&apply::Placed> = patched.placed.iter().chain(&bodies_placed)
+            .filter(|placed| courier_models.is_empty() || {
+                let target = compiled(&placed.at);
+                !courier_models.iter().any(|(path, _)| *path == target)
+            })
+            .collect();
         let read_placed = |placed: &apply::Placed, open_files: &crate::vpk::OpenFiles| -> Result<NewFile> {
             let from = compiled(&placed.model);
             let data = match archive.read_keeping_open(&from, open_files)? {
@@ -675,6 +709,7 @@ impl Engine {
                 }
             }
         }
+        placed_files.extend(courier_models);
         bodies::break_reference_cycles_in_archive(&mut placed_files, archive, &open)?;
         let (extra_swaps, sound_layers) = sounds::companion_edits(&swaps, &patched.changes);
         let mut all_swaps = swaps;
@@ -700,17 +735,6 @@ impl Engine {
                 trail_files.extend(kind.files(archive)?);
             }
         }
-        let mut hero_fx_files: Vec<NewFile> = Vec::new();
-        for (id, roshan) in attached_particles {
-            let effect = game.attached_effect(id).ok_or_else(|| Error::NotFound(format!("there is no effect numbered {id}")))?;
-            if roshan {
-                let path = compiled(effect.system);
-                let bytes = archive.read_keeping_open(&path, &open)?.ok_or(Error::NotFound(path))?;
-                hero_fx_files.push((compiled(&trails::roshan_fx_alias(id)), bytes));
-            } else {
-                hero_fx_files.extend(trails::hero_fx_files(archive, effect)?);
-            }
-        }
         let mut preload_files: Vec<NewFile> = Vec::with_capacity(preload_particles.len());
         for (_hero, vpcf_path, vmdls) in &preload_particles {
             if !vmdls.is_empty() {
@@ -725,6 +749,7 @@ impl Engine {
         own_files.extend(emblem_files);
         own_files.extend(trail_files);
         own_files.extend(hero_fx_files);
+        own_files.extend(courier_particles);
         own_files.extend(world_particles(archive, &game, for_items, &open)?);
         add_world_files(archive, Some(&game), picks, &mut changes, &mut own_files)?;
         Ok(Contents { bytes: Some(bytes), own_files, changes, missing_others })

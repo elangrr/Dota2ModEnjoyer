@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/33d688677e7811f0dc8012d4557127f44d6980d168af902f8bbb8dfa011c3224"><img src="https://img.shields.io/badge/VirusTotal-2%20of%2070%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 2 of 70 scanners flag it" height="40"></a><!-- /virustotal -->
+  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/394fc5d16299585d7e738de1d64362cb5d0cbfa35b68757cf6fc8ea25d770146"><img src="https://img.shields.io/badge/VirusTotal-1%20of%2069%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 1 of 69 scanners flag it" height="40"></a><!-- /virustotal -->
   &nbsp;
   <a href="#support-us"><img src="assets/buttons/donate.svg" alt="Support us" height="40"></a>
 </p>
@@ -68,7 +68,8 @@ change it at the top of Settings.
 - Personas, without owning them.
 - The courier, ward, terrain, weather, music, announcer, HUD, loading screen and more.
   Golden, Platinum, Lava and Ice Baby Roshan start with their matching effects. You can
-  change or remove the effect under **World → Courier**.
+  change or remove the effect under **World → Courier**. Some couriers have built-in
+  effects that appear only in flight.
 - World also has Tormentor, Ancient, Poogie and Diretide cosmetics. Some need the pet or
   event to be active. Entries marked **view only** let you look up account items or missing
   cosmetics without adding them to your picks.
@@ -198,6 +199,7 @@ link opens the full result for that file. A release that Microsoft's scanner fla
 
 | Version | The app | The command-line tool |
 |---|---|---|
+| 1.3.1 | [1 of 69 scanners flag it](https://www.virustotal.com/gui/file/394fc5d16299585d7e738de1d64362cb5d0cbfa35b68757cf6fc8ea25d770146) | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/3fd1a30d7e9148bb1a7e8cfda3b737a4032f3626788277ef46ad6fbedd0de387) |
 | 1.3.0 | [2 of 70 scanners flag it](https://www.virustotal.com/gui/file/33d688677e7811f0dc8012d4557127f44d6980d168af902f8bbb8dfa011c3224) | [0 of 67 scanners flag it](https://www.virustotal.com/gui/file/5128eec80899f8e2aec8a6e03a9c89c9443f4ac075869152404ba98f34935bec) |
 | 1.2.1 | [1 of 70 scanners flag it](https://www.virustotal.com/gui/file/ac779ac7ba9b5ec8dcf17160037bd23e20cdd2496dda4fffcce5a17733706703) | [0 of 66 scanners flag it](https://www.virustotal.com/gui/file/59fb7667639fa2d72db9b4e7f18454d1db33020e16d5ff737b46eb3d3aaf590a) |
 | 1.2.0 | [2 of 70 scanners flag it](https://www.virustotal.com/gui/file/c0bfa7c2ab4ae2f47e396cfaf7faad66cfdb5469f6cefe71bd539bd1531d9254) | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/a2660cc183ff1292bd4b6048b125e85ec13d40043f2723c6f8106e8656d91fc2) |

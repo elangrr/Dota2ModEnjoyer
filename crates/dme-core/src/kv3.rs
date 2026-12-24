@@ -297,6 +297,10 @@ impl Kv3Block {
     }
 }
 
+pub(crate) fn from_the_first_version(block: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    earlier::from_the_first_version(block)
+}
+
 pub fn decode_block(block: &[u8]) -> Result<Kv3Block> {
     if block.len() < 20 || &block[1..4] != b"3VK" {
         return Err(Error::format(WHAT, "its values are not binary KeyValues 3 (versions 2 to 5)"));

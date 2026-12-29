@@ -107,6 +107,11 @@ pub(crate) mod tests {
         Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&files).unwrap()).unwrap()
     }
 
+    pub(crate) fn archive_of<'a, P: AsRef<str> + 'a, D: AsRef<[u8]> + 'a>(files: impl IntoIterator<Item = &'a (P, D)>) -> Archive {
+        let files: Vec<PackFile> = files.into_iter().map(|(path, data)| PackFile { path: path.as_ref(), data: data.as_ref() }).collect();
+        Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&files).unwrap()).unwrap()
+    }
+
     pub(crate) fn trees_of(kind: &Kind) -> Vec<String> {
         let mut paths: Vec<String> = kind.swaps.iter().flat_map(|(own, other)| [Kind::path(own), Kind::path(other)]).collect();
         paths.sort();

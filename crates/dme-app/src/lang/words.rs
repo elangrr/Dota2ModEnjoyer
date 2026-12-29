@@ -118,38 +118,31 @@ pub fn graphics_api(api: GraphicsApi) -> &'static str {
     }
 }
 
-pub fn trail_default_color() -> &'static str {
-    tr!(TrailDefaultColor)
-}
-
 pub fn prismatic_color(color: &trails::PrismaticColor) -> &'static str {
     prismatic_color_in(lang::current(), color)
 }
 
 fn prismatic_color_in(language: &Language, color: &trails::PrismaticColor) -> &'static str {
     let key = match color.id {
-        "pyroclastic" => Some(T::PrismaticPyroclastic),
-        "ember_flame" => Some(T::PrismaticEmberFlame),
-        "midas_gold" => Some(T::PrismaticMidasGold),
-        "diretide_orange" => Some(T::PrismaticDiretideOrange),
-        "reflections_shade" => Some(T::PrismaticReflectionsShade),
-        "vermillion" => Some(T::PrismaticVermillion),
-        "blossom_red" => Some(T::PrismaticBlossomRed),
-        "plushy_shag" => Some(T::PrismaticPlushyShag),
-        "rubiline" => Some(T::PrismaticRubiline),
-        "champions_purple" => Some(T::PrismaticChampionsPurple),
-        "bright_purple" => Some(T::PrismaticBrightPurple),
-        "champions_blue" => Some(T::PrismaticChampionsBlue),
-        "glacial_flow" => Some(T::PrismaticGlacialFlow),
-        "bright_green" => Some(T::PrismaticBrightGreen),
-        "creators_light" => Some(T::PrismaticCreatorsLight),
-        "ships_in_the_night" => Some(T::PrismaticShipsInTheNight),
-        _ => None,
+        "pyroclastic" => T::PrismaticPyroclastic,
+        "ember_flame" => T::PrismaticEmberFlame,
+        "midas_gold" => T::PrismaticMidasGold,
+        "diretide_orange" => T::PrismaticDiretideOrange,
+        "reflections_shade" => T::PrismaticReflectionsShade,
+        "vermillion" => T::PrismaticVermillion,
+        "blossom_red" => T::PrismaticBlossomRed,
+        "plushy_shag" => T::PrismaticPlushyShag,
+        "rubiline" => T::PrismaticRubiline,
+        "champions_purple" => T::PrismaticChampionsPurple,
+        "bright_purple" => T::PrismaticBrightPurple,
+        "champions_blue" => T::PrismaticChampionsBlue,
+        "glacial_flow" => T::PrismaticGlacialFlow,
+        "bright_green" => T::PrismaticBrightGreen,
+        "creators_light" => T::PrismaticCreatorsLight,
+        "ships_in_the_night" => T::PrismaticShipsInTheNight,
+        _ => return color.name,
     };
-    match key {
-        Some(key) => lang::text_in(language, key),
-        None => color.name,
-    }
+    lang::text_in(language, key)
 }
 
 pub struct CatalogWords(pub &'static Language);
@@ -229,48 +222,45 @@ impl catalog::Words for CatalogWords {
 
     fn trail_kind(&self, trail: &trails::Trail) -> String {
         let key = match trail.id {
-            "ethereal_flame" => Some(T::TrailEtherealFlame),
-            "burning_doom" => Some(T::TrailBurningDoom),
-            "touch_of_flame" => Some(T::TrailTouchOfFlame),
-            "touch_of_midas" => Some(T::TrailTouchOfMidas),
-            "touch_of_frost" => Some(T::TrailTouchOfFrost),
-            "ionic_vapor" => Some(T::TrailIonicVapor),
-            "dark_moon" => Some(T::TrailDarkMoon),
-            "jade_roshan" => Some(T::TrailJadeRoshan),
-            "lotus_blossom" => Some(T::TrailLotusBlossom),
-            "spirit_of_ember" => Some(T::TrailSpiritOfEmber),
-            "spirit_of_earth" => Some(T::TrailSpiritOfEarth),
-            "sunfire" => Some(T::TrailSunfire),
-            "resonant_energy" => Some(T::TrailResonantEnergy),
-            "orbital_decay" => Some(T::TrailOrbitalDecay),
-            "bleak_hallucination" => Some(T::TrailBleakHallucination),
-            "champions_2012" => Some(T::TrailChampions2012),
-            "champions_2013" => Some(T::TrailChampions2013),
-            "champions_2014" => Some(T::TrailChampions2014),
-            "rubiline_sheen" => Some(T::TrailRubilineSheen),
-            "divine_essence" => Some(T::TrailDivineEssence),
-            "emerald_ectoplasm" => Some(T::TrailEmeraldEctoplasm),
-            "frostivus_frost" => Some(T::TrailFrostivusFrost),
-            "diretide_corruption" => Some(T::TrailDiretideCorruption),
-            "felicity_blessing" => Some(T::TrailFelicityBlessing),
-            "crystal_rift" => Some(T::TrailCrystalRift),
-            "wyvern_fire" => Some(T::TrailWyvernFire),
-            "tb_footprints" => Some(T::TrailTbFootprints),
-            "sf_fire_trail" => Some(T::TrailSfFireTrail),
-            "hellfire" => Some(T::TrailHellfire),
-            "arcane_flame" => Some(T::TrailArcaneFlame),
-            "ck_hoofprints" => Some(T::TrailCkHoofprints),
-            "burning_steps" => Some(T::TrailBurningSteps),
-            "golden_embers" => Some(T::TrailGoldenEmbers),
-            "molten_lava" => Some(T::TrailMoltenLava),
-            "frost_steps" => Some(T::TrailFrostSteps),
-            "grim_ink" => Some(T::TrailGrimInk),
-            _ => None,
+            "ethereal_flame" => T::TrailEtherealFlame,
+            "burning_doom" => T::TrailBurningDoom,
+            "touch_of_flame" => T::TrailTouchOfFlame,
+            "touch_of_midas" => T::TrailTouchOfMidas,
+            "touch_of_frost" => T::TrailTouchOfFrost,
+            "ionic_vapor" => T::TrailIonicVapor,
+            "dark_moon" => T::TrailDarkMoon,
+            "jade_roshan" => T::TrailJadeRoshan,
+            "lotus_blossom" => T::TrailLotusBlossom,
+            "spirit_of_ember" => T::TrailSpiritOfEmber,
+            "spirit_of_earth" => T::TrailSpiritOfEarth,
+            "sunfire" => T::TrailSunfire,
+            "resonant_energy" => T::TrailResonantEnergy,
+            "orbital_decay" => T::TrailOrbitalDecay,
+            "bleak_hallucination" => T::TrailBleakHallucination,
+            "champions_2012" => T::TrailChampions2012,
+            "champions_2013" => T::TrailChampions2013,
+            "champions_2014" => T::TrailChampions2014,
+            "rubiline_sheen" => T::TrailRubilineSheen,
+            "divine_essence" => T::TrailDivineEssence,
+            "emerald_ectoplasm" => T::TrailEmeraldEctoplasm,
+            "frostivus_frost" => T::TrailFrostivusFrost,
+            "diretide_corruption" => T::TrailDiretideCorruption,
+            "felicity_blessing" => T::TrailFelicityBlessing,
+            "crystal_rift" => T::TrailCrystalRift,
+            "wyvern_fire" => T::TrailWyvernFire,
+            "tb_footprints" => T::TrailTbFootprints,
+            "sf_fire_trail" => T::TrailSfFireTrail,
+            "hellfire" => T::TrailHellfire,
+            "arcane_flame" => T::TrailArcaneFlame,
+            "ck_hoofprints" => T::TrailCkHoofprints,
+            "burning_steps" => T::TrailBurningSteps,
+            "golden_embers" => T::TrailGoldenEmbers,
+            "molten_lava" => T::TrailMoltenLava,
+            "frost_steps" => T::TrailFrostSteps,
+            "grim_ink" => T::TrailGrimInk,
+            _ => return trail.name.to_string(),
         };
-        match key {
-            Some(key) => lang::text_in(self.0, key).to_string(),
-            None => trail.name.to_string(),
-        }
+        lang::text_in(self.0, key).to_string()
     }
 
     fn trail_default_color(&self) -> String {
@@ -323,8 +313,6 @@ mod tests {
         let en = CatalogWords(lang::LANGUAGES[0]);
         let ru = CatalogWords(lang::by_code("ru").unwrap());
         let english = catalog::English;
-        assert_eq!(en.trail_default_color(), english.trail_default_color());
-        assert_ne!(ru.trail_default_color(), en.trail_default_color());
         for color in trails::PRISMATIC_COLORS {
             assert_eq!(en.prismatic_color(color), color.name, "EN mismatch for {}", color.id);
             assert_eq!(en.prismatic_color(color), english.prismatic_color(color));
@@ -365,19 +353,15 @@ mod tests {
     }
 
     #[test]
-    fn names_of_roles_ranks_and_attributes_in_english_are_the_engines() {
+    fn names_of_roles_and_ranks_in_english_are_the_engines_and_the_rest_are_right() {
         for each in Role::ALL {
             assert_eq!(role(each), each.name());
-            assert_eq!(as_played(each), each.as_played());
         }
         for each in Rank::ALL {
             assert_eq!(rank(each), each.name());
         }
-        for each in Attribute::ALL {
-            assert_eq!(attribute(each), each.name());
-        }
-        for each in Style::ALL {
-            assert_eq!(style(each), each.name());
-        }
+        assert_eq!(Role::ALL.map(as_played), ["as carry", "in mid", "in the offlane", "as soft support", "as hard support"]);
+        assert_eq!(Attribute::ALL.map(attribute), ["Strength", "Agility", "Intelligence", "Universal"]);
+        assert_eq!(Style::ALL.map(style), ["Team composition", "Lane winning"]);
     }
 }

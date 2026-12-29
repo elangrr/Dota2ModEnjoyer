@@ -89,6 +89,7 @@ impl App {
 
     pub(super) fn footer(&mut self, ui: &mut Ui) {
         let facts = self.facts(ui.ctx());
+        let compat = self.compatibility_footer_badge();
         let frame = egui::Frame::new().outer_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 10 }).inner_margin(egui::Margin::symmetric(14, 10));
         let bar = egui::Panel::bottom("footer").show_separator_line(false).frame(frame).show(ui, |ui| {
             theme::paint_glass(ui.painter(), ui.max_rect().expand2(vec2(14.0, 10.0)), theme::GLASS_ROUND);
@@ -109,8 +110,10 @@ impl App {
                     }
                 }
                 ui.add_space(8.0);
-                if said(ui, &facts) {
-                    self.open_setup(false);
+                match said(ui, &facts, compat.as_ref()) {
+                    FooterClick::Setup => self.open_setup(false),
+                    FooterClick::Compatibility => self.open_compatibility(None),
+                    FooterClick::None => {}
                 }
             });
         });
@@ -124,7 +127,7 @@ impl App {
         }
         let Some(banner) = &mut self.banner else { return self.coming(ctx) };
         let since = *banner.since.get_or_insert(now);
-        let (mut close, mut undo, mut update, mut reported) = (false, false, false, false);
+        let (mut close, mut undo, mut update, mut reported, mut review_compat) = (false, false, false, false, false);
         let mut check = false;
         let (mut copied, mut report_at) = (None, None);
         if let Some(stays) = banner.stays() {
@@ -150,8 +153,10 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(vec2(width, text.size().y), Sense::hover());
                 ui.painter().galley(rect.min, text, color);
                 ui.add_space(2.0);
-                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                let row = vec2(width, ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                     close |= ui.button(if banner.update { tr!(Later) } else { tr!(Close) }).clicked();
+                    review_compat = banner.compatibility && ui.button(tr!(CompatReview)).clicked();
                     update = banner.update && ui.button(tr!(Update)).on_hover_text(tr!(UpdateHint)).clicked();
                     undo = banner.undo.is_some() && ui.button(tr!(Undo)).on_hover_text(tr!(UndoHint)).clicked();
                     if let Some(details) = &banner.details {
@@ -174,12 +179,13 @@ impl App {
         }
         if check {
             self.open_setup(false);
+        } else if review_compat {
+            self.open_compatibility(None);
         } else if reported {
             self.banner = None;
         } else if undo {
             if let Some(before) = self.banner.take().and_then(|banner| banner.undo) {
                 self.loadout = before;
-                self.saved = self.loadout.clone();
                 self.save_picks();
             }
         } else if update {
@@ -202,9 +208,6 @@ impl App {
             (false, _) => tr!(DownloadingVersion, version),
         };
         let now = ctx.input(|input| input.time);
-        if come.is_none() {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
         let room = ctx.content_rect();
         let width = (room.width() - 140.0).clamp(240.0, 400.0);
         let above_the_bar = -(room.bottom() - self.footer_top + 10.0);
@@ -225,7 +228,14 @@ impl App {
     }
 }
 
-fn said(ui: &mut Ui, facts: &Facts) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterClick {
+    None,
+    Setup,
+    Compatibility,
+}
+
+fn said(ui: &mut Ui, facts: &Facts, compat: Option<&(Tone, String)>) -> FooterClick {
     let (tone, sentence) = facts.sentence();
     let width = ui.available_width().max(0.0);
     let status_badge = facts.badge();
@@ -234,14 +244,33 @@ fn said(ui: &mut Ui, facts: &Facts) -> bool {
         (ui.painter().layout_no_wrap(words.to_string(), FontId::proportional(theme::SMALL + 0.5), color), color)
     });
     let before = badge.as_ref().map_or(24.0, |(words, _)| words.size().x + 32.0);
+    let text_width = (width - before).max(80.0);
     let lay_out = |text: &str, size: f32, color: Color32, rows: usize| {
-        views::widgets::ellipsized_galley(ui.painter(), text, FontId::proportional(size), color, (width - before).max(80.0), rows)
+        views::widgets::ellipsized_galley(ui.painter(), text, FontId::proportional(size), color, text_width, rows)
     };
     let sentence = lay_out(&sentence, 16.0, theme::text(), 3);
     let repair = matches!(facts.mods, dme_core::engine::ModState::NeedsRepair(_) | dme_core::engine::ModState::ChangedByOther(_));
-    let tip = (repair || facts.tip().is_some()).then(|| lay_out(tr!(CheckSetup), theme::SMALL, theme::accent_text(), 1));
+    let show_setup = repair || facts.tip().is_some();
+    let compat_galley = compat.map(|(compat_tone, label)| {
+        let color = tone_color(*compat_tone);
+        let max_w = if show_setup { (text_width * 0.65).max(80.0) } else { text_width };
+        (views::widgets::ellipsized_galley(ui.painter(), label, FontId::proportional(theme::SMALL), color, max_w, 1), color, label.as_str())
+    });
+    let sep_galley = (compat_galley.is_some() && show_setup)
+        .then(|| ui.painter().layout_no_wrap("  ·  ".to_string(), FontId::proportional(theme::SMALL), theme::text_dim()));
+    let setup_max_w = match (&compat_galley, &sep_galley) {
+        (Some((cg, ..)), Some(sg)) => (text_width - cg.size().x - sg.size().x).max(0.0),
+        _ => text_width,
+    };
+    let tip = (show_setup && setup_max_w >= 48.0).then(|| {
+        views::widgets::ellipsized_galley(ui.painter(), tr!(CheckSetup), FontId::proportional(theme::SMALL), theme::accent_text(), setup_max_w, 1)
+    });
+    let sub_h = compat_galley
+        .as_ref()
+        .map_or(0.0, |(g, ..)| g.size().y)
+        .max(tip.as_ref().map_or(0.0, |g| g.size().y));
     let first_line = sentence.rows.first().map_or(sentence.size().y, |placed| placed.row.height());
-    let height = sentence.size().y + tip.as_ref().map_or(0.0, |tip| tip.size().y + 2.0);
+    let height = sentence.size().y + if sub_h > 0.0 { sub_h + 2.0 } else { 0.0 };
 
     let (rect, _) = ui.allocate_exact_size(vec2(width, height.max(46.0)), Sense::hover());
     let top = rect.center().y - height / 2.0;
@@ -261,14 +290,40 @@ fn said(ui: &mut Ui, facts: &Facts) -> bool {
     let painter = ui.painter();
     let tip_top = top + sentence.size().y + 2.0;
     painter.galley(pos2(rect.left() + before, top), sentence, theme::text());
+    let mut x = rect.left() + before;
+    let mut clicked = FooterClick::None;
+    if let Some((galley, color, full_label)) = compat_galley {
+        let origin = pos2(x, tip_top);
+        let size = galley.size();
+        let elided = galley.elided;
+        let area = Rect::from_min_size(origin, size);
+        painter.galley(origin, galley, color);
+        let link = ui.interact(area, ui.scope_id().with("compatibility check"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let link = if elided { link.on_hover_text(full_label) } else { link };
+        if link.clicked() {
+            clicked = FooterClick::Compatibility;
+        }
+        x += size.x;
+    }
+    if let Some(sep) = sep_galley.filter(|_| tip.is_some()) {
+        let size = sep.size();
+        painter.galley(pos2(x, tip_top), sep, theme::text_dim());
+        x += size.x;
+    }
     if let Some(tip) = tip {
-        let origin = pos2(rect.left() + before, tip_top);
+        let origin = pos2(x, tip_top);
         let area = Rect::from_min_size(origin, tip.size());
         painter.galley(origin, tip, theme::accent_text());
-        return ui.interact(area, ui.scope_id().with("check setup"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!(Tip)).clicked();
+        let link = ui.interact(area, ui.scope_id().with("check setup"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let resp = match facts.tip() {
+            Some(words) => link.on_hover_text(words),
+            None => link,
+        };
+        if resp.clicked() {
+            clicked = FooterClick::Setup;
+        }
     }
-    false
+    clicked
 }
 
 fn message_frame() -> egui::Frame {
@@ -351,5 +406,109 @@ fn tone_color(tone: Tone) -> Color32 {
         Tone::Plain => theme::text_dim(),
         Tone::Good => theme::good(),
         Tone::Warn => theme::warn(),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod headless {
+    use std::path::Path;
+
+    use dme_core::dota::DotaInstall;
+    use dme_core::engine::Engine;
+
+    use super::*;
+    use crate::settings::Settings;
+
+    pub fn app(ctx: &egui::Context, dir: &Path, settings: Settings) -> App {
+        let options = crate::Options { dota: Some(dir.join("no dota")), data_dir: Some(dir.join("data")), update_from: Some(String::new()), ..Default::default() };
+        let settings = Settings { language: Some("en".to_string()), ..settings };
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options, settings, false);
+        assert!(app.engine.is_none() && app.worker.is_none() && app.updater.is_none());
+        let exe = dir.join("dota/game/bin/win64/dota2.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(exe, b"").unwrap();
+        app.engine = Some(Engine { dota: DotaInstall::at(dir.join("dota")).unwrap(), data_dir: dir.join("data"), refuse_while_running: true });
+        app
+    }
+
+    pub fn frame(ctx: &egui::Context, time: f64, events: Vec<egui::Event>, show: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        frame_in(ctx, vec2(1280.0, 1400.0), time, events, show)
+    }
+
+    pub fn frame_in(ctx: &egui::Context, size: egui::Vec2, time: f64, events: Vec<egui::Event>, show: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), size));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, show);
+        output.textures_delta.clear();
+        output
+    }
+
+    pub fn drawn(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(said) if said.galley.text() == text => Some(said.visual_bounding_rect().center()),
+            _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dme_core::engine::ModState;
+
+    use super::headless::{drawn, frame, frame_in};
+    use super::*;
+    use crate::app::Banner;
+    use crate::settings::Settings;
+    use crate::worker::Failure;
+
+    #[test]
+    fn a_failure_whose_buttons_need_two_rows_stays_where_it_is_and_later_messages_still_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = super::headless::app(&ctx, dir.path(), Settings::default());
+        let window = vec2(400.0, 800.0);
+        app.footer_top = 700.0;
+        let mut time = 0.0;
+        let mut places = |app: &mut App, texts: [&str; 3]| {
+            time += 1.0 / 60.0;
+            let output = frame_in(&ctx, window, time, Vec::new(), |ui| app.message(ui.ctx()));
+            texts.map(|text| drawn(&output, text))
+        };
+        let failed = ["It went wrong.", tr!(Close), tr!(Report)];
+        app.banner = Some(Banner::failure(Failure { sentence: failed[0].to_string(), english: String::new(), details: "why".to_string() }));
+        places(&mut app, failed);
+        let first = places(&mut app, failed);
+        let [Some(text), Some(close), Some(report)] = first else { panic!("{first:?}") };
+        assert!(text.y < close.y && close.y < report.y && report.y < app.footer_top, "{first:?}");
+        for _ in 0..150 {
+            assert_eq!(places(&mut app, failed), first);
+        }
+        for later in [Banner::new(Tone::Good, "Done."), Banner::with_undo("Taken off.".to_string(), Default::default())] {
+            let texts = [later.text.clone(), tr!(Close).to_string()];
+            app.banner = Some(later);
+            places(&mut app, failed);
+            let [text, close, _] = places(&mut app, [&texts[0], &texts[1], ""]);
+            let window = Rect::from_min_size(pos2(0.0, 0.0), window);
+            assert!([text, close].iter().all(|at| at.is_some_and(|at| window.contains(at))), "{} at {text:?}, {close:?}", texts[0]);
+        }
+    }
+
+    #[test]
+    fn the_link_to_the_setup_check_has_the_tip_about_missing_items_only_where_it_fits() {
+        let nothing = || Facts {
+            loaded: true, load_failed: false, busy: None, starting: false, running: false, mods: ModState::Off, picks: 0, away: false, in_game: false,
+            reach_nobody: false, half_undone: false, undone: false, steam_busy: false, shop_builds: false, shop_builds_loading: false,
+        };
+        for (facts, fits) in [
+            (Facts { picks: 1, mods: ModState::On, ..nothing() }, true),
+            (Facts { mods: ModState::NeedsRepair("x".to_string()), ..nothing() }, false),
+            (Facts { picks: 1, mods: ModState::ChangedByOther("x".to_string()), ..nothing() }, false),
+        ] {
+            let ctx = egui::Context::default();
+            let first = frame(&ctx, 0.0, Vec::new(), |ui| { said(ui, &facts, None); });
+            let link = drawn(&first, tr!(CheckSetup)).expect("the link is there");
+            frame(&ctx, 1.0, vec![egui::Event::PointerMoved(link)], |ui| { said(ui, &facts, None); });
+            let tips = (2..6).filter(|&time| drawn(&frame(&ctx, f64::from(time), Vec::new(), |ui| { said(ui, &facts, None); }), tr!(Tip)).is_some()).count();
+            assert_eq!(tips > 0, fits, "{:?}", facts.mods);
+        }
     }
 }

@@ -12,6 +12,7 @@ use self::state::{
     CORE_GAP, CachedPoint, CachedRole, CachedTalentRow, GAP, ITEM, OwnedCore, OwnedNeutralTier, build_summary, drawn, fitted, fitted_with_gap, good_vs_summary, in_its_place, item_words,
     neutral_tier_rows, neutral_words, other_words, point_of, pro_words, row_stack_height, talent_words, tier_words, wrap_item_rows, wrap_item_rows_with_gap,
 };
+use super::draft::{delta_color, paint_structured_reasons};
 use super::tiles;
 use super::widgets::{self, Asked, Fetched, LINE_HIGH, Line, RANKS_WIDE, SOURCE_PAGE};
 use super::{dim, hero_name_of, title_bar};
@@ -50,7 +51,7 @@ pub struct View<'a> {
     pub shop_builds: bool,
     pub shop_builds_synced: bool,
     pub shop_builds_role: Option<Role>,
-    pub drafted_heroes: &'a [String],
+    pub drafted_heroes: &'a [&'a str],
     pub pool_heroes: &'a [String],
     pub now: u64,
 }
@@ -185,38 +186,19 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
         let start_rows = wrap_item_rows(&cached.start, item, content_wide, |b| b.bought.copies);
         let start_high = row_stack_height(line, start_rows.len());
         part_styled(ui, tr!(PartStart), &cached.start_note, true, start_high, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = GAP;
-                for row in &start_rows {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = GAP;
-                        for &idx in row {
-                            let entry = &cached.start[idx];
-                            let shown = Shown {
-                                picture: &entry.picture,
-                                copies: entry.bought.copies,
-                                corner: None,
-                                under: &entry.under,
-                                ink: theme::text_dim(),
-                                face: None,
-                                extra_faces: 0,
-                                highlight_good: false,
-                            };
-                            if let Some(tile) = item_tile(ui, pictures, item, &shown, false) {
-                                tile.on_hover_ui(|ui| {
-                                    said_item(
-                                        ui,
-                                        &texts.item_name(&entry.bought.item),
-                                        texts.item_cost(&entry.bought.item),
-                                        entry.bought.copies,
-                                        None,
-                                        &item_words(build, &entry.bought),
-                                    );
-                                });
-                            }
-                        }
-                    });
-                }
+            tile_rows(ui, &start_rows, GAP, |ui, _, idx| {
+                let entry = &cached.start[idx];
+                let shown = Shown { copies: entry.bought.copies, ..Shown::plain(&entry.picture, &entry.under) };
+                item_tile(ui, pictures, item, &shown).on_hover_ui(|ui| {
+                    said_item(
+                        ui,
+                        &texts.item_name(&entry.bought.item),
+                        texts.item_cost(&entry.bought.item),
+                        entry.bought.copies,
+                        None,
+                        &item_words(build, &entry.bought),
+                    );
+                });
             });
         });
 
@@ -229,45 +211,27 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
                 ui.label(dim(tr!(NoCore)).small());
                 return;
             }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = GAP;
-                for row in &core_rows {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (pos, &idx) in row.iter().enumerate() {
-                            if pos > 0 {
-                                let (chev_rect, _) = ui.allocate_exact_size(vec2(6.0, core_item.y + under(core_item)), Sense::hover());
-                                if ui.is_rect_visible(chev_rect) {
-                                    let cy = chev_rect.top() + core_item.y / 2.0;
-                                    let cx = chev_rect.center().x;
-                                    let stroke = Stroke::new(1.5, theme::text_dim().gamma_multiply(0.65));
-                                    ui.painter().add(egui::Shape::line(vec![pos2(cx - 2.0, cy - 3.5), pos2(cx + 2.0, cy), pos2(cx - 2.0, cy + 3.5)], stroke));
-                                }
-                            }
-                            let one = &cached.core[idx];
-                            let shown = Shown {
-                                picture: &one.picture,
-                                copies: 1,
-                                corner: Some(&one.corner),
-                                under: &one.under,
-                                ink: theme::text_dim(),
-                                face: None,
-                                extra_faces: 0,
-                                highlight_good: false,
-                            };
-                            if let Some(tile) = item_tile(ui, pictures, core_item, &shown, false) {
-                                match &one.entry {
-                                    OwnedCore::Ours(bought) => tile.on_hover_ui(|ui| {
-                                        said_item(ui, &texts.item_name(&bought.item), texts.item_cost(&bought.item), 1, None, &item_words(build, bought));
-                                    }),
-                                    OwnedCore::Pros(pro) => tile.on_hover_ui(|ui| {
-                                        said_item(ui, &texts.item_name(&pro.item), texts.item_cost(&pro.item), 1, None, &pro_words(&hero.name, build, pro, cached.pros));
-                                    }),
-                                };
-                            }
-                        }
-                    });
+            tile_rows(ui, &core_rows, 4.0, |ui, pos, idx| {
+                if pos > 0 {
+                    let (chev_rect, _) = ui.allocate_exact_size(vec2(6.0, core_item.y + under(core_item)), Sense::hover());
+                    if ui.is_rect_visible(chev_rect) {
+                        let cy = chev_rect.top() + core_item.y / 2.0;
+                        let cx = chev_rect.center().x;
+                        let stroke = Stroke::new(1.5, theme::text_dim().gamma_multiply(0.65));
+                        ui.painter().add(egui::Shape::line(vec![pos2(cx - 2.0, cy - 3.5), pos2(cx + 2.0, cy), pos2(cx - 2.0, cy + 3.5)], stroke));
+                    }
                 }
+                let one = &cached.core[idx];
+                let shown = Shown { corner: Some(&one.corner), ..Shown::plain(&one.picture, &one.under) };
+                let tile = item_tile(ui, pictures, core_item, &shown);
+                match &one.entry {
+                    OwnedCore::Ours(bought) => tile.on_hover_ui(|ui| {
+                        said_item(ui, &texts.item_name(&bought.item), texts.item_cost(&bought.item), 1, None, &item_words(build, bought));
+                    }),
+                    OwnedCore::Pros(pro) => tile.on_hover_ui(|ui| {
+                        said_item(ui, &texts.item_name(&pro.item), texts.item_cost(&pro.item), 1, None, &pro_words(&hero.name, build, pro, cached.pros));
+                    }),
+                };
             });
         });
 
@@ -278,42 +242,32 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
                 ui.label(dim(tr!(NoOther)).small());
                 return;
             }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = GAP;
-                for row in &other_rows {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = GAP;
-                        for &idx in row {
-                            let entry = &cached.others[idx];
-                            let countered = !entry.other.against.is_empty();
-                            let ink = if countered { theme::good() } else { theme::text_dim() };
-                            let shown = Shown {
-                                picture: &entry.picture,
-                                copies: 1,
-                                corner: None,
-                                under: &entry.under,
-                                ink,
-                                face: entry.face.as_deref(),
-                                extra_faces: entry.other.against.len().saturating_sub(1),
-                                highlight_good: countered,
-                            };
-                            if let Some(tile) = item_tile(ui, pictures, item, &shown, true) {
-                                tile.on_hover_ui(|ui| {
-                                    let usually = builds.bought_against(&entry.other.item.item);
-                                    let lead = good_vs_summary(&entry.other, catalog);
-                                    said_item(
-                                        ui,
-                                        &texts.item_name(&entry.other.item.item),
-                                        texts.item_cost(&entry.other.item.item),
-                                        1,
-                                        lead.as_deref(),
-                                        &other_words(build, &entry.other, &usually, catalog),
-                                    );
-                                });
-                            }
-                        }
-                    });
-                }
+            tile_rows(ui, &other_rows, GAP, |ui, _, idx| {
+                let entry = &cached.others[idx];
+                let countered = !entry.other.against.is_empty();
+                let ink = if countered { theme::good() } else { theme::text_dim() };
+                let shown = Shown {
+                    picture: &entry.picture,
+                    copies: 1,
+                    corner: None,
+                    under: &entry.under,
+                    ink,
+                    face: entry.face.as_deref(),
+                    extra_faces: entry.other.against.len().saturating_sub(1),
+                    highlight_good: countered,
+                };
+                item_tile(ui, pictures, item, &shown).on_hover_ui(|ui| {
+                    let usually = builds.bought_against(&entry.other.item.item);
+                    let lead = good_vs_summary(&entry.other, catalog);
+                    said_item(
+                        ui,
+                        &texts.item_name(&entry.other.item.item),
+                        texts.item_cost(&entry.other.item.item),
+                        1,
+                        lead.as_deref(),
+                        &other_words(build, &entry.other, &usually, catalog),
+                    );
+                });
             });
         });
 
@@ -471,7 +425,7 @@ fn head(
                 chosen.role = Some(pill.role);
             }
         }
-        if let Some(other) = widgets::dropdown(ui, pictures, rank, RANKS_WIDE.min(max_w), RANKS_WIDE, Some(tr!(RankHint)), true, Line::of_rank, Rank::ALL) {
+        if let Some(other) = widgets::dropdown(ui, pictures, rank, RANKS_WIDE.min(max_w), RANKS_WIDE, Some(tr!(RankHint)), Line::of_rank, Rank::ALL) {
             answer.rank = Some(other);
         }
         if has_build && copy_build_button(ui, compact_copy) {
@@ -507,16 +461,6 @@ fn head(
         ui.add(egui::Label::new(egui::RichText::new(said).color(theme::text_dim()).size(12.0)).wrap());
     }
     copy_clicked
-}
-
-fn matchup_delta_color(delta: f32) -> Color32 {
-    if delta >= 0.5 {
-        theme::good()
-    } else if delta <= -0.5 {
-        theme::bad()
-    } else {
-        theme::text_dim()
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -570,7 +514,7 @@ fn matchup_bar(
                     let small = FontId::proportional(theme::SMALL + 0.5);
                     let bold = theme::heavy(theme::SMALL + 0.5);
                     job.append(&format!("{}: ", tr!(VsDraftLabel)), 0.0, egui::TextFormat::simple(small.clone(), theme::text_dim()));
-                    job.append(&format!("{}%", signed(matchup.vs_enemies)), 0.0, egui::TextFormat::simple(bold.clone(), matchup_delta_color(matchup.vs_enemies)));
+                    job.append(&format!("{}%", signed(matchup.vs_enemies)), 0.0, egui::TextFormat::simple(bold.clone(), delta_color(matchup.vs_enemies)));
                     ui.add(egui::Label::new(job).sense(Sense::hover())).on_hover_ui(|ui| {
                         ui.set_max_width(340.0);
                         ui.label(egui::RichText::new(tr!(TipVsEnemies)).color(theme::text_dim()).strong().small());
@@ -591,45 +535,19 @@ fn matchup_bar(
                     if !enemies.is_empty() {
                         ui.label(dim("·").small());
                     }
-                    let lane_label = if !lane_opponents.is_empty() {
-                        let names = lane_opponents.iter().map(|(id, _)| hero_name_of(catalog, id)).collect::<Vec<_>>().join(", ");
-                        tr!(LaneVsLabel, names)
-                    } else if let Some(partner) = lane_partner {
-                        tr!(LaneWithLabel, name = hero_name_of(catalog, partner))
-                    } else {
-                        tr!(LaneShort).to_string()
+                    let lane_label = match lane_partner {
+                        Some(partner) if lane_opponents.is_empty() => tr!(LaneWithLabel, name = hero_name_of(catalog, partner)),
+                        _ => tr!(LaneVsLabel, names = lane_opponents.iter().map(|(id, _)| hero_name_of(catalog, id)).collect::<Vec<_>>().join(", ")),
                     };
                     let mut job = LayoutJob::default();
                     let small = FontId::proportional(theme::SMALL + 0.5);
                     let bold = theme::heavy(theme::SMALL + 0.5);
                     job.append(&format!("{lane_label}: "), 0.0, egui::TextFormat::simple(small, theme::text_dim()));
-                    job.append(&format!("{}%", signed(lane_pts)), 0.0, egui::TextFormat::simple(bold, matchup_delta_color(lane_pts)));
+                    job.append(&format!("{}%", signed(lane_pts)), 0.0, egui::TextFormat::simple(bold, delta_color(lane_pts)));
                     ui.add(egui::Label::new(job).sense(Sense::hover())).on_hover_ui(|ui| {
                         ui.set_max_width(340.0);
-                        let opp_lines: Vec<String> = matchup
-                            .lane_reasons
-                            .iter()
-                            .filter(|r| !r.beside)
-                            .map(|r| tr!(HeroPoints, hero = hero_name_of(catalog, &r.hero), points = signed(r.points)))
-                            .collect();
-                        let partner_lines: Vec<String> = matchup
-                            .lane_reasons
-                            .iter()
-                            .filter(|r| r.beside)
-                            .map(|r| tr!(HeroPoints, hero = hero_name_of(catalog, &r.hero), points = signed(r.points)))
-                            .collect();
-                        if !opp_lines.is_empty() {
-                            ui.label(egui::RichText::new(tr!(TipVsEnemies)).color(theme::text_dim()).strong().small());
-                            ui.label(widgets::painted(&opp_lines.join(", "), FontId::proportional(theme::BODY), theme::text(), 340.0));
-                        }
-                        if !partner_lines.is_empty() {
-                            if !opp_lines.is_empty() {
-                                ui.add_space(2.0);
-                            }
-                            ui.label(egui::RichText::new(tr!(TipWithAllies)).color(theme::text_dim()).strong().small());
-                            ui.label(widgets::painted(&partner_lines.join(", "), FontId::proportional(theme::BODY), theme::text(), 340.0));
-                        }
-                        if opp_lines.is_empty() && partner_lines.is_empty() {
+                        paint_structured_reasons(ui, tr!(TipVsEnemies), tr!(TipWithAllies), &matchup.lane_reasons, catalog, 340.0);
+                        if matchup.lane_reasons.is_empty() {
                             ui.label(dim(format!("{}%", signed(lane_pts))).small());
                         }
                     });
@@ -669,6 +587,20 @@ fn part_styled(ui: &mut Ui, name: &str, note: &str, highlight_gold_line: bool, h
             painter.galley(rect.left_top() + vec2(0.0, 20.0), note_galley, theme::text_dim());
         }
         add(ui);
+    });
+}
+
+fn tile_rows(ui: &mut Ui, rows: &[Vec<usize>], gap: f32, mut tile: impl FnMut(&mut Ui, usize, usize)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = GAP;
+        for row in rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (pos, &idx) in row.iter().enumerate() {
+                    tile(ui, pos, idx);
+                }
+            });
+        }
     });
 }
 
@@ -721,10 +653,15 @@ struct Shown<'a> {
     highlight_good: bool,
 }
 
-fn item_tile(ui: &mut Ui, pictures: &mut Pictures, size: egui::Vec2, shown: &Shown<'_>, unbounded: bool) -> Option<egui::Response> {
+impl<'a> Shown<'a> {
+    fn plain(picture: &'a str, under: &'a str) -> Shown<'a> {
+        Shown { picture, copies: 1, corner: None, under, ink: theme::text_dim(), face: None, extra_faces: 0, highlight_good: false }
+    }
+}
+
+fn item_tile(ui: &mut Ui, pictures: &mut Pictures, size: egui::Vec2, shown: &Shown<'_>) -> egui::Response {
     const ROUND: u8 = 6;
-    let room = if unbounded { f32::INFINITY } else { (ui.available_width() - SCROLL_BAR).max(size.x) };
-    let (count, how_many) = drawn(shown.copies, size, room)?;
+    let (count, how_many) = drawn(shown.copies, size, ui.available_width() - SCROLL_BAR);
     let wide = size.x * count as f32 + 2.0 * (count as f32 - 1.0);
     let (rect, response) = ui.allocate_exact_size(vec2(wide, size.y + under(size)), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -760,7 +697,7 @@ fn item_tile(ui: &mut Ui, pictures: &mut Pictures, size: egui::Vec2, shown: &Sho
         }
         painter.text(pos2(rect.center().x, rect.bottom() + 1.0), Align2::CENTER_BOTTOM, shown.under, theme::heavy(11.5 + 2.0 * more), shown.ink);
     }
-    Some(response)
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,16 +732,12 @@ fn neutral_line(
                     }
                     response.on_hover_ui(|ui| said(ui, &tier.tier_label, &tier_words(hero, neutral, tier, patch)));
                     for entry in &tier.trinkets {
-                        let shown = Shown { picture: &entry.picture, copies: 1, corner: None, under: &entry.under, ink: theme::text_dim(), face: None, extra_faces: 0, highlight_good: false };
-                        if let Some(tile) = item_tile(ui, pictures, size, &shown, true) {
-                            tile.on_hover_ui(|ui| said(ui, &texts.item_name(&entry.item), &neutral_words(hero, neutral, tier, entry.share, true, patch)));
-                        }
+                        let tile = item_tile(ui, pictures, size, &Shown::plain(&entry.picture, &entry.under));
+                        tile.on_hover_ui(|ui| said(ui, &texts.item_name(&entry.item), &neutral_words(hero, neutral, tier, entry.share, true, patch)));
                     }
                     if let Some(entry) = tier.enhancements.first() {
-                        let shown = Shown { picture: &entry.picture, copies: 1, corner: None, under: &entry.under, ink: theme::text_dim(), face: None, extra_faces: 0, highlight_good: false };
-                        if let Some(tile) = item_tile(ui, pictures, size, &shown, true) {
-                            tile.on_hover_ui(|ui| said(ui, &texts.item_name(&entry.item), &neutral_words(hero, neutral, tier, entry.share, false, patch)));
-                        }
+                        let tile = item_tile(ui, pictures, size, &Shown::plain(&entry.picture, &entry.under));
+                        tile.on_hover_ui(|ui| said(ui, &texts.item_name(&entry.item), &neutral_words(hero, neutral, tier, entry.share, false, patch)));
                     }
                 }
             });
@@ -837,8 +770,7 @@ fn points(ui: &mut Ui, pictures: &mut Pictures, texts: &GameTexts, own: &[Talent
             }
         }
         response.on_hover_ui(|ui| {
-            let (what, _) = point_of(texts, own, &point.skill);
-            ui.label(tr!(LevelPoint, level = point.level, what));
+            ui.label(tr!(LevelPoint, level = point.level, what = point_of(texts, own, &point.skill)));
         });
     }
 }
@@ -890,12 +822,12 @@ fn fitting(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, chosen: &mut
         ui.label(theme::title(tr!(HeroesThatFit), 16.0));
         ui.label(dim(if fitting.is_empty() { tr!(NoHeroNamed) } else { tr!(ClickForBuild) }).small());
     });
-    if let Some(hero) = widgets::hero_search_tiles(ui, "fitting", pictures, &fitting, |_, _| {}) {
+    if let Some(hero) = widgets::hero_search_tiles(ui, "fitting", pictures, &fitting, |_| None, |_, _| {}) {
         chosen.set(&hero, None);
     }
 }
 
-fn nobody(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, chosen: &mut Chosen, drafted_heroes: &[String], pool_heroes: &[String]) {
+fn nobody(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, chosen: &mut Chosen, drafted_heroes: &[&str], pool_heroes: &[String]) {
     let drafted: Vec<&Hero> = drafted_heroes.iter().filter_map(|id| catalog.any_hero(id)).collect();
     let pool: Vec<&Hero> = pool_heroes.iter().filter_map(|id| catalog.any_hero(id)).collect();
     let has_chips = !drafted.is_empty() || !pool.is_empty();
@@ -911,28 +843,21 @@ fn nobody(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, chosen: &mut 
             ui.add_space(4.0);
             ui.add(egui::Label::new(dim(tr!(WhoseBuildHow))).wrap());
         });
-        if !drafted.is_empty() {
-            ui.add_space(16.0);
-            ui.label(egui::RichText::new(tr!(FromYourDraft)).color(theme::text_dim()).strong().small());
+        for (heading, above, heroes, from_draft) in [(tr!(FromYourDraft), 16.0, &drafted, true), (tr!(FromYourPool), 14.0, &pool, false)] {
+            if heroes.is_empty() {
+                continue;
+            }
+            ui.add_space(above);
+            ui.label(egui::RichText::new(heading).color(theme::text_dim()).strong().small());
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                for hero in &drafted {
+                for hero in heroes {
                     if widgets::chip(ui, pictures, hero.picture.as_deref(), &hero.name, false).clicked() {
-                        chosen.set_from_draft(&hero.id, None, false);
-                    }
-                }
-            });
-        }
-        if !pool.is_empty() {
-            ui.add_space(14.0);
-            ui.label(egui::RichText::new(tr!(FromYourPool)).color(theme::text_dim()).strong().small());
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                for hero in &pool {
-                    if widgets::chip(ui, pictures, hero.picture.as_deref(), &hero.name, false).clicked() {
-                        chosen.set(&hero.id, None);
+                        match from_draft {
+                            true => chosen.set_from_draft(&hero.id, None, false),
+                            false => chosen.set(&hero.id, None),
+                        }
                     }
                 }
             });
@@ -942,25 +867,13 @@ fn nobody(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, chosen: &mut 
 
 #[cfg(test)]
 mod tests {
+    use super::super::draft::tests::catalog_and_numbers;
+    use super::super::tests::page_frame;
     use super::*;
     use crate::lang;
 
     fn test_builds_fixture() -> (Catalog, Builds, GameTexts, Numbers) {
-        let hero_ids = ["axe", "lina", "zeus", "pa", "cm", "lion"];
-        let heroes: Vec<Hero> = hero_ids
-            .iter()
-            .map(|id| Hero {
-                id: (*id).to_string(),
-                name: format!("Hero {}", id.to_uppercase()),
-                aliases: Vec::new(),
-                attribute: None,
-                picture: None,
-                sets: Vec::new(),
-                slots: Vec::new(),
-            })
-            .collect();
-        let mut catalog = Catalog { heroes, ..Catalog::default() };
-        catalog.rebuild_indexes();
+        let (catalog, numbers) = catalog_and_numbers(&["axe", "lina", "zeus", "pa", "cm", "lion"], 1000, |_, _| 16, |_, _| 10);
 
         let file = r#"{
             "format":2,"made":1000,"source":"STRATZ","patch":"7.42a","sampled":5000,
@@ -990,40 +903,6 @@ mod tests {
         } }"#;
         let texts = GameTexts::from_files(dme_core::names::Names::default(), &[], items_txt, heroes_txt);
 
-        let n = hero_ids.len();
-        let played_row = vec![500u64; n];
-        let won_row = vec![265u64; n];
-        let drawn_row = vec![50u64; n];
-        let mut against = vec![vec![0i16; n]; n];
-        let mut with = vec![vec![0i16; n]; n];
-        for i in 0..n {
-            for j in 0..n {
-                if i != j {
-                    against[i][j] = 16;
-                    with[i][j] = 10;
-                }
-            }
-        }
-        let rank_val = serde_json::json!({ "played": vec![played_row.clone(); 5], "won": vec![won_row.clone(); 5] });
-        let pair_val = serde_json::json!({ "against": against, "with": with });
-        let lane_val = serde_json::json!({
-            "played": vec![played_row; 5],
-            "won": vec![won_row; 5],
-            "drawn": vec![drawn_row; 5],
-            "against": vec![against; 5],
-            "with": vec![with; 5],
-        });
-        let num_json = serde_json::json!({
-            "format": 1,
-            "made": 1000,
-            "source": "STRATZ",
-            "patch": "7.42a",
-            "heroes": hero_ids,
-            "ranks": vec![rank_val; 8],
-            "pairs": vec![pair_val; 4],
-            "lanes": vec![lane_val; 4],
-        });
-        let numbers = Numbers::parse(num_json.to_string().as_bytes()).unwrap();
         (catalog, builds, texts, numbers)
     }
 
@@ -1035,7 +914,7 @@ mod tests {
         let (catalog, builds, texts, numbers) = test_builds_fixture();
         let enemies = vec!["pa".to_string(), "lina".to_string(), "zeus".to_string(), "cm".to_string(), "lion".to_string()];
         let lane_opponents = vec![("pa".to_string(), Role::Carry), ("cm".to_string(), Role::HardSupport)];
-        let drafted = vec!["axe".to_string(), "lina".to_string(), "pa".to_string()];
+        let drafted = ["axe", "lina", "pa"];
         let pool = vec!["axe".to_string(), "zeus".to_string()];
 
         for (panel_w, panel_h) in [(652.0_f32, 560.0_f32), (1172.0, 820.0)] {
@@ -1044,96 +923,95 @@ mod tests {
                 let mut chosen = Chosen::default();
                 chosen.set_from_draft("axe", Some(Role::Offlane), false);
                 let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, panel_h));
-                let mut overflow = 0.0_f32;
-                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                        let right_limit = ui.max_rect().right();
-                        let _ = show(
-                            ui,
-                            View {
-                                catalog: &catalog,
-                                pictures: &mut pictures,
-                                chosen: &mut chosen,
-                                builds: Some(&builds),
-                                fetching: false,
-                                failure: None,
-                                texts: Some(&texts),
-                                numbers: Some(&numbers),
-                                rank: Rank::Immortal,
-                                enemies: &enemies,
-                                lane_partner: Some("lion"),
-                                lane_opponents: &lane_opponents,
-                                shop_builds: true,
-                                shop_builds_synced: synced,
-                                shop_builds_role: Some(Role::Offlane),
-                                drafted_heroes: &drafted,
-                                pool_heroes: &pool,
-                                now: 1060,
-                            },
-                        );
-                        overflow = ui.min_rect().right() - right_limit;
-                    });
-                });
-                out.textures_delta.clear();
-                assert!(overflow <= 0.5, "Builds page overflowed at {panel_w}x{panel_h}, synced={synced}: {overflow}px");
-            }
-
-            let mut pictures = Pictures::new(&ctx);
-            let mut empty = Chosen::default();
-            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, panel_h));
-            let mut overflow = 0.0_f32;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    let right_limit = ui.max_rect().right();
+                let overflow = page_frame(&ctx, screen, Vec::new(), |ui| {
                     let _ = show(
                         ui,
                         View {
                             catalog: &catalog,
                             pictures: &mut pictures,
-                            chosen: &mut empty,
+                            chosen: &mut chosen,
                             builds: Some(&builds),
                             fetching: false,
                             failure: None,
                             texts: Some(&texts),
                             numbers: Some(&numbers),
                             rank: Rank::Immortal,
-                            enemies: &[],
-                            lane_partner: None,
-                            lane_opponents: &[],
-                            shop_builds: false,
-                            shop_builds_synced: false,
-                            shop_builds_role: None,
+                            enemies: &enemies,
+                            lane_partner: Some("lion"),
+                            lane_opponents: &lane_opponents,
+                            shop_builds: true,
+                            shop_builds_synced: synced,
+                            shop_builds_role: Some(Role::Offlane),
                             drafted_heroes: &drafted,
                             pool_heroes: &pool,
                             now: 1060,
                         },
                     );
-                    overflow = ui.min_rect().right() - right_limit;
                 });
+                assert!(overflow <= 0.5, "Builds page overflowed at {panel_w}x{panel_h}, synced={synced}: {overflow}px");
+            }
+
+            let mut pictures = Pictures::new(&ctx);
+            let mut empty = Chosen::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, panel_h));
+            let overflow = page_frame(&ctx, screen, Vec::new(), |ui| {
+                let _ = show(
+                    ui,
+                    View {
+                        catalog: &catalog,
+                        pictures: &mut pictures,
+                        chosen: &mut empty,
+                        builds: Some(&builds),
+                        fetching: false,
+                        failure: None,
+                        texts: Some(&texts),
+                        numbers: Some(&numbers),
+                        rank: Rank::Immortal,
+                        enemies: &[],
+                        lane_partner: None,
+                        lane_opponents: &[],
+                        shop_builds: false,
+                        shop_builds_synced: false,
+                        shop_builds_role: None,
+                        drafted_heroes: &drafted,
+                        pool_heroes: &pool,
+                        now: 1060,
+                    },
+                );
             });
-            out.textures_delta.clear();
             assert!(overflow <= 0.5, "Empty Builds quick-pick overflowed at {panel_w}x{panel_h}: {overflow}px");
         }
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1172.0, 560.0));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let body = FontId::proportional(theme::BODY);
-                for language in lang::LANGUAGES {
-                    let text = |key| lang::text_in(language, key);
-                    let title_w = ui.painter().layout_no_wrap(text(lang::T::BuildsTitle).to_string(), theme::heavy(22.0), theme::text()).size().x;
-                    let on_short_w = ui.painter().layout_no_wrap(text(lang::T::ShopBuildsOn).to_string(), body.clone(), theme::text()).size().x + 28.0;
-                    let synced_label = lang::fill_in(language, text(lang::T::DefaultGuideRankSynced), &[("rank", &text(lang::T::Immortal))]);
-                    let on_wide_w = ui.painter().layout_no_wrap(synced_label, body.clone(), theme::text()).size().x + 28.0;
-                    assert!(title_w + 8.0 + 20.0 + 8.0 + 220.0 + 8.0 + on_short_w <= 652.0, "Builds narrow title bar overflow in {}", language.code);
-                    assert!(title_w + 8.0 + 20.0 + 8.0 + 220.0 + 8.0 + on_wide_w <= 1172.0, "Builds wide title bar overflow in {}", language.code);
-                }
-                for ch in ['←', '→', '✓', '×', '·'] {
-                    let g = ui.painter().layout_no_wrap(ch.to_string(), body.clone(), theme::text());
-                    assert!(g.size().x > 0.0 && g.size().y > 0.0, "missing glyph {ch:?}");
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let body = FontId::proportional(theme::BODY);
+            for language in lang::LANGUAGES {
+                let text = |key| lang::text_in(language, key);
+                let title_w = ui.painter().layout_no_wrap(text(lang::T::BuildsTitle).to_string(), theme::heavy(22.0), theme::text()).size().x;
+                let on_short_w = ui.painter().layout_no_wrap(text(lang::T::ShopBuildsOn).to_string(), body.clone(), theme::text()).size().x + 28.0;
+                let synced_label = lang::fill_in(language, text(lang::T::DefaultGuideRankSynced), &[("rank", &text(lang::T::Immortal))]);
+                let on_wide_w = ui.painter().layout_no_wrap(synced_label, body.clone(), theme::text()).size().x + 28.0;
+                assert!(title_w + 8.0 + 20.0 + 8.0 + 220.0 + 8.0 + on_short_w <= 652.0, "Builds narrow title bar overflow in {}", language.code);
+                assert!(title_w + 8.0 + 20.0 + 8.0 + 220.0 + 8.0 + on_wide_w <= 1172.0, "Builds wide title bar overflow in {}", language.code);
+            }
+            ui.ctx().fonts_mut(|fonts| {
+                let has = fonts.characters(&body.family);
+                for ch in ['←', '→', '✓', '×', '·', '↻'] {
+                    assert!(has.get(&ch).is_some_and(|fonts| fonts.iter().any(|font| font == "inter")), "Inter has no {ch:?}: {:?}", has.get(&ch));
                 }
             });
         });
-        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn enter_in_the_search_opens_the_build_of_the_first_hero_that_fits() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let (catalog, ..) = test_builds_fixture();
+        let (mut pictures, mut chosen) = (Pictures::new(&ctx), Chosen::default());
+        chosen.search = "hero".to_string();
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        page_frame(&ctx, Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0)), vec![enter], |ui| fitting(ui, &catalog, &mut pictures, &mut chosen));
+        assert_eq!((chosen.hero.as_deref(), chosen.search.as_str()), (Some("axe"), ""));
     }
 }

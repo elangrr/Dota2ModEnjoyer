@@ -24,6 +24,6 @@ Every release is scanned on VirusTotal before it goes out, and the links to the 
 
 Dota 2 Mod Enjoyer sends no telemetry, analytics, or personal data. It never reads Steam logins or session files and never attaches to or reads the running Dota 2 process.
 
-Its only network requests are HTTPS downloads from GitHub. The app asks GitHub whether a newer version is out, downloads the update when you click Update, and downloads the weekly `draft.json` and `builds.json` files when you open the Draft or Builds pages.
+Its only network requests are HTTPS downloads from GitHub. The app asks GitHub whether a newer version is out, downloads the update when you click Update, and downloads the weekly `draft.json` and `builds.json` files when you open the Draft or Builds pages. While In-game shop builds is turned on, it also downloads `builds.json` without the Builds page being opened, such as when the app starts.
 
 When you press Report, the app opens a pre-filled issue page on GitHub in your browser so you can review everything before posting. Your Windows profile path and account name are removed from the text before the browser opens.

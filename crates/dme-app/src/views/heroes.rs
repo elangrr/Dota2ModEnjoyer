@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use dme_core::catalog::{Catalog, Hero, Slot};
 use dme_core::heroes::Attribute;
 use dme_core::loadout::Loadout;
@@ -5,7 +7,7 @@ use eframe::egui::{self, Color32, Ui, vec2};
 
 use super::loadout::{Row, gaps_note, set_gaps_note};
 use super::tiles::{self, Detail, Look, Tile};
-use super::{Open, catalog_fingerprint, dim, fits, hash_picks, hero_index, rarity, title_bar};
+use super::{CatalogStamp, Open, dim, fits, hash_picks, rarity, title_bar, widgets};
 use crate::pictures::Pictures;
 
 const LOOK: Look = Look { picture: vec2(176.0, 104.0), name_lines: 1, note: false, name_over: true };
@@ -21,11 +23,6 @@ pub struct Filter {
 }
 
 impl Filter {
-    #[cfg(test)]
-    fn shows(&self, hero: &Hero, loadout: &Loadout) -> bool {
-        self.attribute.is_none_or(|attribute| hero.attribute == Some(attribute)) && (!self.picked || loadout.of(Some(&hero.id)).next().is_some())
-    }
-
     fn shows_count(&self, hero: &Hero, pick_count: usize) -> bool {
         self.attribute.is_none_or(|attribute| hero.attribute == Some(attribute)) && (!self.picked || pick_count > 0)
     }
@@ -68,21 +65,6 @@ pub struct Hit {
     pub rarity: Option<usize>,
     pub place: String,
     pub warning: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CatalogStamp {
-    fingerprint: u64,
-    lang: &'static str,
-}
-
-impl CatalogStamp {
-    fn of(catalog: &Catalog) -> CatalogStamp {
-        CatalogStamp {
-            fingerprint: catalog_fingerprint(catalog),
-            lang: crate::lang::current().code,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -128,7 +110,7 @@ impl Found {
         self.pick_counts.resize(catalog.heroes.len(), 0);
         for pick in loadout.picks() {
             if let Some(hero_id) = pick.hero.as_deref()
-                && let Some(index) = hero_index(catalog, hero_id)
+                && let Some((true, index)) = catalog.lookup_hero_ref(hero_id)
             {
                 self.pick_counts[index] += 1;
             }
@@ -158,29 +140,20 @@ impl Found {
         self.look_for(catalog, &wanted);
 
         self.hero_indices.clear();
-        if wanted.is_empty() {
-            self.any_named = !catalog.heroes.is_empty();
-            for (index, hero) in catalog.heroes.iter().enumerate() {
-                if filter.shows_count(hero, self.pick_counts[index]) {
-                    self.hero_indices.push(index);
-                }
-            }
-        } else {
-            let mut fitting: Vec<(u8, usize)> = catalog
-                .heroes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, hero)| Some((hero.fits(&wanted)?, index)))
-                .collect();
-            self.any_named = !fitting.is_empty();
-            fitting.sort_by_key(|(fit, _)| *fit);
-            self.hero_indices.extend(
-                fitting
-                    .into_iter()
-                    .filter(|&(_, index)| filter.shows_count(&catalog.heroes[index], self.pick_counts[index]))
-                    .map(|(_, index)| index),
-            );
-        }
+        let mut fitting: Vec<(u8, usize)> = catalog
+            .heroes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, hero)| Some((hero.fits(&wanted)?, index)))
+            .collect();
+        self.any_named = !fitting.is_empty();
+        fitting.sort_by_key(|(fit, _)| *fit);
+        self.hero_indices.extend(
+            fitting
+                .into_iter()
+                .filter(|&(_, index)| filter.shows_count(&catalog.heroes[index], self.pick_counts[index]))
+                .map(|(_, index)| index),
+        );
     }
 }
 
@@ -202,7 +175,7 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pi
     let open_hero = |hero: &Hero| Open { hero: Some(hero.id.clone()), row: Row::Sets, search: String::new() };
     let open_hit = |hit: &Hit| Open { hero: hit.hero.clone(), row: hit.row.clone(), search: hit.name.clone() };
     let mut clicked = None;
-    if !found.wanted.is_empty() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+    if !found.wanted.is_empty() && widgets::enter_pressed(ui) {
         clicked = found.hero_indices.first().map(|&idx| open_hero(&catalog.heroes[idx])).or_else(|| found.hits.first().map(open_hit));
     }
 
@@ -218,8 +191,6 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pi
             band: None,
             picked: picks.is_some(),
             faint: false,
-            warning: None,
-            detail: None,
             mark: hero.attribute.map(color_of),
         };
         tiles::tile(ui, pictures, look, &tile).clicked().then(|| open_hero(hero))
@@ -254,8 +225,6 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pi
             band: rarity::color(&catalog.rarities, hit.rarity),
             picked: false,
             faint: false,
-            warning: None,
-            detail: None,
             mark: None,
         };
         let response = tiles::tile_with(ui, pictures, look, &tile, hit.warning.is_some(), || Detail {
@@ -277,16 +246,6 @@ fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-#[cfg(test)]
-fn found<'c>(heroes: impl IntoIterator<Item = &'c Hero>, wanted: &str) -> Vec<&'c Hero> {
-    if wanted.is_empty() {
-        return heroes.into_iter().collect();
-    }
-    let mut fitting: Vec<(u8, &Hero)> = heroes.into_iter().filter_map(|hero| Some((hero.fits(wanted)?, hero))).collect();
-    fitting.sort_by_key(|(fit, _)| *fit);
-    fitting.into_iter().map(|(_, hero)| hero).collect()
-}
-
 fn hits(catalog: &Catalog, wanted: &str, most: usize) -> (Vec<Hit>, bool) {
     let mut hits = Vec::with_capacity(most.saturating_add(1).min(256));
     let in_slots = |hero: Option<&Hero>, slots: &[Slot], hits: &mut Vec<Hit>| {
@@ -296,7 +255,7 @@ fn hits(catalog: &Catalog, wanted: &str, most: usize) -> (Vec<Hit>, bool) {
         let owner = hero.map_or(tr!(WorldOwner), |hero| hero.name.as_str());
         for slot in slots {
             let slot_fits = hero.is_none() && world_slot_fits(slot, wanted);
-            for entry in slot.items.iter().filter(|entry| slot_fits || fits_either(catalog, &entry.id, &entry.name, wanted)) {
+            for entry in slot.items.iter().filter(|entry| slot_fits || fits_either(&catalog.english, &entry.id, &entry.name, wanted)) {
                 hits.push(Hit {
                     hero: hero.map(|hero| hero.id.clone()),
                     row: Row::Slot(slot.id.clone()),
@@ -317,7 +276,7 @@ fn hits(catalog: &Catalog, wanted: &str, most: usize) -> (Vec<Hit>, bool) {
         if hits.len() > most {
             break;
         }
-        for set in hero.sets.iter().filter(|set| fits_either(catalog, &set.key, &set.name, wanted)) {
+        for set in hero.sets.iter().filter(|set| fits_either(&catalog.english, &set.key, &set.name, wanted)) {
             hits.push(Hit {
                 hero: Some(hero.id.clone()),
                 row: Row::Sets,
@@ -348,8 +307,8 @@ fn world_slot_fits(slot: &Slot, wanted: &str) -> bool {
         || (slot.is_for_an_emblem() && fits("emblem", wanted))
 }
 
-pub(super) fn fits_either(catalog: &Catalog, key: &str, name: &str, wanted: &str) -> bool {
-    fits(name, wanted) || catalog.english.get(key).is_some_and(|english| fits(english, wanted))
+pub(super) fn fits_either(english: &HashMap<String, String>, key: &str, name: &str, wanted: &str) -> bool {
+    fits(name, wanted) || english.get(key).is_some_and(|english| fits(english, wanted))
 }
 
 #[cfg(test)]
@@ -364,14 +323,19 @@ mod tests {
     }
 
     fn slot(id: &str, items: &[&str]) -> Slot {
-        let entry = |name: &&str| Entry { id: name.to_lowercase(), name: name.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() };
+        let entry = |name: &&str| Entry { id: name.to_lowercase(), name: name.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, persona: None, gaps: Vec::new() };
         Slot { id: id.to_lowercase(), name: id.to_string(), default: entry(&"Default"), items: items.iter().map(entry).collect(), effects: Default::default(), shared_with: Vec::new() }
     }
 
     #[test]
     fn typing_finds_heroes_by_any_of_their_names_the_best_fit_first() {
-        let heroes = [hero("Anti-Mage", &["am"]), hero("Phantom Assassin", &["pa"]), hero("Shadow Shaman", &["ss"]), hero("Windranger", &["wr"])];
-        let names = |typed: &str| -> Vec<&str> { found(&heroes, typed).iter().map(|hero| hero.name.as_str()).collect() };
+        let heroes = vec![hero("Anti-Mage", &["am"]), hero("Phantom Assassin", &["pa"]), hero("Shadow Shaman", &["ss"]), hero("Windranger", &["wr"])];
+        let catalog = Catalog { heroes, ..Catalog::default() };
+        let names = |typed: &str| -> Vec<&str> {
+            let mut found = Found::default();
+            found.sync_heroes(&catalog, &Loadout::default(), typed, Filter::default());
+            found.hero_indices.iter().map(|&index| catalog.heroes[index].name.as_str()).collect()
+        };
 
         assert_eq!(names(""), ["Anti-Mage", "Phantom Assassin", "Shadow Shaman", "Windranger"]);
         assert_eq!(names("am"), ["Anti-Mage", "Shadow Shaman"]);
@@ -430,8 +394,7 @@ mod tests {
         let mut lina = hero("Lina", &[]);
         lina.attribute = Some(Attribute::Intelligence);
         let unknown = hero("New", &[]);
-        let loadout = Loadout::from_picks([Pick::hero("lina", "head", "1")]);
-        let shown = |filter: Filter| [&axe, &lina, &unknown].map(|hero| filter.shows(hero, &loadout));
+        let shown = |filter: Filter| [(&axe, 0), (&lina, 1), (&unknown, 0)].map(|(hero, picks)| filter.shows_count(hero, picks));
 
         assert_eq!(shown(Filter::default()), [true, true, true]);
         assert_eq!(shown(Filter { attribute: Some(Attribute::Strength), picked: false }), [true, false, false]);
@@ -502,6 +465,41 @@ mod tests {
     }
 
     #[test]
+    fn enter_opens_the_first_that_fits_but_not_behind_a_sheet_or_a_popup() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, false);
+        let mut axe = hero("Axe", &[]);
+        axe.slots = vec![slot("Weapon", &["Red Mist Reaper"])];
+        let mut catalog = Catalog { heroes: vec![axe, hero("Lina", &[])], ..Catalog::default() };
+        catalog.rebuild_indexes();
+        let (loadout, mut pictures, mut state, mut filter) = (Loadout::default(), Pictures::new(&ctx), Found::default(), Filter::default());
+        let mut enter = |typed: &str, sheet: bool, popup: bool| {
+            let (mut search, mut opened) = (typed.to_string(), None);
+            for events in [Vec::new(), vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1172.0, 820.0));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    if popup {
+                        egui::Popup::open_id(ui.ctx(), egui::Id::unique("a popup"));
+                    }
+                    egui::CentralPanel::default().show(ui, |ui| opened = show(ui, &catalog, &loadout, &mut pictures, &mut search, &mut state, &mut filter));
+                    if sheet {
+                        egui::Modal::new(egui::Id::unique("a sheet")).show(ui.ctx(), |ui| ui.label("sheet"));
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            opened.map(|open| (open.hero.unwrap(), open.row))
+        };
+        for (typed, opens) in [("axe", ("axe".to_string(), Row::Sets)), ("reaper", ("axe".to_string(), Row::Slot("weapon".to_string())))] {
+            assert_eq!(enter(typed, false, false), Some(opens.clone()), "{typed}");
+            assert_eq!(enter(typed, true, false), None, "{typed} behind a sheet");
+            assert_eq!(enter(typed, false, true), None, "{typed} behind a popup");
+            assert_eq!(enter(typed, false, false), Some(opens), "{typed} with both closed again");
+        }
+        assert_eq!(enter("", false, false), None, "nothing is typed");
+    }
+
+    #[test]
     fn with_picks_chip_ignores_world_only_picks() {
         let mut catalog = Catalog { heroes: vec![hero("Axe", &[]), hero("Lina", &[])], ..Catalog::default() };
         catalog.rebuild_indexes();
@@ -517,26 +515,8 @@ mod tests {
 
     #[test]
     fn global_search_matches_world_slot_names_for_trails_and_emblems() {
-        let trail_slot = Slot {
-            id: dme_core::trails::SLOT.to_string(),
-            name: "Walk trail".to_string(),
-            default: Entry { id: String::new(), name: "No walk trail".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() },
-            items: vec![
-                Entry { id: "ethereal_flame".to_string(), name: "Ethereal Flame".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() },
-                Entry { id: "sunfire".to_string(), name: "Sunfire".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() },
-            ],
-            effects: Default::default(),
-            shared_with: Vec::new(),
-        };
-        let emblem_slot = Slot {
-            id: dme_core::effects::EMBLEM_SLOT.to_string(),
-            name: "Emblem".to_string(),
-            default: Entry { id: String::new(), name: "No emblem".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() },
-            items: vec![Entry { id: "638".to_string(), name: "Sunken Relic".to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() }],
-            effects: Default::default(),
-            shared_with: Vec::new(),
-        };
-        let ru_trail_slot = Slot { name: "След при ходьбе".to_string(), ..trail_slot };
+        let ru_trail_slot = Slot { name: "След при ходьбе".to_string(), ..slot(dme_core::trails::SLOT, &["Ethereal Flame", "Sunfire"]) };
+        let emblem_slot = slot(dme_core::effects::EMBLEM_SLOT, &["Sunken Relic"]);
         let catalog = Catalog { world: vec![ru_trail_slot, emblem_slot], ..Catalog::default() };
 
         assert_eq!(hits(&catalog, "след", 10).0.len(), 2);

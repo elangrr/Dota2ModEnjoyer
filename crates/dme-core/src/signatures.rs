@@ -54,10 +54,6 @@ impl<'a> Signatures<'a> {
     pub fn without_extra(&self) -> String {
         self.valve.to_string()
     }
-
-    pub fn with_extra_line(&self, line: &str) -> String {
-        format!("{}{}{}", self.valve, line, self.newline)
-    }
 }
 
 pub fn make_line(path: &str, contents: &[u8]) -> String {
@@ -76,7 +72,7 @@ fn parse_line(line: &str) -> Option<Line<'_>> {
     (is_hex(sha1, 40) && is_hex(crc, 8)).then_some(Line { path, sha1, crc })
 }
 
-fn names_file(path: &str, file_name: &str) -> bool {
+pub(crate) fn names_file(path: &str, file_name: &str) -> bool {
     path.rsplit(['\\', '/'])
         .next()
         .is_some_and(|last| last.eq_ignore_ascii_case(file_name))
@@ -111,12 +107,8 @@ mod tests {
 
     #[test]
     fn adding_a_line_and_removing_it_gives_the_original_bytes() {
-        let sig = Signatures::parse(VANILLA.as_bytes()).unwrap();
         let line = make_line("...\\..\\..\\dota\\gameinfo_branchspecific.gi", b"edited file");
-        let edited = sig.with_extra_line(&line);
-        assert!(edited.starts_with(VANILLA));
-        assert!(edited.ends_with("\r\n"));
-
+        let edited = format!("{VANILLA}{line}\r\n");
         let again = Signatures::parse(edited.as_bytes()).unwrap();
         assert_eq!(again.without_extra(), VANILLA);
         let ours: Vec<Line> = again.extra_lines().collect();
@@ -124,7 +116,7 @@ mod tests {
         assert!(matches(&ours[0], b"edited file"));
         assert!(!matches(&ours[0], b"another file"));
 
-        let replaced = again.with_extra_line(&make_line(ours[0].path, b"second edit"));
+        let replaced = format!("{}{}\r\n", again.without_extra(), make_line(ours[0].path, b"second edit"));
         assert_eq!(Signatures::parse(replaced.as_bytes()).unwrap().extra_lines().count(), 1);
     }
 
@@ -147,6 +139,5 @@ mod tests {
     fn unix_line_breaks_are_kept() {
         let sig = Signatures::parse(b"...\\a.gi~SHA1:F375EEF89A0AFAAE435D32DD59C3A3963A9E854C;CRC:8F238F8B\nDIGEST:AB\n").unwrap();
         assert_eq!(sig.newline, "\n");
-        assert!(sig.with_extra_line("x").ends_with("DIGEST:AB\nx\n"));
     }
 }

@@ -212,7 +212,7 @@ fn look(source: &str, trial: bool, version: &str) -> News {
         Ok(manifest)
     });
     match found {
-        Ok(manifest) if !manifest.is_newer_than(version) => News::Nothing(None),
+        Ok(manifest) if !update::is_newer(&manifest.version, version) => News::Nothing(None),
         Ok(manifest) if !update::may_fetch(&manifest.url, trial) => News::Nothing(Some(failure(version, source, "the new version is not at an https address"))),
         Ok(manifest) => News::Offered(manifest),
         Err(error) => News::Nothing(trial.then(|| failure(version, source, &error))),

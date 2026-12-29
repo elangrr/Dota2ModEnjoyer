@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 
-use crate::error::{Error, Result};
-use crate::hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use crate::error::Result;
 use crate::kv3::{self, Value, kind};
 use crate::resource::{self, BlockInfo};
 
 const WHAT_MODEL: &str = "a compiled model";
 const WHAT_VPCF: &str = "a generated particle file";
-const RESOURCE_ID_SEED: u32 = 0xEDAB_CDEF;
 const VPCF66_FORMAT_GUID: [u8; 16] = [
     0xE4, 0x1B, 0x57, 0xDD, 0x6E, 0x58, 0x41, 0x4F,
     0x8B, 0x2D, 0x5B, 0xBC, 0x96, 0x9E, 0x1C, 0x53,
@@ -39,13 +37,7 @@ pub fn patch_vmdl_data(
     let Some(data_idx) = blocks.iter().rposition(|b| &b.name == b"DATA") else {
         return Ok(None);
     };
-    let data_blk = blocks[data_idx];
-    let data_end = data_blk.end().ok_or_else(|| Error::format(WHAT_MODEL, "the file is cut short"))?;
-    let data_bytes = bytes
-        .get(data_blk.start..data_end)
-        .ok_or_else(|| Error::format(WHAT_MODEL, "the file is cut short"))?;
-
-    let mut kv_block = kv3::decode_block(data_bytes)?;
+    let mut kv_block = kv3::decode_block(blocks[data_idx].bytes(bytes, WHAT_MODEL)?)?;
     let mut data_changed = false;
     let mut mat_replacements: HashMap<String, String> = HashMap::new();
 
@@ -61,10 +53,6 @@ pub fn patch_vmdl_data(
         {
             let mut mask = orig_mask;
             for (group_name, choice) in bodygroups {
-                let group_name = group_name.trim();
-                if group_name.is_empty() {
-                    continue;
-                }
                 let mut group_bits = 0u64;
                 let mut chosen_bit: Option<u64> = None;
                 for (idx, entry) in mesh_groups.iter().enumerate() {
@@ -151,11 +139,7 @@ pub fn patch_vmdl_data(
             if &blk.name != b"MDAT" || blk.len == 0 {
                 continue;
             }
-            let end = blk.end().ok_or_else(|| Error::format(WHAT_MODEL, "the file is cut short"))?;
-            let mdat = bytes
-                .get(blk.start..end)
-                .ok_or_else(|| Error::format(WHAT_MODEL, "the file is cut short"))?;
-            if let Some(updated) = kv3::replace_strings(mdat, &mat_replacements)? {
+            if let Some(updated) = kv3::replace_strings(blk.bytes(bytes, WHAT_MODEL)?, &mat_replacements)? {
                 replacements.push((idx, updated));
             }
         }
@@ -170,149 +154,24 @@ pub fn patch_vmdl_data(
 }
 
 pub(super) fn replace_blocks_by_index(file: &[u8], blocks: &[BlockInfo], replacements: &[(usize, Vec<u8>)]) -> Result<Vec<u8>> {
-    let cut_short = || Error::format(WHAT_MODEL, "the file is cut short");
-    let table_end = blocks
-        .iter()
-        .try_fold(16usize, |acc, b| b.entry.checked_add(12).map(|e| acc.max(e)))
-        .ok_or_else(cut_short)?;
-    if table_end > file.len() {
-        return Err(cut_short());
-    }
-    let mut rep_map: FxHashMap<usize, &[u8]> = FxHashMap::with_capacity_and_hasher(replacements.len(), FxBuildHasher);
-    for (idx, payload) in replacements {
-        rep_map.insert(*idx, payload.as_slice());
-    }
-    for (idx, b) in blocks.iter().enumerate() {
-        if b.len > 0 || rep_map.contains_key(&idx) {
-            let end = b.end().ok_or_else(cut_short)?;
-            if end > file.len() || (b.len > 0 && b.start < table_end) {
-                return Err(cut_short());
-            }
-        }
-    }
-
-    let mut order: Vec<usize> = (0..blocks.len()).collect();
-    order.sort_by_key(|&i| (blocks[i].start, i));
-
-    let mut est_len = file.len().saturating_add(blocks.len() * 16);
-    for (idx, payload) in replacements {
-        est_len = est_len.saturating_sub(blocks[*idx].len).saturating_add(payload.len());
-    }
-    let mut out = Vec::with_capacity(est_len);
-    out.extend_from_slice(&file[..table_end]);
-
-    let mut written = vec![(0usize, 0usize); blocks.len()];
-    for idx in order {
-        let b = blocks[idx];
-        let payload = if let Some(&new_payload) = rep_map.get(&idx) {
-            new_payload
-        } else if b.len == 0 && b.start < table_end {
-            written[idx] = (b.entry + 4, 0);
-            continue;
-        } else {
-            &file[b.start..b.start + b.len]
-        };
-        let align_to = if b.start.is_multiple_of(16) { 16 } else { 4 };
-        let padded = out.len().div_ceil(align_to) * align_to;
-        out.resize(padded, 0);
-        let new_start = out.len();
-        out.extend_from_slice(payload);
-        written[idx] = (new_start, payload.len());
-    }
-
-    let too_big = |_| Error::format(WHAT_MODEL, "the file would be too big");
-    for (idx, b) in blocks.iter().enumerate() {
-        let (new_start, new_len) = written[idx];
-        let rel = new_start
-            .checked_sub(b.entry + 4)
-            .ok_or_else(|| Error::format(WHAT_MODEL, "a block would start before its table entry"))?;
-        let rel_u32 = u32::try_from(rel).map_err(too_big)?;
-        let len_u32 = u32::try_from(new_len).map_err(too_big)?;
-        out[b.entry + 4..b.entry + 8].copy_from_slice(&rel_u32.to_le_bytes());
-        out[b.entry + 8..b.entry + 12].copy_from_slice(&len_u32.to_le_bytes());
-    }
-    let total = u32::try_from(out.len()).map_err(too_big)?;
-    out[0..4].copy_from_slice(&total.to_le_bytes());
-    Ok(out)
+    resource::replace_blocks_by_index(file, blocks, replacements, WHAT_MODEL)
 }
 
-pub fn build_preload_vpcf(vmdl_paths: &[String]) -> Result<Vec<u8>> {
-    let mut seen: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(vmdl_paths.len(), FxBuildHasher);
-    let mut models: Vec<String> = Vec::with_capacity(vmdl_paths.len());
-    for raw in vmdl_paths {
-        let norm = resource::normal(raw.trim());
-        let clean = norm.strip_suffix("_c").unwrap_or(norm.as_str());
-        if clean.is_empty() {
-            continue;
-        }
-        let path = clean.to_string();
-        if seen.insert(path.clone()) {
-            models.push(path);
-        }
-    }
-
-    build_particle(&models, &preload_definition(&models))
+pub fn build_preload_vpcf(models: &[String]) -> Result<Vec<u8>> {
+    build_particle(models, &preload_definition(models))
 }
 
 pub(super) fn build_particle(resources: &[String], definition: &Value) -> Result<Vec<u8>> {
     let rerl = build_rerl_block(resources)?;
     let data = kv3::encode_block_uncompressed(VPCF66_FORMAT_GUID, definition)?;
-    let too_big = |_| Error::format(WHAT_VPCF, "the particle file would be too big");
-    let rerl_start = 48usize;
-    let data_start = (rerl_start + rerl.len()).div_ceil(16) * 16;
-    let total = data_start.checked_add(data.len()).ok_or_else(|| Error::format(WHAT_VPCF, "the particle file would be too big"))?;
-    let total_u32 = u32::try_from(total).map_err(too_big)?;
-
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&total_u32.to_le_bytes());
-    out.extend_from_slice(&12u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&8u32.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes());
-
-    out.extend_from_slice(b"RERL");
-    out.extend_from_slice(&u32::try_from(rerl_start - 20).map_err(too_big)?.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(rerl.len()).map_err(too_big)?.to_le_bytes());
-
-    out.extend_from_slice(b"DATA");
-    out.extend_from_slice(&u32::try_from(data_start - 32).map_err(too_big)?.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(data.len()).map_err(too_big)?.to_le_bytes());
-
-    out.resize(rerl_start, 0);
-    out.extend_from_slice(&rerl);
-    out.resize(data_start, 0);
-    out.extend_from_slice(&data);
-    Ok(out)
+    resource::build_file(&[12, 0, 1, 0], &[(*b"RERL", rerl), (*b"DATA", data)], WHAT_VPCF)
 }
 
 pub(super) fn build_rerl_block(paths: &[String]) -> Result<Vec<u8>> {
-    let too_big = |_| Error::format(WHAT_VPCF, "the RERL table would be too big");
     if paths.is_empty() {
         return Ok(vec![0u8; 8]);
     }
-    let entries_off = 16usize;
-    let count = u32::try_from(paths.len()).map_err(too_big)?;
-    let str_base = entries_off
-        .checked_add(paths.len().checked_mul(16).ok_or_else(|| Error::format(WHAT_VPCF, "the RERL table would be too big"))?)
-        .ok_or_else(|| Error::format(WHAT_VPCF, "the RERL table would be too big"))?;
-    let mut rerl = Vec::with_capacity(str_base + paths.iter().map(|p| p.len() + 1).sum::<usize>());
-    rerl.extend_from_slice(&(entries_off as u32).to_le_bytes());
-    rerl.extend_from_slice(&count.to_le_bytes());
-    rerl.resize(entries_off, 0);
-
-    let mut strings = Vec::new();
-    for (idx, path) in paths.iter().enumerate() {
-        let rid = resource::murmur64b(path.as_bytes(), RESOURCE_ID_SEED);
-        let entry_at = entries_off + 16 * idx;
-        let soff = u32::try_from(str_base + strings.len() - (entry_at + 8)).map_err(too_big)?;
-        rerl.extend_from_slice(&rid.to_le_bytes());
-        rerl.extend_from_slice(&soff.to_le_bytes());
-        rerl.extend_from_slice(&0u32.to_le_bytes());
-        strings.extend_from_slice(path.as_bytes());
-        strings.push(0);
-    }
-    rerl.extend_from_slice(&strings);
-    Ok(rerl)
+    resource::build_rerl_block(16, paths, WHAT_VPCF)
 }
 
 fn preload_definition(models: &[String]) -> Value {
@@ -325,29 +184,56 @@ fn preload_definition(models: &[String]) -> Value {
         ("m_name".to_string(), text("preview")),
         ("m_drivers".to_string(), Value::Typed(kind::SHORT_ARRAY, kind::OBJECT, vec![driver])),
     ]);
-    let mut members = vec![
+    let model_entries: Vec<Value> = models
+        .iter()
+        .map(|path| Value::Object(vec![("m_model".to_string(), Value::Marked(1, Box::new(text(path))))]))
+        .collect();
+    let renderer = Value::Object(vec![
+        ("_class".to_string(), text("C_OP_RenderModels")),
+        ("m_bDisableOperator".to_string(), Value::Plain(kind::TRUE)),
+        ("m_ModelList".to_string(), Value::Typed(kind::SHORT_ARRAY, kind::OBJECT, model_entries)),
+    ]);
+    Value::Object(vec![
         ("_class".to_string(), text("CParticleSystemDefinition")),
         ("m_bShouldHitboxesFallbackToRenderBounds".to_string(), Value::Plain(kind::FALSE)),
         ("m_nMaxParticles".to_string(), Value::Plain(kind::INT_ZERO)),
         ("m_nBehaviorVersion".to_string(), Value::Int(kind::INT32, 12)),
         ("m_controlPointConfigurations".to_string(), Value::Typed(kind::SHORT_ARRAY, kind::OBJECT, vec![preview])),
-    ];
-    if !models.is_empty() {
-        let list_kind = if models.len() <= usize::from(u8::MAX) {
-            kind::SHORT_ARRAY
-        } else {
-            kind::LONG_ARRAY
+        ("m_Renderers".to_string(), Value::Typed(kind::SHORT_ARRAY, kind::OBJECT, vec![renderer])),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::tests::{build_multi_block_file, file_with_empty_blocks};
+
+    #[test]
+    fn blocks_are_replaced_beside_empty_ones_and_an_empty_one_past_the_end_is_refused() {
+        let replace = |file: &[u8]| {
+            let blocks = resource::block_table(file, WHAT_MODEL).unwrap();
+            replace_blocks_by_index(file, &blocks, &[(1, b"a longer block".to_vec()), (2, b"new".to_vec())])
         };
-        let model_entries: Vec<Value> = models
-            .iter()
-            .map(|path| Value::Object(vec![("m_model".to_string(), Value::Marked(1, Box::new(text(path))))]))
-            .collect();
-        let renderer = Value::Object(vec![
-            ("_class".to_string(), text("C_OP_RenderModels")),
-            ("m_bDisableOperator".to_string(), Value::Plain(kind::TRUE)),
-            ("m_ModelList".to_string(), Value::Typed(list_kind, kind::OBJECT, model_entries)),
-        ]);
-        members.push(("m_Renderers".to_string(), Value::Typed(kind::SHORT_ARRAY, kind::OBJECT, vec![renderer])));
+        let replaced = replace(&file_with_empty_blocks(0)).unwrap();
+        for (tag, data) in [(b"CTRL", b"".as_slice()), (b"ASEQ", b"a longer block"), (b"DATA", b"new"), (b"INSG", b"")] {
+            assert_eq!(resource::block(&replaced, tag).unwrap(), Some(data));
+        }
+        for past in [1, 4096] {
+            assert!(replace(&file_with_empty_blocks(past)).is_err());
+        }
     }
-    Value::Object(members)
+
+    #[test]
+    fn a_particle_is_its_list_of_files_and_its_values_each_on_16_bytes() {
+        let definition = preload_definition(&[]);
+        let data = kv3::encode_block_uncompressed(VPCF66_FORMAT_GUID, &definition).unwrap();
+        assert_eq!(build_rerl_block(&[]).unwrap(), [0; 8]);
+        for (names, len) in [(&[][..], 8), (&["models/a/b.vmdl"], 48), (&["models/a.vmdl"], 46), (&["a.vmdl", "models/b.vmdl"], 69)] {
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            let rerl = build_rerl_block(&names).unwrap();
+            assert_eq!(rerl.len(), len, "{names:?}");
+            let expected = build_multi_block_file(&[(b"RERL", 16, &rerl), (b"DATA", 16, &data)]);
+            assert_eq!(build_particle(&names, &definition).unwrap(), expected, "{names:?}");
+        }
+    }
 }

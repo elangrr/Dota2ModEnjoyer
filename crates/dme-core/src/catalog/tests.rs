@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 
 use super::build::{brand_names, list_place, persona_base, plain, team_number, title};
-use super::cache::{CATALOG_CACHE_VERSION, decode_file, encode_file};
+use super::cache::{CATALOG_CACHE_VERSION, archive_stamp, decode_file, encode_file, schema_fingerprint};
 use super::*;
 use crate::effects::tests::PACKS;
 use crate::engine::ITEMS_GAME;
+use crate::error::Error;
 use crate::heroes::tests::JUGGERNAUT_FILE;
 use crate::items::tests::{SAMPLE, effects_sample};
+use crate::resource::tests::{archive_with_unreadable, compiled_file};
 use crate::vpk::{self, PackFile};
 
 const AXE: &str = "npc_dota_hero_axe";
@@ -69,7 +71,7 @@ fn lists_heroes_with_their_slots_and_sets() {
     assert_eq!(plain, ["Bane"]);
     assert!(catalog.hero("npc_dota_hero_bane").is_none() && catalog.any_hero("NPC_DOTA_HERO_BANE").is_some() && catalog.any_hero(AXE).is_some());
     assert_eq!(catalog.all_heroes().iter().map(|hero| hero.name.as_str()).collect::<Vec<_>>(), ["Axe", "Bane"]);
-    let every: Vec<(&str, &str)> = catalog.every_hero.iter().map(|(id, name)| (id.as_str(), name.as_str())).collect();
+    let every: Vec<(&str, &str)> = catalog.all_heroes().iter().map(|hero| (hero.id.as_str(), hero.name.as_str())).collect();
     assert_eq!(every, [(AXE, "Axe"), ("npc_dota_hero_bane", "Bane")]);
     let axe = &catalog.heroes[0];
     assert_eq!((axe.id.as_str(), axe.name.as_str()), (AXE, "Axe"));
@@ -238,9 +240,9 @@ fn lists_the_effects_that_gems_give() {
     );
 
     let courier = catalog.slot(None, "courier").unwrap();
-    assert_eq!(courier.effects, [animus.clone(), flame.clone(), bloom.clone()]);
+    assert_eq!(*courier.effects, [animus.clone(), flame.clone(), bloom.clone()]);
     let weapon = catalog.slot(Some(AXE), "weapon").unwrap();
-    assert_eq!(weapon.effects, [bloom.clone(), animus.clone(), flame.clone()]);
+    assert_eq!(*weapon.effects, [bloom.clone(), animus.clone(), flame.clone()]);
     assert_eq!(courier.effect(21), Some(&animus));
     assert_eq!(weapon.effect(21), Some(&animus));
 
@@ -253,9 +255,9 @@ fn lists_the_effects_that_gems_give() {
     assert_eq!(settled(glowing().with_effect(Some(826))), glowing().with_effect(Some(826)));
 
     let without_file = gem_catalog(&["courier_trail_03"], &GEM_NAMES);
-    assert_eq!(without_file.slot(None, "courier").unwrap().effects, [flame.clone(), bloom.clone()]);
+    assert_eq!(*without_file.slot(None, "courier").unwrap().effects, [flame.clone(), bloom.clone()]);
     let without_name = gem_catalog(&[], &GEM_NAMES[1..]);
-    assert_eq!(without_name.slot(None, "courier").unwrap().effects, [animus, bloom]);
+    assert_eq!(*without_name.slot(None, "courier").unwrap().effects, [animus, bloom]);
     assert!(catalog.world.iter().filter(|slot| slot.id != "courier").all(|slot| slot.effects.is_empty()));
 }
 
@@ -985,6 +987,27 @@ fn what_belongs_to_a_persona_is_told_apart_and_listed_last() {
 }
 
 #[test]
+fn personas_say_which_of_the_heros_they_are_whatever_their_place_in_the_list() {
+    let items = r#""items_game" { "items" {
+        "1" { "name" "Default Persona" "prefab" "default_item" "item_slot" "persona_selector" "used_by_heroes" { "npc_dota_hero_axe" "1" } }
+        "2" { "name" "Zealot" "prefab" "wearable" "item_slot" "persona_selector" "used_by_heroes" { "npc_dota_hero_axe" "1" }
+            "visuals" { "asset_modifier" { "type" "persona" "persona" "1" } } }
+        "3" { "name" "Acolyte" "prefab" "wearable" "item_slot" "persona_selector" "used_by_heroes" { "npc_dota_hero_axe" "1" }
+            "visuals" { "asset_modifier" { "type" "persona" "persona" "2" } } }
+    } }"#;
+    let built = catalog_of(items, None, &[]);
+    let stamp = (1, 2, 3);
+    let kept = decode_file(&encode_file("7049", "english", stamp, &built).unwrap(), "7049", "english", stamp).unwrap();
+    for catalog in [built, kept] {
+        let slot = catalog.slot(Some(AXE), PERSONA_SELECTOR).unwrap();
+        let personas: Vec<(&str, Option<u32>)> = slot.items.iter().map(|entry| (entry.name.as_str(), entry.persona)).collect();
+        assert_eq!(personas, [("Acolyte", Some(2)), ("Zealot", Some(1))]);
+        assert_eq!(slot.default.persona, None);
+        assert!(slot.items.iter().all(|entry| entry.worn_in.is_none()), "that is a name to show, and of effects only");
+    }
+}
+
+#[test]
 fn names_are_tidied() {
     assert_eq!(plain("#|f|#Crystal Maiden"), "Crystal Maiden");
     assert_eq!(plain("Axe"), "Axe");
@@ -997,29 +1020,17 @@ fn names_are_tidied() {
 #[test]
 fn load_cached_writes_reuses_and_invalidates_catalog_cache() {
     let dir = tempfile::tempdir().unwrap();
-    let dota_root = dir.path().join("dota");
     let cache_dir = dir.path().join("cache");
-    std::fs::create_dir_all(dota_root.join("game/dota")).unwrap();
-    std::fs::create_dir_all(dota_root.join("game/bin/win64")).unwrap();
-    std::fs::write(dota_root.join("game/bin/win64/dota2.exe"), b"").unwrap();
-    std::fs::write(dota_root.join("game/dota/steam.inf"), "ClientVersion=7001\n").unwrap();
-    let vpk_path = dota_root.join("game/dota/pak01_dir.vpk");
-    let files: Vec<PackFile<'_>> = std::iter::once(PackFile { path: ITEMS_GAME, data: SAMPLE.as_bytes() })
-        .chain(MODELS.iter().map(|&path| PackFile { path, data: b"model" }))
-        .collect();
-    vpk::write_package(&vpk_path, &files).unwrap();
-
-    let dota = DotaInstall::at(dota_root).unwrap();
-    let archive = Archive::open(&vpk_path).unwrap();
+    let (dota, archive) = sample_dota(dir.path(), 7001);
     let first = Catalog::load_cached(&dota, &archive, "english", &English, &cache_dir).unwrap();
     let cache_file = cache_dir.join(format!("catalog_7001_english_v{CATALOG_CACHE_VERSION}.bin"));
     assert!(cache_file.exists(), "cache file should be written on miss");
-    assert!(first.hero_by_id(AXE).is_some());
+    assert!(first.any_hero(AXE).is_some());
     assert!(!first.all_heroes().is_empty());
 
     let second = Catalog::load_cached(&dota, &archive, "english", &English, &cache_dir).unwrap();
     assert_eq!(second.heroes.len(), first.heroes.len());
-    assert_eq!(second.hero_by_id(AXE).map(|h| h.name.as_str()), first.hero_by_id(AXE).map(|h| h.name.as_str()));
+    assert_eq!(second.any_hero(AXE).map(|h| h.name.as_str()), first.any_hero(AXE).map(|h| h.name.as_str()));
     assert_eq!(second.all_heroes().len(), first.all_heroes().len());
 
     std::fs::write(dota.root().join("game/dota/steam.inf"), "ClientVersion=7002\n").unwrap();
@@ -1029,16 +1040,224 @@ fn load_cached_writes_reuses_and_invalidates_catalog_cache() {
     assert_eq!(third.heroes.len(), first.heroes.len());
 }
 
+fn small_dota(dir: &Path, build: u32) -> DotaInstall {
+    let root = dir.join("dota");
+    std::fs::create_dir_all(root.join("game/dota")).unwrap();
+    std::fs::create_dir_all(root.join("game/bin/win64")).unwrap();
+    std::fs::write(root.join("game/bin/win64/dota2.exe"), b"").unwrap();
+    std::fs::write(root.join("game/dota/steam.inf"), format!("ClientVersion={build}\n")).unwrap();
+    DotaInstall::at(root).unwrap()
+}
+
+fn sample_dota(dir: &Path, build: u32) -> (DotaInstall, Archive) {
+    let dota = small_dota(dir, build);
+    let mut files = vec![(ITEMS_GAME, SAMPLE.as_bytes())];
+    files.extend(MODELS.iter().map(|&path| (path, b"model".as_slice())));
+    vpk::write_package(&dota.game_archive(), &packed(&files)).unwrap();
+    let archive = Archive::open(&dota.game_archive()).unwrap();
+    (dota, archive)
+}
+
+fn packed<'a>(files: &[(&'a str, &'a [u8])]) -> Vec<PackFile<'a>> {
+    files.iter().map(|&(path, data)| PackFile { path, data }).collect()
+}
+
+fn load_as_it_is(dir: &Path, dota: &DotaInstall, language: &str) -> Result<Catalog> {
+    let archive = Archive::open(&dota.game_archive()).unwrap();
+    Catalog::load_cached(dota, &archive, language, &English, &dir.join("cache"))
+}
+
+fn load_small_dota(dir: &Path, files: &[(&str, &[u8])], unreadable: &[&str], language: &str) -> Result<Catalog> {
+    let dota = small_dota(dir, 7049);
+    std::fs::write(dota.game_archive(), archive_with_unreadable(&packed(files), unreadable)).unwrap();
+    load_as_it_is(dir, &dota, language)
+}
+
+fn is_cached(dir: &Path) -> bool {
+    std::fs::read_dir(dir.join("cache")).is_ok_and(|mut files| files.next().is_some())
+}
+
+fn names_text(tokens: &[(&str, &str)]) -> String {
+    let lines: String = tokens.iter().map(|(token, name)| format!("\"{token}\" \"{name}\"\n")).collect();
+    format!("\"lang\" {{ \"Tokens\" {{ {lines} }} }}")
+}
+
+const JUGG: &str = "npc_dota_hero_juggernaut";
+const JUGG_FILE: &str = "scripts/npc/heroes/npc_dota_hero_juggernaut.txt";
+const FURY: &str = "particles/persona_edge/fury.vpcf_c";
+
+#[test]
+fn a_catalog_without_all_of_its_text_is_an_error_and_is_not_kept() {
+    let (items, names) = (effects_sample(), names_text(&[("LoadoutSlot_weapon", "Weapon")]));
+    let [items_names, dota_names, abilities_names] = NAME_FILES.map(|file| names_file(file, "english"));
+    let files: Vec<(&str, &[u8])> = vec![
+        (ITEMS_GAME, items.as_bytes()),
+        (JUGG_FILE, JUGGERNAUT_FILE.as_bytes()),
+        (&items_names, names.as_bytes()),
+        (&dota_names, names.as_bytes()),
+        (&abilities_names, names.as_bytes()),
+    ];
+    let pick = Pick::hero(JUGG, "ability_effects_1", "200");
+    for file in [ITEMS_GAME, JUGG_FILE, &items_names, &dota_names, &abilities_names] {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = load_small_dota(dir.path(), &files, &[file], "english");
+        assert!(matches!(failed, Err(Error::Io { .. })), "{file}: {:?}", failed.err());
+        assert!(!is_cached(dir.path()), "{file}");
+        let healthy = load_small_dota(dir.path(), &files, &[], "english").unwrap();
+        assert_eq!(healthy.settled(&pick), Some(pick.clone()), "{file}");
+        assert!(is_cached(dir.path()), "{file}");
+
+        let without: Vec<(&str, &[u8])> = files.iter().copied().filter(|(path, _)| *path != file).collect();
+        assert_eq!(load_small_dota(dir.path(), &without, &[], "english").is_ok(), file != ITEMS_GAME, "{file}");
+    }
+}
+
+#[test]
+fn text_that_is_damaged_and_can_still_be_understood_is_an_error_until_it_is_repaired() {
+    let (names, dota_names) = (names_text(&GEM_NAMES), names_file("dota", "english"));
+    let mut files: Vec<(&str, &[u8])> = GEM_FILES.iter().map(|&path| (path, b"x".as_slice())).collect();
+    files.extend([(ITEMS_GAME, PACKS.as_bytes()), (JUGG_FILE, JUGGERNAUT_FILE.as_bytes()), (&dota_names, names.as_bytes())]);
+    let dir = tempfile::tempdir().unwrap();
+    let dota = small_dota(dir.path(), 7049);
+    vpk::write_package(&dota.game_archive(), &packed(&files)).unwrap();
+    let picks = [Pick::hero(AXE, crate::apply::HERO_EFFECT_SLOT, "15").styled(3), Pick::hero(AXE, "weapon", "20").with_effect(Some(826))];
+
+    let list = archive_stamp(&dota.game_archive());
+    let data_file = dota.game_archive().with_file_name("pak01_000.vpk");
+    let whole = std::fs::read(&data_file).unwrap();
+    let red_axe = &PACKS[PACKS.find("\"20\"\n\t\t{\n\t\t\t\"name\"\t\t\"Red Axe\"").unwrap()..];
+    let red_axe = &red_axe[..red_axe.find("\n\t\t}").unwrap() + 4];
+    let damages: [(&str, &str, u8); 4] = [
+        ("a file of names full of zeros", &names, 0),
+        ("the name of an effect", "Attrib_Particle15", b'9'),
+        ("an item of zeros", red_axe, 0),
+        ("a hero's file full of zeros", JUGGERNAUT_FILE, 0),
+    ];
+    for (what, part, byte) in damages {
+        let at = whole.windows(part.len()).position(|bytes| bytes == part.as_bytes()).unwrap();
+        let mut damaged = whole.clone();
+        damaged[at..at + part.len()].fill(byte);
+        std::fs::write(&data_file, &damaged).unwrap();
+        for (path, text) in &files {
+            let read = Archive::open(&dota.game_archive()).unwrap().read(path).unwrap().unwrap();
+            assert!(!path.ends_with(".txt") || read.len() == text.len() && crate::kv::validate(&read, path).is_ok(), "{what}: {path} can still be understood");
+        }
+        let failed = load_as_it_is(dir.path(), &dota, "english");
+        assert!(matches!(failed, Err(Error::Format { .. })), "{what}: {:?}", failed.err());
+        assert!(!is_cached(dir.path()), "{what}");
+
+        std::fs::write(&data_file, &whole).unwrap();
+        let repaired = load_as_it_is(dir.path(), &dota, "english").unwrap();
+        for pick in &picks {
+            assert_eq!(repaired.settled(pick).as_ref(), Some(pick), "{what}");
+        }
+        assert!(is_cached(dir.path()) && archive_stamp(&dota.game_archive()) == list, "{what}");
+        clear_cache(&dir.path().join("cache"));
+    }
+}
+
+fn all_of(catalog: &Catalog) -> Vec<u8> {
+    encode_file("", "", (0, 0, 0), catalog).unwrap()
+}
+
+fn juggernauts_picks() -> [Pick; 3] {
+    [Pick::hero(JUGG, "ability_effects_1", "200"), Pick::hero(JUGG, "ability_effects_4", "201").styled(1), Pick::hero(JUGG, "ability_effects_1_persona_1", "205")]
+}
+
+#[test]
+fn an_effect_that_cannot_be_read_takes_nothing_from_the_catalog_which_is_not_kept() {
+    let (items, fury) = (effects_sample(), compiled_file(&[]));
+    let files: [(&str, &[u8]); 3] = [(ITEMS_GAME, items.as_bytes()), (JUGG_FILE, JUGGERNAUT_FILE.as_bytes()), (FURY, &fury)];
+    let dir = tempfile::tempdir().unwrap();
+    let unread = load_small_dota(dir.path(), &files, &[FURY], "english").unwrap();
+    assert!(unread.unread.as_deref().is_some_and(|why| why.contains("pak01_007.vpk")), "{:?}", unread.unread);
+    assert!(!is_cached(dir.path()));
+
+    let healthy = load_small_dota(dir.path(), &files, &[], "english").unwrap();
+    assert!(healthy.unread.is_none() && is_cached(dir.path()));
+    assert_eq!(all_of(&unread), all_of(&healthy));
+    let gaps = |slot: &str, item: &str| unread.entry(&Pick::hero(JUGG, slot, item)).unwrap().gaps.clone();
+    assert_eq!((gaps("ability_effects_1_persona_1", "205"), gaps("ability_effects_2", "202")), (vec![], vec![Gap::Files]));
+    assert!(!unread.lost_files.is_empty() && unread.lost_files.iter().all(|lost| !FURY.starts_with(lost.as_str())));
+    for pick in juggernauts_picks() {
+        assert_eq!(unread.settled(&pick), Some(pick));
+    }
+}
+
+#[test]
+fn a_damaged_archive_of_the_core_takes_nothing_from_the_catalog_which_is_not_kept() {
+    let (items, fury) = (effects_sample(), compiled_file(&[]));
+    let files: [(&str, &[u8]); 2] = [(ITEMS_GAME, items.as_bytes()), (JUGG_FILE, JUGGERNAUT_FILE.as_bytes())];
+    let dir = tempfile::tempdir().unwrap();
+    let core = dir.path().join("dota/game/core/pak01_dir.vpk");
+    std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+    std::fs::write(&core, b"half an archive").unwrap();
+    let damaged = load_small_dota(dir.path(), &files, &[], "english").unwrap();
+    assert!(damaged.unread.is_some() && !is_cached(dir.path()));
+    let entries = |catalog: &Catalog| catalog.heroes.iter().flat_map(|hero| &hero.slots).flat_map(|slot| &slot.items).cloned().collect::<Vec<Entry>>();
+    assert!(damaged.lost_files.is_empty() && entries(&damaged).iter().all(|entry| entry.gaps.is_empty()));
+
+    std::fs::write(&core, vpk::build(&packed(&[(FURY, &fury)])).unwrap()).unwrap();
+    let healthy = load_small_dota(dir.path(), &files, &[], "english").unwrap();
+    assert!(healthy.unread.is_none() && is_cached(dir.path()));
+    assert!(healthy.lost_files.iter().all(|lost| !FURY.starts_with(lost.as_str())) && entries(&healthy).iter().any(|entry| !entry.gaps.is_empty()));
+    assert_eq!(entries(&damaged).iter().map(|entry| &entry.id).collect::<Vec<_>>(), entries(&healthy).iter().map(|entry| &entry.id).collect::<Vec<_>>());
+    for pick in juggernauts_picks() {
+        assert_eq!((damaged.settled(&pick), healthy.settled(&pick)), (Some(pick.clone()), Some(pick)));
+    }
+}
+
+#[test]
+fn names_of_a_language_that_are_not_there_are_the_english_ones_and_unreadable_ones_are_an_error() {
+    let (english, russian) = (names_text(&GEM_NAMES), names_text(&[("Attrib_Particle15", "Пламя")]));
+    let (english_file, russian_file) = (names_file("dota", "english"), names_file("dota", "russian"));
+    let mut files: Vec<(&str, &[u8])> = GEM_FILES.iter().map(|&path| (path, b"x".as_slice())).collect();
+    files.extend([(ITEMS_GAME, PACKS.as_bytes()), (&english_file, english.as_bytes())]);
+    let by_hand = Pick::world("courier", "10096").with_effect(Some(21));
+    let on_a_hero = Pick::hero(AXE, crate::apply::HERO_EFFECT_SLOT, "15").styled(3);
+    let settles = |mut catalog: Catalog| {
+        catalog.world.iter_mut().find(|slot| slot.id == "courier").unwrap().items[0].id = "10096".into();
+        assert_eq!(catalog.settled(&by_hand), Some(by_hand.clone()), "not the default one in its place");
+        assert_eq!(catalog.settled(&on_a_hero), Some(on_a_hero.clone()));
+        catalog.hero_effects.iter().find(|effect| effect.id == 15).unwrap().name.clone()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(settles(load_small_dota(dir.path(), &files, &[], "russian").unwrap()), "Ethereal Flame");
+    assert!(is_cached(dir.path()));
+    clear_cache(&dir.path().join("cache"));
+
+    files.push((&russian_file, russian.as_bytes()));
+    for file in [&russian_file, &english_file] {
+        let failed = load_small_dota(dir.path(), &files, &[file], "russian");
+        assert!(matches!(failed, Err(Error::Io { .. })), "{file}: {:?}", failed.err());
+        assert!(!is_cached(dir.path()), "{file}");
+    }
+    assert_eq!(settles(load_small_dota(dir.path(), &files, &[], "russian").unwrap()), "Пламя");
+    clear_cache(&dir.path().join("cache"));
+    assert_eq!(settles(load_small_dota(dir.path(), &files, &[&russian_file], "english").unwrap()), "Ethereal Flame");
+}
+
+#[test]
+fn a_cache_of_the_versions_that_kept_catalogs_read_by_half_is_made_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: [(&str, &[u8]); 1] = [(ITEMS_GAME, SAMPLE.as_bytes())];
+    load_small_dota(dir.path(), &files, &[], "english").unwrap();
+    let kept = dir.path().join(format!("cache/catalog_7049_english_v{CATALOG_CACHE_VERSION}.bin"));
+    let stamp = archive_stamp(&dir.path().join("dota/game/dota/pak01_dir.vpk")).unwrap();
+    let mut bytes = std::fs::read(&kept).unwrap();
+    assert!(decode_file(&bytes, "7049", "english", stamp).is_some());
+    for seed in [0x444D_4509, 0x444D_450C] {
+        bytes[8..12].copy_from_slice(&schema_fingerprint(seed, env!("CARGO_PKG_VERSION")).to_le_bytes());
+        assert!(decode_file(&bytes, "7049", "english", stamp).is_none(), "{seed:#x}");
+    }
+}
+
 #[test]
 fn shared_effects_pools_avoid_per_slot_cloning_and_survive_binary_cache_roundtrip() {
     let catalog = gem_catalog(&[], &GEM_NAMES);
     let axe = catalog.hero(AXE).unwrap();
     assert!(!axe.slots[0].effects.is_empty());
-    for slot in &axe.slots {
-        if !slot.effects.is_empty() {
-            assert!(slot.effects.ptr_eq(&axe.slots[0].effects), "hero slots must share one Arc<[Effect]> pool");
-        }
-    }
     let courier = catalog.slot(None, "courier").unwrap();
     assert!(!courier.effects.is_empty());
     assert!(!courier.effects.ptr_eq(&axe.slots[0].effects), "courier pool has distinct sort order");
@@ -1053,29 +1272,15 @@ fn shared_effects_pools_avoid_per_slot_cloning_and_survive_binary_cache_roundtri
     assert_eq!(decoded.moved_files, catalog.moved_files);
     let decoded_axe = decoded.hero(AXE).unwrap();
     assert_eq!(decoded_axe.slots[0].effects, axe.slots[0].effects);
-    for slot in &decoded_axe.slots {
-        if !slot.effects.is_empty() {
-            assert!(slot.effects.ptr_eq(&decoded_axe.slots[0].effects), "decoded hero slots must share one Arc pool");
-        }
-    }
     assert_eq!(decoded.slot(None, "courier").unwrap().effects, courier.effects);
 }
 
 #[test]
 fn binary_cache_cleans_stale_v1_json_and_recovers_from_corruption_truncation_or_mismatch() {
     let dir = tempfile::tempdir().unwrap();
-    let dota_root = dir.path().join("dota");
     let cache_dir = dir.path().join("cache");
-    std::fs::create_dir_all(dota_root.join("game/dota")).unwrap();
-    std::fs::create_dir_all(dota_root.join("game/bin/win64")).unwrap();
     std::fs::create_dir_all(&cache_dir).unwrap();
-    std::fs::write(dota_root.join("game/bin/win64/dota2.exe"), b"").unwrap();
-    std::fs::write(dota_root.join("game/dota/steam.inf"), "ClientVersion=7035\n").unwrap();
-    let vpk_path = dota_root.join("game/dota/pak01_dir.vpk");
-    let files: Vec<PackFile<'_>> = std::iter::once(PackFile { path: ITEMS_GAME, data: SAMPLE.as_bytes() })
-        .chain(MODELS.iter().map(|&path| PackFile { path, data: b"model" }))
-        .collect();
-    vpk::write_package(&vpk_path, &files).unwrap();
+    let (dota, archive) = sample_dota(dir.path(), 7035);
 
     let stale_v1 = cache_dir.join("catalog_7035_english_v1.json");
     let stale_v2 = cache_dir.join("catalog_7035_english_v2.bin");
@@ -1086,8 +1291,6 @@ fn binary_cache_cleans_stale_v1_json_and_recovers_from_corruption_truncation_or_
     std::fs::write(&stale_old_build, b"DMEColdbuild").unwrap();
     std::fs::write(&unrelated, b"{}").unwrap();
 
-    let dota = DotaInstall::at(dota_root).unwrap();
-    let archive = Archive::open(&vpk_path).unwrap();
     let built = Catalog::load_cached(&dota, &archive, "english", &English, &cache_dir).unwrap();
     let cache_file = cache_dir.join(format!("catalog_7035_english_v{CATALOG_CACHE_VERSION}.bin"));
     assert!(cache_file.exists());
@@ -1097,7 +1300,7 @@ fn binary_cache_cleans_stale_v1_json_and_recovers_from_corruption_truncation_or_
     assert!(unrelated.exists(), "unrelated files in cache_dir must not be deleted");
 
     let valid_bytes = std::fs::read(&cache_file).unwrap();
-    let stamp = super::cache::archive_stamp(&vpk_path).unwrap();
+    let stamp = archive_stamp(&dota.game_archive()).unwrap();
 
     let mut bad_magic = valid_bytes.clone();
     bad_magic[0] = b'X';
@@ -1126,13 +1329,13 @@ fn binary_cache_cleans_stale_v1_json_and_recovers_from_corruption_truncation_or_
     std::fs::write(&cache_file, &bad_crc).unwrap();
     let recovered = Catalog::load_cached(&dota, &archive, "english", &English, &cache_dir).unwrap();
     assert_eq!(recovered.heroes.len(), built.heroes.len());
-    assert_eq!(recovered.hero_by_id(AXE).map(|h| h.name.as_str()), built.hero_by_id(AXE).map(|h| h.name.as_str()));
+    assert_eq!(recovered.any_hero(AXE).map(|h| h.name.as_str()), built.any_hero(AXE).map(|h| h.name.as_str()));
     assert_eq!(std::fs::read(&cache_file).unwrap(), valid_bytes, "rebuilt valid cache replaces corrupt file");
 }
 
 #[test]
 fn v3_binary_cache_preserves_set_hero_tags_and_optional_entry_fields() {
-    let custom_effects = Effects::from([
+    let custom_effects = Effects::from(vec![
         Effect { id: 900, name: "Custom Glow".to_string(), for_couriers: false, colorable: false, default_color: None },
         Effect { id: 15, name: "Ethereal Flame".to_string(), for_couriers: true, colorable: true, default_color: Some([255, 120, 50]) },
     ]);
@@ -1164,6 +1367,7 @@ fn v3_binary_cache_preserves_set_hero_tags_and_optional_entry_fields() {
                     styles: Vec::new(),
                     rarity: None,
                     worn_in: None,
+                    persona: None,
                     gaps: Vec::new(),
                 },
                 items: vec![
@@ -1177,7 +1381,8 @@ fn v3_binary_cache_preserves_set_hero_tags_and_optional_entry_fields() {
                         ],
                         rarity: Some(0),
                         worn_in: Some("Weapon".to_string()),
-                        gaps: vec![Gap::Files, Gap::ArcanaLevel, Gap::Checkered],
+                        persona: Some(2),
+                        gaps: vec![Gap::Files, Gap::Checkered],
                     },
                     Entry {
                         id: "9041".to_string(),
@@ -1186,6 +1391,7 @@ fn v3_binary_cache_preserves_set_hero_tags_and_optional_entry_fields() {
                         styles: Vec::new(),
                         rarity: None,
                         worn_in: None,
+                        persona: None,
                         gaps: Vec::new(),
                     },
                 ],
@@ -1193,13 +1399,13 @@ fn v3_binary_cache_preserves_set_hero_tags_and_optional_entry_fields() {
                 shared_with: vec![Sharer { id: "npc_dota_hero_sven".to_string(), name: "Sven".to_string() }],
             }],
         }],
-        every_hero: vec![(AXE.to_string(), "Axe".to_string())],
         plain_heroes: Vec::new(),
         world: Vec::new(),
         rarities: vec![Rarity { id: "mythical".to_string(), name: "Mythical".to_string(), color: [0x88, 0x47, 0xff] }],
-        hero_effects: Arc::from([]),
+        hero_effects: Effects::default(),
         lost_files: vec!["particles/missing.vpcf".to_string()],
         moved_files: vec![("a.vpcf_c".to_string(), "b.vpcf_c".to_string())],
+        unread: None,
         english: HashMap::from([("9040".to_string(), "Full Entry".to_string())]),
         hero_index: HashMap::new(),
         all_hero_order: Vec::new(),
@@ -1224,12 +1430,13 @@ fn v3_binary_cache_preserves_set_hero_tags_and_optional_entry_fields() {
     assert_eq!(slot.items[0].styles[1].color, Some([50, 171, 220]));
     assert_eq!(slot.items[0].rarity, Some(0));
     assert_eq!(slot.items[0].worn_in.as_deref(), Some("Weapon"));
-    assert_eq!(slot.items[0].gaps, [Gap::Files, Gap::ArcanaLevel, Gap::Checkered]);
+    assert_eq!(slot.items[0].gaps, [Gap::Files, Gap::Checkered]);
     assert_eq!(slot.items[1].id, "9041");
     assert_eq!(slot.items[1].picture, None);
     assert!(slot.items[1].styles.is_empty());
     assert_eq!(slot.items[1].rarity, None);
     assert_eq!(slot.items[1].worn_in, None);
+    assert_eq!((slot.items[0].persona, slot.items[1].persona), (Some(2), None));
     assert!(slot.items[1].gaps.is_empty());
     assert_eq!(decoded.english.get("9040").map(String::as_str), Some("Full Entry"));
 }
@@ -1285,7 +1492,7 @@ fn dead_reborn_reftononexistentsystem_and_arcana_level_blocks_do_not_mark_gaps()
 
     let back = catalog.slot(Some(AXE), "back").unwrap();
     assert!(back.entry("5086").unwrap().gaps.is_empty(), "reftononexistentsystem sentinel must be skipped");
-    assert!(back.entry("6400").unwrap().gaps.is_empty(), "required_arcana_level must not emit Gap::ArcanaLevel");
+    assert!(back.entry("6400").unwrap().gaps.is_empty(), "required_arcana_level is no gap");
     assert!(catalog.lost_files.is_empty());
 }
 
@@ -1467,7 +1674,7 @@ fn hero_effects_pool_settles_hero_effect_picks_and_round_trips_cache() {
     let catalog = gem_catalog(&[], &GEM_NAMES);
     let ids: Vec<u32> = catalog.hero_effects.iter().map(|e| e.id).collect();
     assert_eq!(ids, [826, 21, 15]);
-    assert!(Arc::ptr_eq(&catalog.hero_effects, catalog.slot(Some(AXE), "weapon").unwrap().effects.as_arc()));
+    assert!(catalog.hero_effects.ptr_eq(&catalog.slot(Some(AXE), "weapon").unwrap().effects));
 
     let ok = Pick::hero(AXE, crate::apply::HERO_EFFECT_SLOT, "826").styled(2).with_effect(Some(15));
     assert_eq!(catalog.settled(&ok), Some(Pick::hero(AXE, crate::apply::HERO_EFFECT_SLOT, "826")));
@@ -1483,8 +1690,8 @@ fn hero_effects_pool_settles_hero_effect_picks_and_round_trips_cache() {
     let stamp = (999, 1_700_000_000, 1);
     let encoded = encode_file("7035", "english", stamp, &catalog).unwrap();
     let decoded = decode_file(&encoded, "7035", "english", stamp).unwrap();
-    assert_eq!(decoded.hero_effects.as_ref(), catalog.hero_effects.as_ref());
-    assert!(Arc::ptr_eq(&decoded.hero_effects, decoded.slot(Some(AXE), "weapon").unwrap().effects.as_arc()));
+    assert_eq!(decoded.hero_effects, catalog.hero_effects);
+    assert!(decoded.hero_effects.ptr_eq(&decoded.slot(Some(AXE), "weapon").unwrap().effects));
 }
 
 #[test]
@@ -1497,10 +1704,9 @@ fn clear_cache_removes_only_catalog_cache_files() {
     std::fs::write(&json1, b"json").unwrap();
     std::fs::write(&keep, b"{}").unwrap();
 
-    assert_eq!(clear_cache(dir.path()), 2);
+    clear_cache(dir.path());
     assert!(!bin1.exists() && !json1.exists());
     assert!(keep.exists());
-    assert_eq!(clear_cache(dir.path()), 0);
 }
 
 #[test]

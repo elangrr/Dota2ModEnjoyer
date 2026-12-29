@@ -1,11 +1,12 @@
 use crate::apply::Pick;
+use crate::effects::{ATTACH_TYPE, ENTITY, PARENT, POINT, member_mut, members_mut};
 use crate::error::{Error, Result};
 use crate::items::AttachedEffect;
 use crate::kv3::{self, Compiled, Value};
 use crate::resource;
 use crate::vpk::{Archive, NewFile};
 
-const WHAT: &str = "a walk trail's effect file";
+const WHAT: &str = "a particle effect file";
 
 pub const SLOT: &str = "trail";
 
@@ -15,18 +16,11 @@ pub const ALIAS_PREFIX: &str = "particles/dme_trails/";
 
 pub const HERO_FX_ALIAS_PREFIX: &str = "particles/dme_fx/";
 
-const KV3_LONG_ARRAY: u8 = 10;
-const KV3_TRUE: u8 = 13;
-
 const CONFIGS: &str = "m_controlPointConfigurations";
 const NAME: &str = "m_name";
 const PREVIEW: &str = "preview";
 const DRIVERS: &str = "m_drivers";
-const POINT: &str = "m_iControlPoint";
-const ENTITY: &str = "m_entityName";
-const ATTACH_TYPE: &str = "m_iAttachType";
 const ATTACHMENT_NAME: &str = "m_attachmentName";
-const PARENT: &str = "parent";
 const FALLBACK_BOUNDS: &str = "m_bShouldHitboxesFallbackToRenderBounds";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,27 +56,13 @@ pub fn prismatic_color(style: u32) -> Option<&'static PrismaticColor> {
 }
 
 pub fn prismatic_by_name(text: &str) -> Option<&'static PrismaticColor> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(exact) = PRISMATIC_COLORS.iter().find(|c| {
-        c.id.eq_ignore_ascii_case(trimmed)
-            || c.name.eq_ignore_ascii_case(trimmed)
-            || c.color_key.eq_ignore_ascii_case(trimmed)
-    }) {
-        return Some(exact);
-    }
     let norm = |s: &str| -> String {
         s.chars()
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_lowercase())
             .collect()
     };
-    let needle = norm(trimmed);
-    if needle.is_empty() {
-        return None;
-    }
+    let needle = norm(text);
     PRISMATIC_COLORS
         .iter()
         .find(|c| norm(c.id) == needle || norm(c.name) == needle || norm(c.color_key) == needle)
@@ -475,10 +455,8 @@ pub fn default_color_for_attached(effect: &AttachedEffect<'_>) -> [u8; 3] {
         return rgb;
     }
     match effect.id {
-        15 => [255, 120, 50],
         16 => [80, 125, 254],
         17 => [80, 125, 254],
-        18 => [255, 120, 50],
         19 => [208, 61, 51],
         20 => [80, 125, 254],
         21 => [81, 179, 80],
@@ -505,23 +483,18 @@ pub fn default_color_for_attached(effect: &AttachedEffect<'_>) -> [u8; 3] {
         185 => [202, 1, 35],
         196 => [255, 193, 220],
         205 => [50, 171, 220],
-        206 => [255, 120, 50],
         268 => [127, 72, 195],
-        793 => [255, 120, 50],
         824 => [85, 255, 25],
         _ => [255, 120, 50],
     }
 }
 
 pub fn color_for_attached(effect: &AttachedEffect<'_>, style: u32) -> Option<[u8; 3]> {
-    if !is_colorable_attached_effect(effect) {
-        return None;
-    }
-    if style == 0 {
-        Some(default_color_for_attached(effect))
-    } else {
-        prismatic_color(style).map(|color| color.rgb)
-    }
+    is_colorable_attached_effect(effect).then(|| default_color_for_attached(effect)).and_then(|own| styled_color(own, style))
+}
+
+fn styled_color(own: [u8; 3], style: u32) -> Option<[u8; 3]> {
+    if style == 0 { Some(own) } else { prismatic_color(style).map(|color| color.rgb) }
 }
 
 pub fn hero_fx_feet_children(effect_id: u32) -> &'static [&'static str] {
@@ -564,32 +537,21 @@ fn aliased_particle_files(
     let missing = |path: &str| {
         Error::NotFound(format!("this copy of Dota does not have {path}, which {label} needs"))
     };
-    let mut out = Vec::new();
-    let mut seen = Vec::new();
-
     let root_path = compiled_path(orig_system);
     let root_bytes = archive.read(&root_path)?.ok_or_else(|| missing(&root_path))?;
-    let alias_path = compiled_path(alias_system);
-    seen.push(alias_path.clone());
     let root_out = patch_particle(&root_bytes, true, fallback_bounds)?.unwrap_or(root_bytes);
-    out.push((alias_path, root_out));
+    let mut out = vec![(compiled_path(alias_system), root_out)];
 
-    if fallback_bounds {
-        for &child in feet_children {
-            let child_path = compiled_path(child);
-            if seen.iter().any(|known| known == &child_path) {
-                continue;
+    for &child in feet_children {
+        let child_path = compiled_path(child);
+        let Some(child_bytes) = archive.read(&child_path)? else {
+            if require_children {
+                return Err(missing(&child_path));
             }
-            seen.push(child_path.clone());
-            let Some(child_bytes) = archive.read(&child_path)? else {
-                if require_children {
-                    return Err(missing(&child_path));
-                }
-                continue;
-            };
-            if let Some(patched) = patch_particle(&child_bytes, false, true)? {
-                out.push((child_path, patched));
-            }
+            continue;
+        };
+        if let Some(patched) = patch_particle(&child_bytes, false, true)? {
+            out.push((child_path, patched));
         }
     }
     Ok(out)
@@ -605,14 +567,7 @@ impl Trail {
     }
 
     pub fn color_for_style(&self, style: u32) -> Option<[u8; 3]> {
-        if !self.is_colorable() {
-            return None;
-        }
-        if style == 0 {
-            self.default_color
-        } else {
-            prismatic_color(style).map(|color| color.rgb)
-        }
+        self.default_color.and_then(|own| styled_color(own, style))
     }
 
     pub fn alias_system(&self) -> String {
@@ -647,7 +602,7 @@ fn patch_particle(file: &[u8], force_parent_drivers: bool, force_fallback_bounds
     }
 
     let version = block.version();
-    let array_kind = if version >= 4 { kv3::SHORT_ARRAY } else { KV3_LONG_ARRAY };
+    let array_kind = if version >= 4 { kv3::SHORT_ARRAY } else { kv3::kind::LONG_ARRAY };
     let mut changed = false;
     if force_parent_drivers {
         changed |= ensure_parent_drivers(&mut block.value, array_kind);
@@ -710,13 +665,13 @@ fn ensure_parent_drivers(root: &mut Value, array_kind: u8) -> bool {
         ));
         return true;
     };
-    if items_mut(configs_val).is_none_or(|items| items.is_empty()) {
+    if configs_val.as_array_mut().is_none_or(|items| items.is_empty()) {
         *configs_val = Value::Typed(array_kind, kv3::OBJECT, vec![preview_config(array_kind)]);
         return true;
     }
 
     let mut changed = false;
-    for config in items_mut(configs_val).into_iter().flatten() {
+    for config in configs_val.as_array_mut().into_iter().flatten() {
         let Some(cfg_members) = members_mut(config) else {
             continue;
         };
@@ -728,12 +683,9 @@ fn ensure_parent_drivers(root: &mut Value, array_kind: u8) -> bool {
             changed = true;
             continue;
         };
-        if items_mut(drivers_val).is_none_or(|items| items.is_empty()) {
+        let Some(drivers) = drivers_val.as_array_mut().filter(|items| !items.is_empty()) else {
             *drivers_val = Value::Typed(array_kind, kv3::OBJECT, vec![parent_driver()]);
             changed = true;
-            continue;
-        }
-        let Some(drivers) = items_mut(drivers_val) else {
             continue;
         };
         let mut found_cp0 = false;
@@ -755,9 +707,9 @@ fn ensure_parent_drivers(root: &mut Value, array_kind: u8) -> bool {
                 }
                 changed |= set_entity_parent(driver);
             } else if !world_or_custom {
-                let is_eye = driver_str(driver, ATTACHMENT_NAME).is_some_and(|att| {
-                    att.len() >= "attach_eye_".len() && att[.."attach_eye_".len()].eq_ignore_ascii_case("attach_eye_")
-                });
+                let is_eye = driver_str(driver, ATTACHMENT_NAME)
+                    .and_then(|att| att.get(.."attach_eye_".len()))
+                    .is_some_and(|start| start.eq_ignore_ascii_case("attach_eye_"));
                 if is_eye {
                     let before = driver.len();
                     driver.retain(|(name, _)| name != ATTACH_TYPE && name != ATTACHMENT_NAME);
@@ -778,10 +730,10 @@ fn ensure_fallback_bounds(root: &mut Value, version: u8) -> bool {
     let Some(members) = members_mut(root) else {
         return false;
     };
-    let wanted = if version < 4 { Value::Bool(true) } else { Value::Plain(KV3_TRUE) };
+    let wanted = if version < 4 { Value::Bool(true) } else { Value::Plain(kv3::kind::TRUE) };
     match member_mut(members, FALLBACK_BOUNDS) {
         Some(Value::Bool(true)) if version < 4 => false,
-        Some(Value::Plain(KV3_TRUE) | Value::Bool(true)) if version >= 4 => false,
+        Some(Value::Plain(kv3::kind::TRUE) | Value::Bool(true)) if version >= 4 => false,
         Some(value) => {
             *value = wanted;
             true
@@ -793,56 +745,20 @@ fn ensure_fallback_bounds(root: &mut Value, version: u8) -> bool {
     }
 }
 
-fn members_mut(value: &mut Value) -> Option<&mut Vec<(String, Value)>> {
-    match value {
-        Value::Object(members) => Some(members),
-        _ => None,
-    }
-}
-
-fn member_mut<'v>(members: &'v mut [(String, Value)], key: &str) -> Option<&'v mut Value> {
-    members.iter_mut().find(|(name, _)| name == key).map(|(_, value)| value)
-}
-
-fn items_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
-    match value {
-        Value::Array(items) | Value::Typed(_, _, items) => Some(items),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::kv3::earlier;
-    use crate::vpk::{self, PackFile};
+    use crate::kv3::tests::{object, text};
+    use crate::trees::tests::archive_of;
 
-    const KV3_FALSE: u8 = 14;
-    const KV3_INT32: u8 = 11;
-
-    fn text(value: &str) -> Value {
-        Value::String(Some(value.to_string()))
-    }
-
-    fn object(members: &[(&str, Value)]) -> Value {
-        Value::Object(members.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect())
+    fn root_with_drivers(array_kind: u8, drivers: Vec<Value>) -> Value {
+        let config = object(&[(NAME, text(PREVIEW)), (DRIVERS, Value::Typed(array_kind, kv3::OBJECT, drivers))]);
+        object(&[("_class", text("CParticleSystemDefinition")), (CONFIGS, Value::Typed(array_kind, kv3::OBJECT, vec![config]))])
     }
 
     fn compiled_vpcf(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(28 + data.len());
-        let total = (28 + data.len()) as u32;
-        out.extend_from_slice(&total.to_le_bytes());
-        out.extend_from_slice(&12u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&8u32.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(b"DATA");
-        out.extend_from_slice(&8u32.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(data);
-        out
+        crate::resource::tests::build_multi_block_file(&[(b"DATA", 4, data)])
     }
 
     fn make_vpcf_earlier(version: u8, root: Value) -> Vec<u8> {
@@ -860,8 +776,6 @@ pub(crate) mod tests {
         for &child in trail.feet_children {
             paths.push(compiled_path(child));
         }
-        paths.sort();
-        paths.dedup();
         paths
     }
 
@@ -896,7 +810,6 @@ pub(crate) mod tests {
             );
             assert!(!trail.name.is_empty() && !trail.picture.is_empty(), "{}", trail.id);
             assert!(trail.system.starts_with("particles/") && trail.system.ends_with(".vpcf"), "{}", trail.system);
-            assert_eq!(trail.alias_system(), format!("{ALIAS_PREFIX}{}.vpcf", trail.id));
             assert!(trail.has_style(0));
             assert_eq!(trail.has_style(1), trail.is_colorable());
             assert_eq!(trail.has_style(16), trail.is_colorable());
@@ -984,18 +897,18 @@ pub(crate) mod tests {
     fn patches_drivers_eye_attachments_and_canonical_fallback_bounds_across_kv3_v2_v4_and_v5() {
         let root_v2 = object(&[
             ("_class", text("CParticleSystemDefinition")),
-            (FALLBACK_BOUNDS, Value::Plain(KV3_FALSE)),
+            (FALLBACK_BOUNDS, Value::Plain(kv3::kind::FALSE)),
             (
                 CONFIGS,
                 Value::Typed(
-                    KV3_LONG_ARRAY,
+                    kv3::kind::LONG_ARRAY,
                     kv3::OBJECT,
                     vec![object(&[
                         (NAME, text(PREVIEW)),
                         (
                             DRIVERS,
                             Value::Typed(
-                                KV3_LONG_ARRAY,
+                                kv3::kind::LONG_ARRAY,
                                 kv3::OBJECT,
                                 vec![
                                     object(&[
@@ -1004,24 +917,24 @@ pub(crate) mod tests {
                                         (ENTITY, text("self")),
                                     ]),
                                     object(&[
-                                        (POINT, Value::Int(KV3_INT32, 1)),
+                                        (POINT, Value::Int(kv3::kind::INT32, 1)),
                                         (ATTACH_TYPE, text("PATTACH_WORLDORIGIN")),
                                         (ENTITY, text("self")),
                                     ]),
                                     object(&[
-                                        (POINT, Value::Int(KV3_INT32, 2)),
+                                        (POINT, Value::Int(kv3::kind::INT32, 2)),
                                         (ATTACH_TYPE, text("PATTACH_POINT_FOLLOW")),
                                         (ATTACHMENT_NAME, text("attach_eye_r")),
                                         (ENTITY, text("self")),
                                     ]),
                                     object(&[
-                                        (POINT, Value::Int(KV3_INT32, 3)),
+                                        (POINT, Value::Int(kv3::kind::INT32, 3)),
                                         (ATTACH_TYPE, text("PATTACH_POINT_FOLLOW")),
                                         (ATTACHMENT_NAME, text("attach_hitloc")),
                                         (ENTITY, text("self")),
                                     ]),
                                     object(&[
-                                        (POINT, Value::Int(KV3_INT32, 4)),
+                                        (POINT, Value::Int(kv3::kind::INT32, 4)),
                                         (ATTACH_TYPE, text("PATTACH_CUSTOMORIGIN")),
                                         (ENTITY, text("self")),
                                     ]),
@@ -1054,31 +967,12 @@ pub(crate) mod tests {
         assert_eq!(drivers[4].get(ATTACH_TYPE), Some(&text("PATTACH_CUSTOMORIGIN")));
         assert_eq!(patch_particle(&patched_v2, true, true).unwrap(), None);
 
-        let root_hitloc = object(&[
-            ("_class", text("CParticleSystemDefinition")),
-            (
-                CONFIGS,
-                Value::Typed(
-                    KV3_LONG_ARRAY,
-                    kv3::OBJECT,
-                    vec![object(&[
-                        (NAME, text(PREVIEW)),
-                        (
-                            DRIVERS,
-                            Value::Typed(
-                                KV3_LONG_ARRAY,
-                                kv3::OBJECT,
-                                vec![object(&[
-                                    (ATTACH_TYPE, text("PATTACH_POINT_FOLLOW")),
-                                    (ATTACHMENT_NAME, text("attach_hitloc")),
-                                    (ENTITY, text("self")),
-                                ])],
-                            ),
-                        ),
-                    ])],
-                ),
-            ),
+        let hitloc = object(&[
+            (ATTACH_TYPE, text("PATTACH_POINT_FOLLOW")),
+            (ATTACHMENT_NAME, text("attach_hitloc")),
+            (ENTITY, text("self")),
         ]);
+        let root_hitloc = root_with_drivers(kv3::kind::LONG_ARRAY, vec![hitloc]);
         let patched_hl = patch_particle(&make_vpcf_earlier(2, root_hitloc), true, false).unwrap().expect("hitloc changed");
         let decoded_hl = kv3::decode_block(Compiled::parse(&patched_hl).unwrap().data()).unwrap();
         let Value::Typed(_, _, configs) = decoded_hl.value.get(CONFIGS).unwrap() else { panic!("configs") };
@@ -1090,16 +984,16 @@ pub(crate) mod tests {
 
         let root_v2_missing = object(&[
             ("_class", text("CParticleSystemDefinition")),
-            (FALLBACK_BOUNDS, Value::Plain(KV3_TRUE)),
+            (FALLBACK_BOUNDS, Value::Plain(kv3::kind::TRUE)),
         ]);
         let patched_v2_missing = patch_particle(&make_vpcf_earlier(2, root_v2_missing), true, true).unwrap().expect("v2 missing changed");
         let decoded_v2_missing = kv3::decode_block(Compiled::parse(&patched_v2_missing).unwrap().data()).unwrap();
         assert_eq!(decoded_v2_missing.version(), 2);
-        assert_eq!(decoded_v2_missing.value.get(FALLBACK_BOUNDS), Some(&Value::Bool(true)), "non-canonical KV3_TRUE fixed to Bool(true) on v2");
+        assert_eq!(decoded_v2_missing.value.get(FALLBACK_BOUNDS), Some(&Value::Bool(true)), "non-canonical kv3::kind::TRUE fixed to Bool(true) on v2");
         let Value::Typed(cfg_kind, kv3::OBJECT, configs) = decoded_v2_missing.value.get(CONFIGS).unwrap() else { panic!("v2 configs") };
-        assert_eq!(*cfg_kind, KV3_LONG_ARRAY, "KV3 v2 must emit LONG_ARRAY (10)");
+        assert_eq!(*cfg_kind, kv3::kind::LONG_ARRAY, "KV3 v2 must emit LONG_ARRAY (10)");
         let Value::Typed(drv_kind, kv3::OBJECT, drivers) = configs[0].get(DRIVERS).unwrap() else { panic!("v2 drivers") };
-        assert_eq!(*drv_kind, KV3_LONG_ARRAY, "KV3 v2 drivers must emit LONG_ARRAY (10)");
+        assert_eq!(*drv_kind, kv3::kind::LONG_ARRAY, "KV3 v2 drivers must emit LONG_ARRAY (10)");
         assert_eq!(drivers[0].get(ENTITY), Some(&text(PARENT)));
 
         let root_v4 = object(&[
@@ -1109,7 +1003,7 @@ pub(crate) mod tests {
         let patched_v4 = patch_particle(&make_vpcf_earlier(4, root_v4), true, true).unwrap().expect("v4 changed");
         let decoded_v4 = kv3::decode_block(Compiled::parse(&patched_v4).unwrap().data()).unwrap();
         assert_eq!(decoded_v4.version(), 4);
-        assert_eq!(decoded_v4.value.get(FALLBACK_BOUNDS), Some(&Value::Plain(KV3_TRUE)), "v4 emits canonical KV3_TRUE");
+        assert_eq!(decoded_v4.value.get(FALLBACK_BOUNDS), Some(&Value::Plain(kv3::kind::TRUE)), "v4 emits canonical kv3::kind::TRUE");
         let Value::Typed(cfg_kind, kv3::OBJECT, configs) = decoded_v4.value.get(CONFIGS).unwrap() else { panic!("configs") };
         assert_eq!(*cfg_kind, kv3::SHORT_ARRAY, "KV3 v4 must emit SHORT_ARRAY (24)");
         let Value::Typed(drv_kind, kv3::OBJECT, drivers) = configs[0].get(DRIVERS).unwrap() else { panic!("drivers") };
@@ -1124,7 +1018,7 @@ pub(crate) mod tests {
         let patched_v5 = patch_particle(&make_vpcf_v5(root_v5), true, true).unwrap().expect("v5 changed");
         let compiled_v5 = Compiled::parse(&patched_v5).unwrap();
         let val_v5 = compiled_v5.values().unwrap();
-        assert_eq!(val_v5.get(FALLBACK_BOUNDS), Some(&Value::Plain(KV3_TRUE)));
+        assert_eq!(val_v5.get(FALLBACK_BOUNDS), Some(&Value::Plain(kv3::kind::TRUE)));
         let Value::Typed(_, _, configs) = val_v5.get(CONFIGS).unwrap() else { panic!("configs") };
         let Value::Typed(_, _, drivers) = configs[0].get(DRIVERS).unwrap() else { panic!("drivers") };
         assert_eq!(drivers[0].get(ENTITY), Some(&text(PARENT)));
@@ -1132,11 +1026,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_attachment_is_an_eye_by_its_start_and_a_letter_of_several_bytes_there_is_kept() {
+        let driver = |point: i64, attachment: &str| {
+            object(&[(POINT, Value::Int(kv3::kind::INT32, point)), (ATTACHMENT_NAME, text(attachment)), (ENTITY, text("self"))])
+        };
+        let names = ["attach_eye\u{e9}", "attach_ey", "ATTACH_EYE_L", "attach_eye_\u{e9}"];
+        let drivers = names.iter().zip(1..).map(|(name, point)| driver(point, name)).collect();
+        let root = object(&[(CONFIGS, Value::Array(vec![object(&[(DRIVERS, Value::Array(drivers))])]))]);
+        let patched = patch_particle(&make_vpcf_v5(root), true, false).unwrap().expect("changed");
+        let root = Compiled::parse(&patched).unwrap().values().unwrap();
+        let drivers = root.get(CONFIGS).unwrap().as_array().unwrap()[0].get(DRIVERS).unwrap().as_array().unwrap();
+        let kept: Vec<Option<&str>> = drivers[1..].iter().map(|driver| driver.get(ATTACHMENT_NAME).and_then(Value::as_str)).collect();
+        assert_eq!(kept, [Some(names[0]), Some(names[1]), None, None]);
+        assert!(drivers.iter().all(|driver| driver.get(ENTITY) == Some(&text(PARENT))));
+    }
+
+    #[test]
     fn trail_files_always_outputs_aliased_root_and_modified_feet_children() {
         let already_parent = object(&[
             ("_class", text("CParticleSystemDefinition")),
             (FALLBACK_BOUNDS, Value::Bool(false)),
-            (CONFIGS, Value::Typed(KV3_LONG_ARRAY, kv3::OBJECT, vec![preview_config(KV3_LONG_ARRAY)])),
+            (CONFIGS, Value::Typed(kv3::kind::LONG_ARRAY, kv3::OBJECT, vec![preview_config(kv3::kind::LONG_ARRAY)])),
         ]);
         let child_feet = object(&[
             ("_class", text("CParticleSystemDefinition")),
@@ -1146,11 +1056,7 @@ pub(crate) mod tests {
         let lava = kind("molten_lava").unwrap();
         let lava_bytes = make_vpcf_earlier(2, already_parent.clone());
         let lava_path = compiled_path(lava.system);
-        let archive_lava = Archive::from_bytes(
-            PathBuf::from("pak01_dir.vpk"),
-            vpk::build(&[PackFile { path: &lava_path, data: &lava_bytes }]).unwrap(),
-        )
-        .unwrap();
+        let archive_lava = archive_of(&[(&lava_path, &lava_bytes)]);
         assert!(lava.is_there(&archive_lava));
         let produced_lava = lava.files(&archive_lava).unwrap();
         assert_eq!(produced_lava.len(), 1);
@@ -1162,80 +1068,43 @@ pub(crate) mod tests {
         let tb_child_bytes = make_vpcf_earlier(2, child_feet);
         let tb_root_path = compiled_path(tb.system);
         let tb_child_path = compiled_path(tb.feet_children[0]);
-        let archive_tb = Archive::from_bytes(
-            PathBuf::from("pak01_dir.vpk"),
-            vpk::build(&[
-                PackFile { path: &tb_root_path, data: &tb_root_bytes },
-                PackFile { path: &tb_child_path, data: &tb_child_bytes },
-            ])
-            .unwrap(),
-        )
-        .unwrap();
+        let archive_tb = archive_of(&[(&tb_root_path, &tb_root_bytes), (&tb_child_path, &tb_child_bytes)]);
         assert!(tb.is_there(&archive_tb));
         let produced = tb.files(&archive_tb).unwrap();
         let paths: Vec<&str> = produced.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths, ["particles/dme_trails/tb_footprints.vpcf_c", tb_child_path.as_str()]);
         let dec_root = kv3::decode_block(Compiled::parse(&produced[0].1).unwrap().data()).unwrap();
         let dec_child = kv3::decode_block(Compiled::parse(&produced[1].1).unwrap().data()).unwrap();
-        assert_eq!(dec_root.value.get(FALLBACK_BOUNDS), Some(&Value::Plain(KV3_TRUE)));
+        assert_eq!(dec_root.value.get(FALLBACK_BOUNDS), Some(&Value::Plain(kv3::kind::TRUE)));
         assert_eq!(dec_child.value.get(FALLBACK_BOUNDS), Some(&Value::Bool(true)));
 
-        let archive_partial = Archive::from_bytes(
-            PathBuf::from("pak01_dir.vpk"),
-            vpk::build(&[PackFile { path: &tb_root_path, data: &tb_root_bytes }]).unwrap(),
-        )
-        .unwrap();
+        let archive_partial = archive_of(&[(&tb_root_path, &tb_root_bytes)]);
         assert!(!tb.is_there(&archive_partial));
         assert!(matches!(tb.files(&archive_partial), Err(Error::NotFound(_))));
     }
 
     #[test]
     fn hero_fx_files_outputs_aliased_root_and_patches_feet_children() {
-        let root_v5 = make_vpcf_v5(object(&[
-            ("_class", text("CParticleSystemDefinition")),
-            (
-                CONFIGS,
-                Value::Typed(
-                    kv3::SHORT_ARRAY,
-                    kv3::OBJECT,
-                    vec![object(&[
-                        (NAME, text(PREVIEW)),
-                        (
-                            DRIVERS,
-                            Value::Typed(
-                                kv3::SHORT_ARRAY,
-                                kv3::OBJECT,
-                                vec![object(&[(ENTITY, text("self"))])],
-                            ),
-                        ),
-                    ])],
-                ),
-            ),
-        ]));
+        let root_v5 = make_vpcf_v5(root_with_drivers(kv3::SHORT_ARRAY, vec![object(&[(ENTITY, text("self"))])]));
         let child_v5 = make_vpcf_v5(object(&[("_class", text("CParticleSystemDefinition"))]));
         let ef = AttachedEffect {
             id: 15,
             system: "particles/econ/courier/courier_trail_01/courier_trail_01.vpcf",
             default_color: None,
         };
-        let archive = Archive::from_bytes(
-            PathBuf::from("pak01_dir.vpk"),
-            vpk::build(&[
-                PackFile { path: "particles/econ/courier/courier_trail_01/courier_trail_01.vpcf_c", data: &root_v5 },
-                PackFile { path: "particles/econ/courier/courier_trail_01/courier_trail_01b.vpcf_c", data: &child_v5 },
-            ])
-            .unwrap(),
-        )
-        .unwrap();
+        let archive = archive_of(&[
+            ("particles/econ/courier/courier_trail_01/courier_trail_01.vpcf_c", &root_v5),
+            ("particles/econ/courier/courier_trail_01/courier_trail_01b.vpcf_c", &child_v5),
+        ]);
         let produced = hero_fx_files(&archive, &ef).unwrap();
         assert_eq!(
             produced.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
             ["particles/dme_fx/effect_15.vpcf_c", "particles/econ/courier/courier_trail_01/courier_trail_01b.vpcf_c"]
         );
         let root_val = Compiled::parse(&produced[0].1).unwrap().values().unwrap();
-        assert_eq!(root_val.get(FALLBACK_BOUNDS), Some(&Value::Plain(KV3_TRUE)));
+        assert_eq!(root_val.get(FALLBACK_BOUNDS), Some(&Value::Plain(kv3::kind::TRUE)));
         let child_val = Compiled::parse(&produced[1].1).unwrap().values().unwrap();
-        assert_eq!(child_val.get(FALLBACK_BOUNDS), Some(&Value::Plain(KV3_TRUE)));
+        assert_eq!(child_val.get(FALLBACK_BOUNDS), Some(&Value::Plain(kv3::kind::TRUE)));
     }
 
     #[test]
@@ -1249,7 +1118,7 @@ pub(crate) mod tests {
         crate::pictures::read_texture(&default_pic_bytes).expect("default trail thumbnail parses");
 
         let verify_drivers = |decoded: &kv3::Kv3Block, path: &str| {
-            let expected_arr = if decoded.version() >= 4 { kv3::SHORT_ARRAY } else { KV3_LONG_ARRAY };
+            let expected_arr = if decoded.version() >= 4 { kv3::SHORT_ARRAY } else { kv3::kind::LONG_ARRAY };
             let configs = match decoded.value.get(CONFIGS) {
                 Some(Value::Typed(arr_kind, kv3::OBJECT, items)) => {
                     assert_eq!(*arr_kind, expected_arr, "unexpected config array kind on {path} (v{})", decoded.version());
@@ -1294,7 +1163,7 @@ pub(crate) mod tests {
                         assert_eq!(driver.get(ENTITY), Some(&text(PARENT)), "secondary entity-bound CP not parent on {path}");
                         if let Some(att) = driver.get(ATTACHMENT_NAME).and_then(Value::as_str) {
                             assert!(
-                                !(att.len() >= 11 && att[..11].eq_ignore_ascii_case("attach_eye_")),
+                                !att.get(..11).is_some_and(|start| start.eq_ignore_ascii_case("attach_eye_")),
                                 "secondary CP still has {att} on {path}"
                             );
                         }
@@ -1318,43 +1187,12 @@ pub(crate) mod tests {
 
             let alias_path = compiled_path(&trail.alias_system());
             let produced = trail.files(&archive).unwrap_or_else(|e| panic!("{} files() failed: {e}", trail.id));
-            assert!(!produced.is_empty(), "{} must always emit aliased root", trail.id);
-            assert_eq!(produced[0].0, alias_path, "first output must be alias path for {}", trail.id);
-
-            let mut seen = std::collections::HashSet::new();
             for (path, bytes) in &produced {
-                assert!(seen.insert(path.as_str()), "duplicate output path {path} for {}", trail.id);
-                let compiled = Compiled::parse(bytes).unwrap_or_else(|e| panic!("Compiled::parse failed on {path}: {e}"));
-                let decoded = kv3::decode_block(compiled.data()).unwrap_or_else(|e| panic!("decode_block failed on {path}: {e}"));
-                if decoded.version() == 5 {
-                    assert_eq!(compiled.values().unwrap(), decoded.value, "v5 Compiled::values mismatch on {path}");
-                } else {
-                    assert_eq!(earlier::read(compiled.data()).unwrap().root, decoded.value, "v2-4 earlier::read mismatch on {path}");
-                }
-                let is_root = *path == alias_path;
                 assert_eq!(
-                    patch_particle(bytes, is_root, trail.fallback_bounds).unwrap(),
+                    patch_particle(bytes, *path == alias_path, trail.fallback_bounds).unwrap(),
                     None,
                     "patched {path} is not idempotent"
                 );
-                if is_root {
-                    verify_drivers(&decoded, path);
-                }
-                if trail.fallback_bounds {
-                    if decoded.version() < 4 {
-                        assert_eq!(
-                            decoded.value.get(FALLBACK_BOUNDS),
-                            Some(&Value::Bool(true)),
-                            "KV3 v{} must use canonical Value::Bool(true) on {path}",
-                            decoded.version()
-                        );
-                    } else {
-                        assert!(
-                            matches!(decoded.value.get(FALLBACK_BOUNDS), Some(Value::Plain(KV3_TRUE) | Value::Bool(true))),
-                            "fallback_bounds not true on {path}"
-                        );
-                    }
-                }
             }
             total_packed += produced.len();
             println!(

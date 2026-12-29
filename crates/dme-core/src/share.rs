@@ -30,6 +30,10 @@ pub fn code(name: Option<&str>, picks: &[Pick]) -> String {
         text.push_str(&line(pick));
         text.push('\n');
     }
+    packed(&text)
+}
+
+fn packed(text: &str) -> String {
     let mut packed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 10);
     packed.extend_from_slice(&crc32fast::hash(text.as_bytes()).to_le_bytes());
     format!("{PREFIX}{}", encode(&packed))
@@ -195,6 +199,21 @@ mod tests {
     }
 
     #[test]
+    fn a_code_that_is_out_already_is_still_read() {
+        let shared = read("DME1-DcpLCoAgEAbgvVcJZOyxKBDqJDLUL0lTxmDY8Wv_zcsLwy9sBd_58iP1NLVmYz1CTSK52h2aA2LEWrwbJmfsmh9NUO-IqGvcYGxRTuJRfguWEIVP_PIDQTFIoQ").unwrap();
+        assert_eq!(shared.name.as_deref(), Some("Axe"));
+        assert_eq!(
+            shared.picks,
+            [
+                Pick::hero(AXE, "weapon", "9040").styled(2),
+                Pick::hero(WILLOW, crate::apply::HERO_EFFECT_SLOT, "15").styled(1),
+                Pick::world("courier", "10003").with_effect(Some(15)),
+                Pick::world(crate::trails::SLOT, "ethereal_flame").styled(1),
+            ]
+        );
+    }
+
+    #[test]
     fn a_code_is_found_among_the_words_it_was_pasted_with() {
         let code = code(None, &picks());
         let message = format!("look at this one:\n{code}\nnice, right?");
@@ -220,11 +239,6 @@ mod tests {
 
     #[test]
     fn a_line_this_version_cannot_read_is_taken_for_a_later_versions() {
-        let packed = |text: &str| {
-            let mut packed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 10);
-            packed.extend_from_slice(&crc32fast::hash(text.as_bytes()).to_le_bytes());
-            format!("{PREFIX}{}", encode(&packed))
-        };
         assert_eq!(read(&packed("axe.weapon=9040\n")).unwrap().picks, [Pick::hero(AXE, "weapon", "9040")]);
         for strange in ["axe.weapon=9040~3\n", "axe.weapon=abc\n", "axe:weapon=9040\n", "axe.weapon=9040+\n", "axe.=1\n", "axe.weapon=1\n@late name\n", "a b.weapon=1\n"] {
             assert_eq!(read(&packed(strange)), Err(NotACode::Newer), "{strange:?}");
@@ -234,9 +248,7 @@ mod tests {
     #[test]
     fn a_code_that_unpacks_to_too_much_is_not_read() {
         let text = format!("axe.weapon=1\n{}", "x".repeat(MOST + 10));
-        let mut packed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 10);
-        packed.extend_from_slice(&crc32fast::hash(text.as_bytes()).to_le_bytes());
-        assert_eq!(read(&format!("{PREFIX}{}", encode(&packed))), Err(NotACode::Broken));
+        assert_eq!(read(&packed(&text)), Err(NotACode::Broken));
     }
 
     #[test]
@@ -269,25 +281,8 @@ mod tests {
         assert_eq!(shared.name.as_deref(), Some("Mine"));
         assert_eq!(shared.picks, [Pick::hero(AXE, "weapon", "9040"), Pick::world("trees", "autumn")]);
 
-        let raw = ".Trees=autumn\n";
-        let mut packed = miniz_oxide::deflate::compress_to_vec(raw.as_bytes(), 10);
-        packed.extend_from_slice(&crc32fast::hash(raw.as_bytes()).to_le_bytes());
-        let hand = format!("{PREFIX}{}", encode(&packed));
-        let parsed = read(&hand).unwrap();
+        let parsed = read(&packed(".Trees=autumn\n")).unwrap();
         assert_eq!(parsed.picks, [Pick::world("Trees", "autumn")]);
-    }
-
-    #[test]
-    fn hero_effect_pick_round_trips_through_share_codes() {
-        let hero_fx = Pick::hero(AXE, crate::apply::HERO_EFFECT_SLOT, "826");
-        assert_eq!(line(&hero_fx), "axe.hero_effect=826");
-        let styled_fx = Pick::hero(WILLOW, crate::apply::HERO_EFFECT_SLOT, "15").styled(1);
-        assert_eq!(line(&styled_fx), "dark_willow.hero_effect=15:1");
-        let picks = vec![hero_fx, styled_fx];
-        let encoded = code(Some("Frostbloom Axe"), &picks);
-        let shared = read(&encoded).unwrap();
-        assert_eq!(shared.name.as_deref(), Some("Frostbloom Axe"));
-        assert_eq!(shared.picks, picks);
     }
 
     #[test]
@@ -306,16 +301,11 @@ mod tests {
         assert_eq!(shared.picks, picks);
 
         assert_eq!(line(&Pick::world(crate::trails::SLOT, "hellfire")), ".trail=hellfire");
-        let pack = |raw: &str| {
-            let mut packed = miniz_oxide::deflate::compress_to_vec(raw.as_bytes(), 10);
-            packed.extend_from_slice(&crc32fast::hash(raw.as_bytes()).to_le_bytes());
-            format!("{PREFIX}{}", encode(&packed))
-        };
-        assert_eq!(read(&pack(".Trail=hellfire\n")).unwrap().picks, [Pick::world("Trail", "hellfire")]);
+        assert_eq!(read(&packed(".Trail=hellfire\n")).unwrap().picks, [Pick::world("Trail", "hellfire")]);
         assert_eq!(
-            read(&pack(".Trail=tb_footprints:13\n")).unwrap().picks,
+            read(&packed(".Trail=tb_footprints:13\n")).unwrap().picks,
             [Pick::world("Trail", "tb_footprints").styled(13)]
         );
-        assert_eq!(read(&pack("axe.trail=hellfire\n")), Err(NotACode::Newer));
+        assert_eq!(read(&packed("axe.trail=hellfire\n")), Err(NotACode::Newer));
     }
 }

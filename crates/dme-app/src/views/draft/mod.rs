@@ -15,16 +15,16 @@ use self::state::{
 use super::builds::with_spaces;
 use super::icons;
 use super::tiles;
-use super::widgets::{self, Asked, Fetched, LINE_HIGH, Line, RANKS_WIDE, ROLES_WIDE};
+use super::widgets::{self, Asked, Fetched, LINE_HIGH, Line, RANKS_WIDE, ROLES_WIDE, SOURCE_PAGE};
 use super::{dim, hero_name_of, title_bar};
 use crate::lang::{self, number, signed, words};
 use crate::pictures::Pictures;
 use crate::theme;
 use crate::worker::Failure;
 
-pub use super::widgets::SOURCE_PAGE;
-
 const BOX_LEAST: f32 = 136.0;
+const CHOICE_GAP: f32 = 8.0;
+const SHORT_ROW: f32 = 920.0;
 const MIN_INLINE_VERDICT: f32 = 124.0;
 const ROW: f32 = 58.0;
 const ROW_GAP: f32 = 5.0;
@@ -66,8 +66,7 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
     let choices = Choices { rank, role, style, mode, mine, all_heroes, now };
     let mut answer = Answer::default();
 
-    let no_modal_above = ui.ctx().top_layer_id().is_none_or(|top| top.order <= ui.layer_id().order) && !egui::Popup::is_any_open(ui.ctx());
-    if no_modal_above
+    if widgets::has_keys(ui)
         && draft.search.is_empty()
         && draft.can_undo()
         && ui.input_mut(|input| {
@@ -106,6 +105,7 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
     } else if do_undo {
         draft.undo();
     }
+    draft.leave_taken_place(mode);
 
     if numbers.is_none() {
         draft.clear_cache();
@@ -251,7 +251,7 @@ fn style_switch(ui: &mut Ui, style: Style) -> Option<Style> {
     });
     let hints = [tr!(StyleTeamHint), tr!(StyleLaneHint)];
     let on = Style::ALL.iter().position(|each| *each == style).unwrap_or(0);
-    widgets::halves(ui, "draft style", 30.0, words, hints, on).map(|index| Style::ALL[index])
+    widgets::halves(ui, "draft style", 30.0, words, Some(hints), on).map(|index| Style::ALL[index])
 }
 
 fn lanes_waiting(ui: &mut Ui, fetching: bool, failure: Option<&Failure>) -> Option<Asked> {
@@ -298,6 +298,22 @@ fn pack_choice_rows(groups: &[(ChoiceGroup, f32)], row_width: f32, gap: f32) -> 
     rows
 }
 
+fn choice_groups(row_w: f32, rank_label_w: f32, role_label_w: f32, mode_w: f32, first_pick_w: Option<f32>, verdict: bool) -> (Vec<(ChoiceGroup, f32)>, f32, f32) {
+    let short = row_w < SHORT_ROW;
+    let fp_reserve = first_pick_w.filter(|_| !short).map_or(0.0, |width| width + CHOICE_GAP);
+    let taken = rank_label_w + role_label_w + mode_w + 4.0 * CHOICE_GAP + 4.0 + fp_reserve + if !short && verdict { 140.0 } else { 0.0 };
+    let avail = (row_w - taken).max(0.0);
+    let rank_wide = (avail * 0.44).floor().clamp(BOX_LEAST, RANKS_WIDE);
+    let role_wide = (avail - rank_wide).floor().clamp(BOX_LEAST, ROLES_WIDE);
+    let mut groups = vec![
+        (ChoiceGroup::Rank, rank_label_w + CHOICE_GAP + rank_wide),
+        (ChoiceGroup::Role, role_label_w + CHOICE_GAP + role_wide),
+        (ChoiceGroup::Mode, mode_w),
+    ];
+    groups.extend(first_pick_w.map(|width| (ChoiceGroup::FirstPick, width)));
+    (groups, rank_wide, role_wide)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn choices(
     ui: &mut Ui,
@@ -309,7 +325,6 @@ fn choices(
     lane_verdicts: &[LaneVerdict],
     answer: &mut Answer,
 ) {
-    const GAP: f32 = 8.0;
     let (rank, role, mode) = (choices.rank, choices.role, choices.mode);
     let small_font = FontId::proportional(theme::SMALL);
     let layout_label = |ui: &Ui, words: &str| ui.painter().layout_no_wrap(words.to_string(), small_font.clone(), theme::text_dim());
@@ -320,66 +335,44 @@ fn choices(
         }
     };
     let row_w = ui.available_width().max(0.0);
-    let short = row_w < 920.0;
+    let short = row_w < SHORT_ROW;
     let mode_words = Mode::ALL.map(|each| match (each, short) {
         (Mode::CaptainsMode, true) => tr!(ModeCaptainsShort),
         (each, _) => words::mode(each),
     });
-    let mut rank_label = Some(layout_label(ui, tr!(MyRank)));
-    let mut role_label = Some(layout_label(ui, tr!(MyRole)));
+    let rank_label = layout_label(ui, tr!(MyRank));
+    let role_label = layout_label(ui, tr!(MyRole));
     let mut fp_label = (mode == Mode::CaptainsMode).then(|| layout_label(ui, tr!(FirstPickLabel)));
-    let rank_label_w = rank_label.as_ref().map_or(0.0, |galley| galley.size().x);
-    let role_label_w = role_label.as_ref().map_or(0.0, |galley| galley.size().x);
     let mode_w = widgets::halves_width(ui, mode_words);
     let fp_words = [tr!(FirstPickUs), tr!(FirstPickEnemy)];
-    let fp_group_w = fp_label.as_ref().map(|label| label.size().x + GAP + widgets::halves_width(ui, fp_words));
-    let fp_reserve = match fp_group_w {
-        Some(width) if !short => width + GAP,
-        _ => 0.0,
-    };
-    let taken = rank_label_w + role_label_w + mode_w + 4.0 * GAP + 4.0 + fp_reserve + if !short && chance.is_some() { 140.0 } else { 0.0 };
-    let avail = (row_w - taken).max(0.0);
-    let rank_wide = (avail * 0.44).floor().clamp(BOX_LEAST, RANKS_WIDE);
-    let role_wide = (avail - rank_wide).floor().clamp(BOX_LEAST, ROLES_WIDE);
-
-    let mut groups = vec![
-        (ChoiceGroup::Rank, rank_label_w + GAP + rank_wide),
-        (ChoiceGroup::Role, role_label_w + GAP + role_wide),
-        (ChoiceGroup::Mode, mode_w),
-    ];
-    if let Some(width) = fp_group_w {
-        groups.push((ChoiceGroup::FirstPick, width));
-    }
-    let rows = pack_choice_rows(&groups, row_w, GAP);
+    let fp_group_w = fp_label.as_ref().map(|label| label.size().x + CHOICE_GAP + widgets::halves_width(ui, fp_words));
+    let (groups, rank_wide, role_wide) = choice_groups(row_w, rank_label.size().x, role_label.size().x, mode_w, fp_group_w, chance.is_some());
+    let rows = pack_choice_rows(&groups, row_w, CHOICE_GAP);
     let last_row = rows.len().saturating_sub(1);
     let mut verdict_below = false;
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(GAP, 4.0);
+        ui.spacing_mut().item_spacing = vec2(CHOICE_GAP, 4.0);
         for (row_idx, row) in rows.iter().enumerate() {
             ui.horizontal(|ui| {
                 for &group in row {
                     match group {
                         ChoiceGroup::Rank => {
-                            if let Some(label) = rank_label.take() {
-                                paint_label(ui, label);
-                            }
-                            if let Some(other) = widgets::dropdown(ui, pictures, rank, rank_wide, RANKS_WIDE, None, true, Line::of_rank, Rank::ALL) {
+                            paint_label(ui, rank_label.clone());
+                            if let Some(other) = widgets::dropdown(ui, pictures, rank, rank_wide, RANKS_WIDE, None, Line::of_rank, Rank::ALL) {
                                 answer.rank = Some(other);
                             }
                         }
                         ChoiceGroup::Role => {
-                            if let Some(label) = role_label.take() {
-                                paint_label(ui, label);
-                            }
+                            paint_label(ui, role_label.clone());
                             let all_roles = std::iter::once(None).chain(Role::ALL.map(Some));
-                            if let Some(other) = widgets::dropdown(ui, pictures, role, role_wide, ROLES_WIDE, None, true, Line::of_any_role, all_roles) {
+                            if let Some(other) = widgets::dropdown(ui, pictures, role, role_wide, ROLES_WIDE, None, Line::of_any_role, all_roles) {
                                 answer.role = Some(other);
                             }
                         }
                         ChoiceGroup::Mode => {
                             let on = Mode::ALL.iter().position(|each| *each == mode).unwrap_or(0);
                             let mode_hints = [tr!(ModeAllPickHint), tr!(ModeCaptainsHint)];
-                            if let Some(index) = widgets::halves(ui, "draft mode", LINE_HIGH, mode_words, mode_hints, on) {
+                            if let Some(index) = widgets::halves(ui, "draft mode", LINE_HIGH, mode_words, Some(mode_hints), on) {
                                 answer.mode = Some(Mode::ALL[index]);
                             }
                         }
@@ -389,7 +382,7 @@ fn choices(
                             }
                             let fp_on = usize::from(!draft.we_pick_first);
                             let fp_hints = [tr!(FirstPickUsHint), tr!(FirstPickEnemyHint)];
-                            if let Some(index) = widgets::halves(ui, "cm first pick", LINE_HIGH, fp_words, fp_hints, fp_on) {
+                            if let Some(index) = widgets::halves(ui, "cm first pick", LINE_HIGH, fp_words, Some(fp_hints), fp_on) {
                                 draft.set_first_pick(index == 0);
                             }
                         }
@@ -500,7 +493,7 @@ fn seats(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, draft: &mut Dr
         .map(|step| Seat { enemy: draft.cm_enemy(step), place: step.slot });
     let team_has_free = draft.side(false).iter().any(Option::is_none);
     let enemy_has_free = draft.side(true).iter().any(Option::is_none);
-    let (mut clicked, mut asked, mut open_build, mut move_seat, mut remove_seat) = (None, None, None, None, None);
+    let (mut clicked, mut asked, mut open_build, mut move_seat) = (None, None, None, None);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
         for enemy in [false, true] {
@@ -541,8 +534,6 @@ fn seats(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, draft: &mut Dr
                                 open_build = Some((id.to_string(), seat_role, enemy));
                             } else if did.move_team {
                                 move_seat = Some(seat);
-                            } else if did.remove {
-                                remove_seat = Some(seat);
                             } else if did.clicked {
                                 clicked = Some(seat);
                             }
@@ -562,14 +553,6 @@ fn seats(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, draft: &mut Dr
         answer.to_build = Some(build);
     } else if let Some(seat) = move_seat {
         draft.move_to_other_team(seat, mode);
-    } else if let Some(seat) = remove_seat {
-        match mode {
-            Mode::AllPick => {
-                draft.empty(seat);
-                draft.focus_seat(seat);
-            }
-            Mode::CaptainsMode => draft.cm_clear(draft.cm_step_for_seat(seat)),
-        }
     } else if let Some(seat) = clicked {
         match mode {
             Mode::AllPick => {
@@ -693,7 +676,6 @@ struct Did {
     role: Option<Role>,
     open_build: bool,
     move_team: bool,
-    remove: bool,
 }
 
 fn seat_button(ui: &mut Ui, pictures: &mut Pictures, look: &SeatLook, hero: Option<&Hero>, id: Option<&str>) -> Did {
@@ -745,7 +727,7 @@ fn seat_button(ui: &mut Ui, pictures: &mut Pictures, look: &SeatLook, hero: Opti
         }
     }
 
-    let chosen = widgets::popup_menu_on(&badge, pictures, look.role, ROLES_WIDE, true, Line::of_role, Role::ALL);
+    let chosen = widgets::popup_menu_on(&badge, pictures, look.role, ROLES_WIDE, Line::of_role, Role::ALL);
     let whose = if look.yours { tr!(YourPlace) } else { "" };
     badge.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{}{whose}", tr!(RoleBadgeHint, role = words::role(look.role))));
 
@@ -780,10 +762,10 @@ fn seat_button(ui: &mut Ui, pictures: &mut Pictures, look: &SeatLook, hero: Opti
     };
     let clicked = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked();
     let open_build = open_build_badge || open_build_menu;
-    Did { clicked: clicked && !open_build && !move_team && !remove, role: chosen, open_build, move_team, remove }
+    Did { clicked: (clicked || remove) && !open_build && !move_team, role: chosen, open_build, move_team }
 }
 
-fn delta_color(delta: f32) -> Color32 {
+pub(super) fn delta_color(delta: f32) -> Color32 {
     if delta >= WORTH_NAMING {
         theme::good()
     } else if delta <= -WORTH_NAMING {
@@ -911,28 +893,39 @@ fn fitting(
             (draft.role(seat), seat.enemy)
         }
     };
+    let note = match (fitting.is_empty(), free, cm_step) {
+        (true, _, _) => tr!(NoFreeHero),
+        (false, false, _) => tr!(TeamsFull),
+        (false, true, Some(step)) if step.action == Action::Ban && draft.cm_enemy(step) => tr!(GoesToEnemyBan),
+        (false, true, Some(step)) if step.action == Action::Ban => tr!(GoesToYourBan),
+        (false, true, Some(step)) if draft.cm_enemy(step) => tr!(GoesToEnemy),
+        (false, true, Some(_)) => tr!(GoesToTeam),
+        (false, true, None) if draft.seat.enemy => tr!(GoesToEnemy),
+        (false, true, None) => tr!(GoesToTeam),
+    };
+    let ban = fitting.first().filter(|_| mode == Mode::AllPick).map(|first| (first, tr!(BanHero, hero = first.name)));
+    let wide = |text: &str, font: FontId| ui.painter().layout_no_wrap(text.to_string(), font, theme::text()).size().x;
+    let spacing = ui.spacing();
+    let mut line = wide(tr!(HeroesThatFit), theme::heavy(16.0)) + spacing.item_spacing.x + wide(note, egui::TextStyle::Small.resolve(ui.style()));
+    if let Some((_, words)) = &ban {
+        line += spacing.item_spacing.x + wide(words, egui::TextStyle::Button.resolve(ui.style())) + 2.0 * spacing.button_padding.x;
+    }
+    let beside = line <= ui.available_width();
     ui.horizontal(|ui| {
         ui.label(theme::title(tr!(HeroesThatFit), 16.0));
-        let note = match (fitting.is_empty(), free, cm_step) {
-            (true, _, _) => tr!(NoFreeHero),
-            (false, false, _) => tr!(TeamsFull),
-            (false, true, Some(step)) if step.action == Action::Ban && draft.cm_enemy(step) => tr!(GoesToEnemyBan),
-            (false, true, Some(step)) if step.action == Action::Ban => tr!(GoesToYourBan),
-            (false, true, Some(step)) if draft.cm_enemy(step) => tr!(GoesToEnemy),
-            (false, true, Some(_)) => tr!(GoesToTeam),
-            (false, true, None) if draft.seat.enemy => tr!(GoesToEnemy),
-            (false, true, None) => tr!(GoesToTeam),
-        };
-        ui.label(dim(note).small());
-        if mode == Mode::AllPick
-            && let Some(first) = fitting.first()
-        {
-            let ban = ui.add(egui::Button::new(tr!(BanHero, hero = first.name)).small());
+        if beside {
+            ui.label(dim(note).small());
+        }
+        if let Some((first, words)) = ban {
+            let ban = ui.add(egui::Button::new(words).small());
             if ban.on_hover_text(tr!(BanHeroHint, hero = first.name)).clicked() {
                 banned = Some(first.id.clone());
             }
         }
     });
+    if !beside {
+        ui.label(dim(note).small());
+    }
     if let Some(hero) = banned {
         draft.ban(&hero);
         return;
@@ -949,33 +942,13 @@ fn fitting(
             cached.pick_rows.iter().find(|r| r.suggestion.hero == hero_id).map(|r| r.number_text.as_str())
         }
     };
-    let mut chosen = widgets::enter_pressed(ui).then(|| fitting.first().map(|hero| hero.id.clone())).flatten();
-    egui::ScrollArea::vertical().id_salt("fitting").auto_shrink(false).show(ui, |ui| {
-        tiles::flow(ui, fitting.len(), widgets::LOOK, |ui, index, look| {
-            let hero = fitting[index];
-            let tile = tiles::Tile {
-                picture: hero.picture.as_deref(),
-                name: &hero.name,
-                note: None,
-                badge: score_for(&hero.id),
-                band: None,
-                picked: false,
-                faint: false,
-                warning: None,
-                detail: None,
-                mark: None,
-            };
-            let response = tiles::tile(ui, pictures, look, &tile);
-            response.context_menu(|ui| {
-                if ui.button(tr!(OpenBuildShort)).clicked() {
-                    open_build = Some((hero.id.clone(), build_role, build_enemy));
-                }
-                if mode == Mode::AllPick && ui.button(tr!(Ban)).clicked() {
-                    banned = Some(hero.id.clone());
-                }
-            });
-            if response.clicked() {
-                chosen = Some(hero.id.clone());
+    let chosen = widgets::hero_search_tiles(ui, "fitting", pictures, &fitting, score_for, |response, hero| {
+        response.context_menu(|ui| {
+            if ui.button(tr!(OpenBuildShort)).clicked() {
+                open_build = Some((hero.id.clone(), build_role, build_enemy));
+            }
+            if mode == Mode::AllPick && ui.button(tr!(Ban)).clicked() {
+                banned = Some(hero.id.clone());
             }
         });
     });
@@ -1051,26 +1024,22 @@ fn suggestions(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, draft: &
     let title_w = ui.painter().layout_no_wrap(title.clone(), theme::heavy(16.0), theme::text()).size().x;
     let switch_w = if show_whose { widgets::halves_width(ui, whose_words) } else { 0.0 };
 
+    let mut switch = |ui: &mut Ui| {
+        let hints = [tr!(OnlyMine), tr!(EveryInRole)];
+        if let Some(index) = widgets::halves(ui, "draft whose", 26.0, whose_words, Some(hints), usize::from(whose != Whose::Mine)) {
+            answer.all_heroes = Some(index == 1);
+        }
+    };
     if show_whose && title_w + 14.0 + switch_w <= avail {
         ui.horizontal(|ui| {
             ui.label(theme::title(&title, 16.0));
             ui.add_space(6.0);
-            let hints = [tr!(OnlyMine), tr!(EveryInRole)];
-            let on = usize::from(whose != Whose::Mine);
-            if let Some(index) = widgets::halves(ui, "draft whose", 26.0, whose_words, hints, on) {
-                answer.all_heroes = Some(index == 1);
-            }
+            switch(ui);
         });
     } else {
         ui.add(egui::Label::new(theme::title(&title, 16.0)).wrap());
         if show_whose {
-            ui.horizontal(|ui| {
-                let hints = [tr!(OnlyMine), tr!(EveryInRole)];
-                let on = usize::from(whose != Whose::Mine);
-                if let Some(index) = widgets::halves(ui, "draft whose", 26.0, whose_words, hints, on) {
-                    answer.all_heroes = Some(index == 1);
-                }
-            });
+            ui.horizontal(|ui| switch(ui));
         }
     }
 
@@ -1224,26 +1193,14 @@ fn hero_row(ui: &mut Ui, pictures: &mut Pictures, input: RowInput<'_>, widest: f
     const PORTRAIT: egui::Vec2 = vec2(78.0, 44.0);
     let (rect, response) = ui.allocate_exact_size(vec2((ui.available_width() - 14.0).max(0.0), ROW), Sense::click());
 
-    let (hero_name, hero_picture, number_text, summary_text, number_color, trend, show_cross, suggest, show_build, show_pool_star) = match input {
+    let (suggestion, hero_name, hero_picture, number_text, summary_text, number_color, trend, show_cross, suggest, show_build, show_pool_star) = match input {
         RowInput::Pick { row, popular, show_cross, suggest, show_pool_star, .. } => {
-            let color = if popular {
-                theme::accent_text()
-            } else {
-                match row.suggestion.points {
-                    points if points >= WORTH_NAMING => theme::good(),
-                    points if points <= -WORTH_NAMING => theme::bad(),
-                    _ => theme::text_dim(),
-                }
-            };
-            (&row.hero_name, row.hero_picture.as_deref(), &row.number_text, &row.short_summary, color, row.trend, show_cross, suggest, true, show_pool_star)
+            let color = if popular { theme::accent_text() } else { delta_color(row.suggestion.points) };
+            (&row.suggestion, &row.hero_name, row.hero_picture.as_deref(), &row.number_text, &row.short_summary, color, row.trend, show_cross, suggest, true, show_pool_star)
         }
         RowInput::Ban { row, .. } => {
-            let color = match row.suggestion.points {
-                points if points >= WORTH_NAMING => theme::bad(),
-                points if points <= -WORTH_NAMING => theme::good(),
-                _ => theme::text_dim(),
-            };
-            (&row.hero_name, row.hero_picture.as_deref(), &row.number_text, &row.summary, color, None, false, false, false, false)
+            let color = delta_color(-row.suggestion.points);
+            (&row.suggestion, &row.hero_name, row.hero_picture.as_deref(), &row.number_text, &row.summary, color, None, false, false, false, false)
         }
     };
 
@@ -1268,11 +1225,7 @@ fn hero_row(ui: &mut Ui, pictures: &mut Pictures, input: RowInput<'_>, widest: f
     });
 
     let portrait = Rect::from_min_size(pos2(rect.left() + 7.0, rect.center().y - PORTRAIT.y / 2.0), PORTRAIT);
-    let words_end_est = build_btn
-        .as_ref()
-        .map(|(a, _)| a.left())
-        .or_else(|| tell.as_ref().map(|(a, _)| a.left()))
-        .unwrap_or(number_slot);
+    let words_end_est = build_btn.as_ref().map_or(number_slot, |(area, _)| area.left());
     let left = portrait.right() + 12.0;
     let room = (words_end_est - 14.0 - left).max(40.0);
     let name_room = if show_pool_star && room > 60.0 { room - 18.0 } else { room };
@@ -1309,7 +1262,6 @@ fn hero_row(ui: &mut Ui, pictures: &mut Pictures, input: RowInput<'_>, widest: f
 
         let mut words_end = number_left;
         if let Some((area, _)) = &tell {
-            words_end = area.left();
             let fill = if tell_hovered { theme::accent().gamma_multiply(if theme::is_day() { 0.18 } else { 0.26 }) } else { theme::text().gamma_multiply(0.06) };
             let edge = if tell_hovered { theme::accent() } else { theme::line() };
             painter.rect_filled(*area, CornerRadius::same(7), fill);
@@ -1376,19 +1328,15 @@ fn hero_row(ui: &mut Ui, pictures: &mut Pictures, input: RowInput<'_>, widest: f
     let response = response.on_hover_ui(|ui| {
         ui.set_max_width(420.0);
         ui.label(theme::title(hero_name, 16.0));
+        let wr_line = tr!(WrAndMatches, wr = number(f64::from(suggestion.win_rate), 1), matches = with_spaces(suggestion.matches));
+        ui.label(widgets::painted(&wr_line, FontId::proportional(theme::SMALL + 0.5), theme::text_dim(), 420.0));
         match input {
             RowInput::Pick { row, role, style, popular, .. } => {
-                let wr_line = tr!(
-                    WrAndMatches,
-                    wr = number(f64::from(row.suggestion.win_rate), 1),
-                    matches = with_spaces(row.suggestion.matches)
-                );
-                ui.label(widgets::painted(&wr_line, FontId::proportional(theme::SMALL + 0.5), theme::text_dim(), 420.0));
                 if popular {
                     let full = pick_summary(&row.suggestion, role, style, true, catalog, usize::MAX);
                     ui.label(widgets::painted_skipping_pct(&full, FontId::proportional(theme::BODY), theme::text(), 420.0, 1));
                 } else {
-                    paint_structured_reasons(ui, tr!(TipVsEnemies), tr!(TipWithAllies), &row.suggestion.reasons, catalog);
+                    paint_structured_reasons(ui, tr!(TipVsEnemies), tr!(TipWithAllies), &row.suggestion.reasons, catalog, 420.0);
                 }
                 if let Some(trend) = row.trend {
                     ui.add_space(2.0);
@@ -1399,19 +1347,13 @@ fn hero_row(ui: &mut Ui, pictures: &mut Pictures, input: RowInput<'_>, widest: f
                 ui.label(dim(tr!(ClickToPut)).small());
             }
             RowInput::Ban { row, enemy_ban } => {
-                let wr_line = tr!(
-                    WrAndMatches,
-                    wr = number(f64::from(row.suggestion.win_rate), 1),
-                    matches = with_spaces(row.suggestion.matches)
-                );
-                ui.label(widgets::painted(&wr_line, FontId::proportional(theme::SMALL + 0.5), theme::text_dim(), 420.0));
                 if !row.suggestion.reasons.is_empty() {
                     let (against_head, with_head) = if enemy_ban {
                         (tr!(TipVsEnemies), tr!(TipWithAllies))
                     } else {
                         (tr!(TipCountersTeam), tr!(TipSynergizesEnemy))
                     };
-                    paint_structured_reasons(ui, against_head, with_head, &row.suggestion.reasons, catalog);
+                    paint_structured_reasons(ui, against_head, with_head, &row.suggestion.reasons, catalog, 420.0);
                 } else if row.has_role_rule {
                     ui.label(widgets::painted(&row.summary, FontId::proportional(theme::BODY), theme::text(), 420.0));
                 }
@@ -1423,24 +1365,20 @@ fn hero_row(ui: &mut Ui, pictures: &mut Pictures, input: RowInput<'_>, widest: f
     (response.on_hover_cursor(CursorIcon::PointingHand).clicked() || star_clicked).then_some(Clicked::Row)
 }
 
-fn paint_structured_reasons(ui: &mut Ui, against_heading: &str, with_heading: &str, reasons: &[dme_core::draft::Reason], catalog: &Catalog) {
-    let format_group = |beside: bool| -> Option<String> {
+pub(super) fn paint_structured_reasons(ui: &mut Ui, against_heading: &str, with_heading: &str, reasons: &[dme_core::draft::Reason], catalog: &Catalog, wide: f32) {
+    for (heading, beside) in [(against_heading, false), (with_heading, true)] {
         let items: Vec<String> = reasons
             .iter()
             .filter(|r| r.beside == beside)
             .map(|r| tr!(HeroPoints, hero = hero_name_of(catalog, &r.hero), points = signed(r.points)))
             .collect();
-        (!items.is_empty()).then(|| items.join(", "))
-    };
-    if let Some(against) = format_group(false) {
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(against_heading).color(theme::text_dim()).strong().small());
-        ui.label(widgets::painted(&against, FontId::proportional(theme::BODY), theme::text(), 420.0));
-    }
-    if let Some(with) = format_group(true) {
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(with_heading).color(theme::text_dim()).strong().small());
-        ui.label(widgets::painted(&with, FontId::proportional(theme::BODY), theme::text(), 420.0));
+        if !items.is_empty() {
+            if ui.min_rect().height() > 0.0 {
+                ui.add_space(2.0);
+            }
+            ui.label(egui::RichText::new(heading).color(theme::text_dim()).strong().small());
+            ui.label(widgets::painted(&items.join(", "), FontId::proportional(theme::BODY), theme::text(), wide));
+        }
     }
 }
 
@@ -1470,7 +1408,8 @@ fn speech_bubble(painter: &egui::Painter, center: egui::Pos2, ink: Color32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::tests::page_frame;
     use super::*;
 
     #[test]
@@ -1529,62 +1468,65 @@ mod tests {
                     let mut answer = Answer::default();
                     let chosen = Choices { rank: Rank::Legend, role: Some(Role::SoftSupport), style: Style::Team, mode, mine: &[], all_heroes: false, now: 0 };
                     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, 560.0));
-                    let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-                    let mut overflow = 0.0_f32;
-                    let mut out = ctx.run_ui(input, |ui| {
-                        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                            let right_limit = ui.max_rect().right();
-                            choices(ui, &catalog, &mut pictures, &mut draft, &chosen, chance, &[], &mut answer);
-                            overflow = ui.min_rect().right() - right_limit;
-                        });
+                    let overflow = page_frame(&ctx, screen, Vec::new(), |ui| {
+                        choices(ui, &catalog, &mut pictures, &mut draft, &chosen, chance, &[], &mut answer);
                     });
-                    out.textures_delta.clear();
                     assert!(overflow <= 0.5, "choices blew out panel at width={panel_w}, mode={mode:?}, chance={chance:?}: overflow={overflow}px");
                 }
             }
         }
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1172.0, 560.0));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                const GAP: f32 = 8.0;
-                let small = FontId::proportional(theme::SMALL);
-                for language in lang::LANGUAGES {
-                    let text = |key| lang::text_in(language, key);
-                    let rank_label_w = ui.painter().layout_no_wrap(text(lang::T::MyRank).to_string(), small.clone(), theme::text_dim()).size().x;
-                    let role_label_w = ui.painter().layout_no_wrap(text(lang::T::MyRole).to_string(), small.clone(), theme::text_dim()).size().x;
-                    let fp_label_w = ui.painter().layout_no_wrap(text(lang::T::FirstPickLabel).to_string(), small.clone(), theme::text_dim()).size().x;
-                    let fp_group_w = fp_label_w + GAP + widgets::halves_width(ui, [text(lang::T::FirstPickUs), text(lang::T::FirstPickEnemy)]);
-                    for (row_w, expect_rows) in [(652.0_f32, 2_usize), (660.0, 2), (1172.0, 1)] {
-                        let short = row_w < 920.0;
-                        let mode_words = [text(lang::T::ModeAllPick), if short { text(lang::T::ModeCaptainsShort) } else { text(lang::T::ModeCaptains) }];
-                        let mode_w = widgets::halves_width(ui, mode_words);
-                        let fp_reserve = if short { 0.0 } else { fp_group_w + GAP };
-                        let taken = rank_label_w + role_label_w + mode_w + 4.0 * GAP + 4.0 + fp_reserve;
-                        let avail = (row_w - taken).max(0.0);
-                        let rank_wide = (avail * 0.44).floor().clamp(BOX_LEAST, RANKS_WIDE);
-                        let role_wide = (avail - rank_wide).floor().clamp(BOX_LEAST, ROLES_WIDE);
-                        let groups = [
-                            (ChoiceGroup::Rank, rank_label_w + GAP + rank_wide),
-                            (ChoiceGroup::Role, role_label_w + GAP + role_wide),
-                            (ChoiceGroup::Mode, mode_w),
-                            (ChoiceGroup::FirstPick, fp_group_w),
-                        ];
-                        let rows = pack_choice_rows(&groups, row_w, GAP);
-                        assert_eq!(rows.len(), expect_rows, "lang={} row_w={row_w}: rows={rows:?}", language.code);
-                        for row in &rows {
-                            let row_sum: f32 = row.iter().map(|g| groups.iter().find(|(k, _)| k == g).unwrap().1).sum::<f32>() + GAP * row.len().saturating_sub(1) as f32;
-                            assert!(row_sum <= row_w, "lang={} row_w={row_w}: row {row:?} sum {row_sum} exceeded row_w", language.code);
-                        }
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let small = FontId::proportional(theme::SMALL);
+            for language in lang::LANGUAGES {
+                let text = |key| lang::text_in(language, key);
+                let rank_label_w = ui.painter().layout_no_wrap(text(lang::T::MyRank).to_string(), small.clone(), theme::text_dim()).size().x;
+                let role_label_w = ui.painter().layout_no_wrap(text(lang::T::MyRole).to_string(), small.clone(), theme::text_dim()).size().x;
+                let fp_label_w = ui.painter().layout_no_wrap(text(lang::T::FirstPickLabel).to_string(), small.clone(), theme::text_dim()).size().x;
+                let fp_group_w = fp_label_w + CHOICE_GAP + widgets::halves_width(ui, [text(lang::T::FirstPickUs), text(lang::T::FirstPickEnemy)]);
+                for (row_w, expect_rows) in [(652.0_f32, 2_usize), (660.0, 2), (1172.0, 1)] {
+                    let short = row_w < SHORT_ROW;
+                    let mode_words = [text(lang::T::ModeAllPick), if short { text(lang::T::ModeCaptainsShort) } else { text(lang::T::ModeCaptains) }];
+                    let mode_w = widgets::halves_width(ui, mode_words);
+                    let (groups, ..) = choice_groups(row_w, rank_label_w, role_label_w, mode_w, Some(fp_group_w), false);
+                    let rows = pack_choice_rows(&groups, row_w, CHOICE_GAP);
+                    assert_eq!(rows.len(), expect_rows, "lang={} row_w={row_w}: rows={rows:?}", language.code);
+                    for row in &rows {
+                        let row_sum: f32 = row.iter().map(|g| groups.iter().find(|(k, _)| k == g).unwrap().1).sum::<f32>() + CHOICE_GAP * row.len().saturating_sub(1) as f32;
+                        assert!(row_sum <= row_w, "lang={} row_w={row_w}: row {row:?} sum {row_sum} exceeded row_w", language.code);
                     }
                 }
-            });
+            }
         });
-        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_line_above_the_heroes_that_fit_never_widens_the_page() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        theme::apply(&ctx, theme::Theme::Night);
+        let (catalog, _) = catalog_and_numbers(&["axe", "keeper of the light"], 0, |_, _| 0, |_, _| 0);
+        let mut pictures = Pictures::new(&ctx);
+        for wide in (440..=1200).step_by(5) {
+            for (mode, search) in [(Mode::AllPick, "axe"), (Mode::AllPick, "keeper"), (Mode::AllPick, "nobody"), (Mode::CaptainsMode, "keeper")] {
+                let mut draft = Draft::default();
+                draft.search = search.to_string();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(wide as f32, 560.0));
+                let overflow = page_frame(&ctx, screen, Vec::new(), |ui| {
+                    fitting(ui, &catalog, &mut pictures, &mut draft, mode, None, None, &mut Answer::default());
+                });
+                assert!(overflow <= 0.5, "{search} in {mode:?} at width={wide}: overflow={overflow}px");
+            }
+        }
     }
 
     fn test_catalog_and_numbers() -> (Catalog, Numbers) {
         let hero_ids = ["axe", "lina", "sven", "cm", "lion", "pa", "mars", "zeus", "ogre", "jakiro", "pudge", "viper"];
+        catalog_and_numbers(&hero_ids, 1_000_000, |i, j| if (i + j) % 2 == 0 { 18 } else { -12 }, |i, j| if (i + j) % 3 == 0 { 10 } else { -5 })
+    }
+
+    pub(in crate::views) fn catalog_and_numbers(hero_ids: &[&str], made: u64, against_of: impl Fn(usize, usize) -> i16, with_of: impl Fn(usize, usize) -> i16) -> (Catalog, Numbers) {
         let heroes: Vec<Hero> = hero_ids
             .iter()
             .map(|id| Hero {
@@ -1609,8 +1551,8 @@ mod tests {
         for i in 0..n {
             for j in 0..n {
                 if i != j {
-                    against[i][j] = if (i + j) % 2 == 0 { 18 } else { -12 };
-                    with[i][j] = if (i + j) % 3 == 0 { 10 } else { -5 };
+                    against[i][j] = against_of(i, j);
+                    with[i][j] = with_of(i, j);
                 }
             }
         }
@@ -1625,7 +1567,7 @@ mod tests {
         });
         let file = serde_json::json!({
             "format": 1,
-            "made": 1_000_000,
+            "made": made,
             "source": "STRATZ",
             "patch": "7.42a",
             "weeks": 4,
@@ -1638,22 +1580,131 @@ mod tests {
         (catalog, numbers)
     }
 
+    const ENEMY: fn(usize) -> Seat = |place| Seat { enemy: true, place };
+    const TEAM: fn(usize) -> Seat = |place| Seat { enemy: false, place };
+
+    fn pressed(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn view<'a>(of: &'a (Catalog, Numbers), pictures: &'a mut Pictures, draft: &'a mut Draft, rank: Rank, role: Role, mode: Mode, mine: &'a [String], all_heroes: bool) -> View<'a> {
+        View {
+            catalog: &of.0,
+            pictures,
+            draft,
+            numbers: Some(&of.1),
+            fetching: false,
+            failure: None,
+            rank,
+            role: Some(role),
+            style: Style::Team,
+            mode,
+            mine,
+            all_heroes,
+            now: 1_000_060,
+        }
+    }
+
+    fn frame(ctx: &egui::Context, of: &(Catalog, Numbers), draft: &mut Draft, mode: Mode, sheet: bool, events: Vec<egui::Event>) -> Vec<egui::Event> {
+        let mut pictures = Pictures::new(ctx);
+        let mut reached = Vec::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1172.0, 820.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show(ui, view(of, &mut pictures, draft, Rank::Archon, Role::Mid, mode, &[], false));
+            });
+            if sheet {
+                egui::Modal::new(egui::Id::unique("a sheet")).show(ui.ctx(), |ui| reached = ui.input(|input| input.events.clone()));
+            }
+        });
+        out.textures_delta.clear();
+        reached
+    }
+
+    #[test]
+    fn enter_and_ctrl_z_typed_for_a_sheet_leave_the_draft_behind_it_alone() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let of = test_catalog_and_numbers();
+        let (enter, undo) = (pressed(egui::Key::Enter, egui::Modifiers::NONE), pressed(egui::Key::Z, egui::Modifiers::COMMAND));
+        for mode in Mode::ALL {
+            let mut draft = Draft::default();
+            draft.seat_hero("axe");
+            frame(&ctx, &of, &mut draft, mode, true, Vec::new());
+            let reached = frame(&ctx, &of, &mut draft, mode, true, vec![undo.clone()]);
+            assert_eq!(draft.picked(), ["axe"], "{mode:?}");
+            assert_eq!(reached.len(), 1, "the sheet's own text box still gets Ctrl+Z");
+            draft.search = "lina".to_string();
+            frame(&ctx, &of, &mut draft, mode, true, vec![enter.clone()]);
+            assert_eq!((draft.search.as_str(), draft.picked()), ("lina", vec!["axe"]), "{mode:?}");
+            assert!(draft.banned.is_empty() && [false, true].iter().all(|&enemy| draft.cm_bans_side(enemy).iter().all(Option::is_none)), "{mode:?}");
+
+            frame(&ctx, &of, &mut draft, mode, false, Vec::new());
+            frame(&ctx, &of, &mut draft, mode, false, vec![enter.clone()]);
+            assert!(draft.search.is_empty() && (draft.is_picked("lina") || draft.is_banned_in(mode, "lina")), "{mode:?}");
+            frame(&ctx, &of, &mut draft, mode, false, vec![undo.clone()]);
+            assert!(!draft.is_picked("lina") && !draft.is_banned_in(mode, "lina"), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_mode_or_an_undo_never_leaves_a_taken_place_to_be_filled() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let of = test_catalog_and_numbers();
+        let ids: Vec<String> = of.0.heroes.iter().map(|hero| hero.id.clone()).collect();
+        let (enter, undo) = (pressed(egui::Key::Enter, egui::Modifiers::NONE), pressed(egui::Key::Z, egui::Modifiers::COMMAND));
+
+        let mut draft = Draft::default();
+        for (step, id) in ids.iter().take(10).enumerate() {
+            draft.cm_put(step, id);
+        }
+        assert_eq!((draft.seat, draft.at(ENEMY(0))), (ENEMY(0), Some("ogre")), "All Pick's own place was taken meanwhile");
+        draft.search = "viper".to_string();
+        frame(&ctx, &of, &mut draft, Mode::AllPick, false, vec![enter.clone()]);
+        assert_eq!((draft.at(ENEMY(0)), draft.at(ENEMY(1))), (Some("ogre"), Some("viper")), "the hero typed for goes to a free place");
+        frame(&ctx, &of, &mut draft, Mode::AllPick, false, vec![undo.clone()]);
+        assert_eq!((draft.at(ENEMY(1)), draft.seat), (None, ENEMY(1)));
+        frame(&ctx, &of, &mut draft, Mode::AllPick, false, vec![undo]);
+        assert_eq!((draft.at(ENEMY(0)), draft.seat), (Some("ogre"), ENEMY(1)));
+        assert!(!draft.is_banned_in(Mode::CaptainsMode, "jakiro"), "the ban after the picks was undone");
+
+        let mut draft = Draft::default();
+        for (step, id) in ids.iter().take(7).enumerate() {
+            draft.cm_put(step, id);
+        }
+        assert_eq!((draft.cm_step, draft.cm_step_for_seat(TEAM(0))), (7, 7));
+        draft.focus_seat(TEAM(0));
+        draft.seat_hero("zeus");
+        draft.search = "viper".to_string();
+        frame(&ctx, &of, &mut draft, Mode::CaptainsMode, false, vec![enter]);
+        assert_eq!((draft.at(TEAM(0)), draft.at(ENEMY(0)), draft.cm_step), (Some("zeus"), Some("viper"), 9));
+
+        frame(&ctx, &of, &mut draft, Mode::AllPick, false, Vec::new());
+        let free = TEAM(4);
+        draft.focus_seat(free);
+        frame(&ctx, &of, &mut draft, Mode::AllPick, false, Vec::new());
+        assert_eq!(draft.seat, free);
+        let mut whole = Draft::default();
+        for id in &ids[..10] {
+            whole.seat_hero(id);
+        }
+        frame(&ctx, &of, &mut whole, Mode::AllPick, false, Vec::new());
+        let choices = Choices { rank: Rank::Archon, role: Some(Role::Mid), style: Style::Team, mode: Mode::AllPick, mine: &[], all_heroes: false, now: 1_000_060 };
+        let list = whole.cached(&of.0, &of.1, &choices);
+        frame(&ctx, &of, &mut whole, Mode::AllPick, false, Vec::new());
+        assert!(Arc::ptr_eq(&list, &whole.cached(&of.0, &of.1, &choices)), "the list is not made anew every frame");
+        assert_eq!(whole.picked().len(), 10);
+    }
+
     #[test]
     fn draft_view_renders_cleanly_at_narrow_and_wide_windows_with_seats_suggestions_and_ctrl_z() {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx, false);
         theme::apply(&ctx, theme::Theme::Night);
-        let (catalog, numbers) = test_catalog_and_numbers();
+        let of = test_catalog_and_numbers();
         let pool = vec!["axe".to_string(), "lina".to_string(), "pudge".to_string()];
-
-        for panel_w in [500.0_f32, 652.0, 1172.0] {
-            let (wide, _) = team_pick_width(panel_w);
-            let narrow = wide < 70.0;
-            let side = if narrow { 15.0 } else { 22.0 };
-            let role_right = 4.0 + side;
-            let build_left = wide - side - 4.0;
-            assert!(build_left > role_right, "seat badges overlap at panel_w={panel_w}: wide={wide}, role_right={role_right}, build_left={build_left}");
-        }
 
         for (panel_w, panel_h) in [(652.0_f32, 560.0_f32), (1172.0, 820.0)] {
             for mode in Mode::ALL {
@@ -1663,61 +1714,15 @@ mod tests {
                 draft.seat_hero("lion");
                 draft.seat_hero("sven");
                 let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, panel_h));
-                let mut overflow = 0.0_f32;
-                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                        let right_limit = ui.max_rect().right();
-                        let _ = show(
-                            ui,
-                            View {
-                                catalog: &catalog,
-                                pictures: &mut pictures,
-                                draft: &mut draft,
-                                numbers: Some(&numbers),
-                                fetching: false,
-                                failure: None,
-                                rank: Rank::Immortal,
-                                role: Some(Role::Carry),
-                                style: Style::Team,
-                                mode,
-                                mine: &pool,
-                                all_heroes: true,
-                                now: 1_000_060,
-                            },
-                        );
-                        overflow = ui.min_rect().right() - right_limit;
-                    });
+                let overflow = page_frame(&ctx, screen, Vec::new(), |ui| {
+                    let _ = show(ui, view(&of, &mut pictures, &mut draft, Rank::Immortal, Role::Carry, mode, &pool, true));
                 });
-                out.textures_delta.clear();
                 assert!(overflow <= 0.5, "Draft page overflowed at {panel_w}x{panel_h}, mode={mode:?}: {overflow}px");
 
                 draft.search = "he".to_string();
-                let mut search_overflow = 0.0_f32;
-                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                        let right_limit = ui.max_rect().right();
-                        let _ = show(
-                            ui,
-                            View {
-                                catalog: &catalog,
-                                pictures: &mut pictures,
-                                draft: &mut draft,
-                                numbers: Some(&numbers),
-                                fetching: false,
-                                failure: None,
-                                rank: Rank::Immortal,
-                                role: Some(Role::Carry),
-                                style: Style::Team,
-                                mode,
-                                mine: &pool,
-                                all_heroes: true,
-                                now: 1_000_060,
-                            },
-                        );
-                        search_overflow = ui.min_rect().right() - right_limit;
-                    });
+                let search_overflow = page_frame(&ctx, screen, Vec::new(), |ui| {
+                    let _ = show(ui, view(&of, &mut pictures, &mut draft, Rank::Immortal, Role::Carry, mode, &pool, true));
                 });
-                out.textures_delta.clear();
                 assert!(search_overflow <= 0.5, "Draft search overflowed at {panel_w}x{panel_h}, mode={mode:?}: {search_overflow}px");
             }
 
@@ -1727,34 +1732,11 @@ mod tests {
                 full.seat_hero(id);
             }
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, panel_h));
-            let mut overflow = 0.0_f32;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    let right_limit = ui.max_rect().right();
-                    let _ = show(
-                        ui,
-                        View {
-                            catalog: &catalog,
-                            pictures: &mut pictures,
-                            draft: &mut full,
-                            numbers: Some(&numbers),
-                            fetching: false,
-                            failure: None,
-                            rank: Rank::Immortal,
-                            role: Some(Role::Carry),
-                            style: Style::Team,
-                            mode: Mode::AllPick,
-                            mine: &pool,
-                            all_heroes: false,
-                            now: 1_000_060,
-                        },
-                    );
-                    overflow = ui.min_rect().right() - right_limit;
-                });
+            let overflow = page_frame(&ctx, screen, Vec::new(), |ui| {
+                let _ = show(ui, view(&of, &mut pictures, &mut full, Rank::Immortal, Role::Carry, Mode::AllPick, &pool, false));
             });
-            out.textures_delta.clear();
             assert!(overflow <= 0.5, "Full 5v5 Draft overflowed at {panel_w}x{panel_h}: {overflow}px");
-            let cached = full.cached(&catalog, &numbers, &Choices { rank: Rank::Immortal, role: Some(Role::Carry), style: Style::Team, mode: Mode::AllPick, mine: &pool, all_heroes: false, now: 1_000_060 });
+            let cached = full.cached(&of.0, &of.1, &Choices { rank: Rank::Immortal, role: Some(Role::Carry), style: Style::Team, mode: Mode::AllPick, mine: &pool, all_heroes: false, now: 1_000_060 });
             assert_eq!(cached.lane_verdicts.len(), 3, "5v5 draft computes Safe, Mid, and Offlane verdicts");
         }
 
@@ -1762,82 +1744,91 @@ mod tests {
         let mut draft = Draft::default();
         draft.seat_hero("axe");
         draft.search = "lin".to_string();
-        let ctrl_z = || egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1172.0, 820.0))),
-            events: vec![egui::Event::Key {
-                key: egui::Key::Z,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::COMMAND,
-            }],
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(ctrl_z(), |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let _ = show(
-                    ui,
-                    View {
-                        catalog: &catalog,
-                        pictures: &mut pictures,
-                        draft: &mut draft,
-                        numbers: Some(&numbers),
-                        fetching: false,
-                        failure: None,
-                        rank: Rank::Archon,
-                        role: Some(Role::Mid),
-                        style: Style::Team,
-                        mode: Mode::AllPick,
-                        mine: &[],
-                        all_heroes: false,
-                        now: 1_000_060,
-                    },
-                );
-            });
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1172.0, 820.0));
+        let ctrl_z = || pressed(egui::Key::Z, egui::Modifiers::COMMAND);
+        page_frame(&ctx, screen, vec![ctrl_z()], |ui| {
+            let _ = show(ui, view(&of, &mut pictures, &mut draft, Rank::Archon, Role::Mid, Mode::AllPick, &[], false));
         });
-        out.textures_delta.clear();
         assert_eq!(draft.at(Seat { enemy: true, place: 0 }), Some("axe"), "Ctrl+Z must not undo draft while search box is non-empty");
 
         draft.search.clear();
-        let mut out = ctx.run_ui(ctrl_z(), |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let _ = show(
-                    ui,
-                    View {
-                        catalog: &catalog,
-                        pictures: &mut pictures,
-                        draft: &mut draft,
-                        numbers: Some(&numbers),
-                        fetching: false,
-                        failure: None,
-                        rank: Rank::Archon,
-                        role: Some(Role::Mid),
-                        style: Style::Team,
-                        mode: Mode::AllPick,
-                        mine: &[],
-                        all_heroes: false,
-                        now: 1_000_060,
-                    },
-                );
-            });
+        page_frame(&ctx, screen, vec![ctrl_z()], |ui| {
+            let _ = show(ui, view(&of, &mut pictures, &mut draft, Rank::Archon, Role::Mid, Mode::AllPick, &[], false));
         });
-        out.textures_delta.clear();
         assert_eq!(draft.at(Seat { enemy: true, place: 0 }), None, "Ctrl+Z undoes draft when search is empty and no modal is open");
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1172.0, 560.0));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let body = FontId::proportional(theme::BODY);
-                for language in lang::LANGUAGES {
-                    let text = |key| lang::text_in(language, key);
-                    let title_w = ui.painter().layout_no_wrap(text(lang::T::DraftTitle).to_string(), theme::heavy(22.0), theme::text()).size().x;
-                    let new_draft_w = ui.painter().layout_no_wrap(text(lang::T::NewDraft).to_string(), body.clone(), theme::text()).size().x + 28.0;
-                    let style_w = widgets::halves_width(ui, [text(lang::T::TeamShort), text(lang::T::LaneShort)]);
-                    let total = title_w + 8.0 + 20.0 + 8.0 + 220.0 + 8.0 + style_w + 4.0 + 30.0 + 4.0 + new_draft_w;
-                    assert!(total <= 652.0, "Draft title bar exceeds 652px in {}: total={total}", language.code);
-                }
-            });
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let body = FontId::proportional(theme::BODY);
+            for language in lang::LANGUAGES {
+                let text = |key| lang::text_in(language, key);
+                let title_w = ui.painter().layout_no_wrap(text(lang::T::DraftTitle).to_string(), theme::heavy(22.0), theme::text()).size().x;
+                let new_draft_w = ui.painter().layout_no_wrap(text(lang::T::NewDraft).to_string(), body.clone(), theme::text()).size().x + 28.0;
+                let style_w = widgets::halves_width(ui, [text(lang::T::TeamShort), text(lang::T::LaneShort)]);
+                let total = title_w + 8.0 + 20.0 + 8.0 + 220.0 + 8.0 + style_w + 4.0 + 30.0 + 4.0 + new_draft_w;
+                assert!(total <= 652.0, "Draft title bar exceeds 652px in {}: total={total}", language.code);
+            }
         });
-        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_hero_of_the_search_is_put_by_a_click_or_enter_and_its_menu_bans_it_or_opens_its_build() {
+        let of = test_catalog_and_numbers();
+        let after = |mode: Mode, menu: Option<Option<&str>>| {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx, false);
+            let (mut pictures, mut draft, mut to_build) = (Pictures::new(&ctx), Draft::default(), None);
+            draft.search = "hero".to_string();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+            let mut frame = |events: Vec<egui::Event>| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    let answer = show(ui, view(&of, &mut pictures, &mut draft, Rank::Archon, Role::Mid, mode, &[], false));
+                    to_build = answer.to_build.or(to_build.take());
+                });
+                out.textures_delta.clear();
+                out.shapes
+            };
+            let mut click = |words: &str, button: egui::PointerButton| {
+                let shapes = frame(Vec::new());
+                let at = shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == words => Some(text.visual_bounding_rect().center()),
+                    _ => None,
+                });
+                let Some(at) = at else { return false };
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE }]);
+                }
+                true
+            };
+            let there = match menu {
+                None => click("Hero SVEN", egui::PointerButton::Primary),
+                Some(line) => {
+                    assert!(click("Hero SVEN", egui::PointerButton::Secondary));
+                    let there = line.is_some_and(|line| click(line, egui::PointerButton::Primary));
+                    if line.is_none() {
+                        frame(Vec::new());
+                        frame(vec![pressed(egui::Key::Enter, egui::Modifiers::NONE)]);
+                    }
+                    there
+                }
+            };
+            (there, draft.is_picked("sven"), draft.is_banned_in(mode, "sven"), draft.search.clone(), to_build.map(|(hero, _, _)| hero))
+        };
+        let nothing = (false, false, false, "hero".to_string(), None);
+        for mode in Mode::ALL {
+            let picks = mode == Mode::AllPick;
+            assert_eq!(after(mode, None), (true, picks, !picks, String::new(), None), "{mode:?}");
+            assert_eq!(after(mode, Some(Some(tr!(OpenBuildShort)))), (true, false, false, String::new(), Some("sven".to_string())), "{mode:?}");
+            assert_eq!(after(mode, Some(Some(tr!(Ban)))), if picks { (true, false, true, String::new(), None) } else { nothing.clone() }, "{mode:?}");
+            assert_eq!(after(mode, Some(None)), nothing, "{mode:?}: Enter is not for the page behind the menu");
+
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx, false);
+            let (mut draft, first) = (Draft::default(), &of.0.heroes[0].id);
+            draft.search = "hero".to_string();
+            frame(&ctx, &of, &mut draft, mode, false, Vec::new());
+            frame(&ctx, &of, &mut draft, mode, false, vec![pressed(egui::Key::Enter, egui::Modifiers::NONE)]);
+            assert_eq!((draft.is_picked(first), draft.is_banned_in(mode, first)), (picks, !picks), "{mode:?}: Enter takes the first of all that fit");
+        }
     }
 }

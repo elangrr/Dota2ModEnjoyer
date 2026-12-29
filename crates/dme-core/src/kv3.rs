@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use crate::error::{Error, Result};
 
-const WHAT: &str = "a compiled file of sound events";
+const WHAT: &str = "a compiled file of the game's";
 
 const MAGIC: &[u8; 4] = b"\x053VK";
 const TRAILER: u32 = 0xFFEE_DD00;
@@ -11,9 +13,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_PREALLOC: usize = 4096;
 
 pub const ZERO: u8 = kind::INT_ZERO;
-pub const DOUBLE_ONE: u8 = kind::DOUBLE_ONE;
-pub(crate) const OBJECT: u8 = kind::OBJECT;
-pub(crate) const SHORT_ARRAY: u8 = kind::SHORT_ARRAY;
+pub(crate) use kind::{DOUBLE_ONE, OBJECT, SHORT_ARRAY};
 
 const MARK: u8 = 0x80;
 const SUBTYPE: u8 = 0x40;
@@ -254,14 +254,71 @@ impl Header {
     fn get(&self, field: usize) -> usize {
         self.numbers[field] as usize
     }
+
+    fn read(block: &[u8]) -> Result<Header> {
+        let mut header = Header::default();
+        for (index, number) in header.numbers.iter_mut().enumerate() {
+            *number = u32_at(block, 20 + 4 * index)?;
+        }
+        Ok(header)
+    }
+
+    fn ends(&self) -> Result<[usize; 2]> {
+        let [first, second] = match self.numbers[Header::COMPRESSION] {
+            UNPACKED => [Header::FIRST_SIZE, Header::SECOND_SIZE],
+            LZ4 => [Header::FIRST_PACKED, Header::SECOND_PACKED],
+            _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
+        };
+        let cut_short = || Error::format(WHAT, "its values are cut short");
+        let first_end = HEADER.checked_add(self.get(first)).ok_or_else(cut_short)?;
+        Ok([first_end, first_end.checked_add(self.get(second)).ok_or_else(cut_short)?])
+    }
 }
 
-fn align(at: usize, to: usize) -> usize {
-    at.div_ceil(to) * to
+fn buffers(block: &[u8], header: &Header, ends: [usize; 2]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let buffer = |at: std::ops::Range<usize>, size: usize| {
+        let bytes = block.get(at).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
+        match header.numbers[Header::COMPRESSION] {
+            UNPACKED => Ok(bytes.to_vec()),
+            _ => lz4::unpack(bytes, header.get(size)),
+        }
+    };
+    Ok((buffer(HEADER..ends[0], Header::FIRST_SIZE)?, buffer(ends[0]..ends[1], Header::SECOND_SIZE)?))
 }
 
-fn checked_align(at: usize, to: usize) -> Option<usize> {
-    at.div_ceil(to).checked_mul(to)
+struct First<'b> {
+    strings: &'b [u8],
+    count: usize,
+    side_ints: &'b [u8],
+    side_eights: &'b [u8],
+}
+
+fn first_buffer<'b>(header: &Header, first: &'b [u8]) -> Result<First<'b>> {
+    let cut_short = || Error::format(WHAT, "its values are cut short");
+    let string_bytes = header.get(Header::STRING_BYTES);
+    let strings = checked_take(first, 0, string_bytes, WHAT)?;
+    let ints_at = string_bytes.checked_next_multiple_of(4).ok_or_else(cut_short)?;
+    let first_ints = header.get(Header::FIRST_INTS);
+    if first_ints == 0 {
+        return Err(Error::format(WHAT, "its first buffer is laid out in a way this tool does not know"));
+    }
+    let count = u32_at(first, ints_at)? as usize;
+    let side_ints_at = ints_at.checked_add(4).ok_or_else(cut_short)?;
+    let side_ints_len = (first_ints - 1).checked_mul(4).ok_or_else(cut_short)?;
+    let side_ints = checked_take(first, side_ints_at, side_ints_len, WHAT)?;
+    let after_ints = side_ints_at.checked_add(side_ints_len).ok_or_else(cut_short)?;
+    let side_eights_count = header.get(Header::FIRST_EIGHTS);
+    let side_eights_at = if side_eights_count > 0 {
+        after_ints.checked_next_multiple_of(8).ok_or_else(cut_short)?
+    } else {
+        after_ints
+    };
+    let side_eights_len = side_eights_count.checked_mul(8).ok_or_else(cut_short)?;
+    let side_eights = checked_take(first, side_eights_at, side_eights_len, WHAT)?;
+    if side_eights_at.checked_add(side_eights_len) != Some(first.len()) {
+        return Err(Error::format(WHAT, "its first buffer is not the size it says"));
+    }
+    Ok(First { strings, count, side_ints, side_eights })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -282,23 +339,15 @@ impl Kv3Block {
     }
 
     pub fn encode_uncompressed(&self) -> Result<Vec<u8>> {
-        self.reencode(&self.value)
-    }
-
-    pub fn reencode(&self, value: &Value) -> Result<Vec<u8>> {
         match &self.earlier_meta {
-            None => encode_block_uncompressed(self.format_guid, value),
+            None => encode_block_uncompressed(self.format_guid, &self.value),
             Some((header, strings)) => {
-                let mut doc = earlier::Document::from_parts(header.clone(), strings.clone(), value.clone());
+                let mut doc = earlier::Document { header: header.clone(), strings: strings.clone(), root: self.value.clone() };
                 doc.not_compressed();
                 doc.write()
             }
         }
     }
-}
-
-pub(crate) fn from_the_first_version(block: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
-    earlier::from_the_first_version(block)
 }
 
 pub fn decode_block(block: &[u8]) -> Result<Kv3Block> {
@@ -316,8 +365,7 @@ pub fn decode_block(block: &[u8]) -> Result<Kv3Block> {
         }
         2..=4 => {
             let doc = earlier::read(block)?;
-            let (header, strings, value) = doc.into_parts();
-            Ok(Kv3Block { version, format_guid, earlier_meta: Some((header, strings)), value })
+            Ok(Kv3Block { version, format_guid, earlier_meta: Some((doc.header, doc.strings)), value: doc.root })
         }
         other => Err(Error::format(WHAT, format!("KeyValues 3 version {other} is not supported"))),
     }
@@ -340,34 +388,14 @@ fn unpack(block: &[u8]) -> Result<(Header, Vec<u8>, Vec<u8>)> {
     if block.get(..4) != Some(MAGIC.as_slice()) {
         return Err(Error::format(WHAT, "its values are not KeyValues 3 of the fifth version"));
     }
-    let mut header = Header::default();
-    for (index, number) in header.numbers.iter_mut().enumerate() {
-        *number = u32_at(block, 20 + 4 * index)?;
-    }
+    let header = Header::read(block)?;
     if header.get(Header::BLOCKS) != 0 {
         return Err(Error::format(WHAT, "it holds trailing binary blocks, which this tool does not know"));
     }
-    let cut_short = || Error::format(WHAT, "its values are cut short");
-    let (first, second) = match header.numbers[Header::COMPRESSION] {
-        UNPACKED => {
-            if header.get(Header::FIRST_PACKED) != 0 || header.get(Header::SECOND_PACKED) != 0 {
-                return Err(Error::format(WHAT, "its values are not the size it says"));
-            }
-            let first_end = HEADER.checked_add(header.get(Header::FIRST_SIZE)).ok_or_else(cut_short)?;
-            let second_end = first_end.checked_add(header.get(Header::SECOND_SIZE)).ok_or_else(cut_short)?;
-            let first = block.get(HEADER..first_end).ok_or_else(cut_short)?.to_vec();
-            let second = block.get(first_end..second_end).ok_or_else(cut_short)?.to_vec();
-            (first, second)
-        }
-        LZ4 => {
-            let first_end = HEADER.checked_add(header.get(Header::FIRST_PACKED)).ok_or_else(cut_short)?;
-            let second_end = first_end.checked_add(header.get(Header::SECOND_PACKED)).ok_or_else(cut_short)?;
-            let first = block.get(HEADER..first_end).ok_or_else(cut_short)?;
-            let second = block.get(first_end..second_end).ok_or_else(cut_short)?;
-            (lz4::unpack(first, header.get(Header::FIRST_SIZE))?, lz4::unpack(second, header.get(Header::SECOND_SIZE))?)
-        }
-        _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
-    };
+    if header.numbers[Header::COMPRESSION] == UNPACKED && (header.get(Header::FIRST_PACKED) != 0 || header.get(Header::SECOND_PACKED) != 0) {
+        return Err(Error::format(WHAT, "its values are not the size it says"));
+    }
+    let (first, second) = buffers(block, &header, header.ends()?)?;
     Ok((header, first, second))
 }
 
@@ -396,30 +424,8 @@ impl<'b> Reader<'b> {
     fn new(header: &Header, first: &'b [u8], second: &'b [u8]) -> Result<Reader<'b>> {
         let cut_short = || Error::format(WHAT, "its values are cut short");
         let take = |buffer: &'b [u8], at: usize, len: usize| checked_take(buffer, at, len, WHAT);
-        let string_bytes = header.get(Header::STRING_BYTES);
-        let blob = take(first, 0, string_bytes)?;
-        let ints_at = checked_align(string_bytes, 4).ok_or_else(cut_short)?;
-        let first_ints = header.get(Header::FIRST_INTS);
-        if first_ints == 0 {
-            return Err(Error::format(WHAT, "its first buffer is laid out in a way this tool does not know"));
-        }
-        let count = u32_at(first, ints_at)? as usize;
-        let (strings, _) = read_c_strings(blob, count, WHAT)?;
-        let side_ints_at = ints_at.checked_add(4).ok_or_else(cut_short)?;
-        let side_ints_len = (first_ints - 1).checked_mul(4).ok_or_else(cut_short)?;
-        let side_ints = take(first, side_ints_at, side_ints_len)?;
-        let after_ints = side_ints_at.checked_add(side_ints_len).ok_or_else(cut_short)?;
-        let side_eights_count = header.get(Header::FIRST_EIGHTS);
-        let side_eights_at = if side_eights_count > 0 {
-            checked_align(after_ints, 8).ok_or_else(cut_short)?
-        } else {
-            after_ints
-        };
-        let side_eights_len = side_eights_count.checked_mul(8).ok_or_else(cut_short)?;
-        let side_eights = take(first, side_eights_at, side_eights_len)?;
-        if side_eights_at.checked_add(side_eights_len) != Some(first.len()) {
-            return Err(Error::format(WHAT, "its first buffer is not the size it says"));
-        }
+        let First { strings, count, side_ints, side_eights } = first_buffer(header, first)?;
+        let (strings, _) = read_c_strings(strings, count, WHAT)?;
 
         let mut at = 0usize;
         let counts_len = header.get(Header::OBJECTS).checked_mul(4).ok_or_else(cut_short)?;
@@ -432,7 +438,7 @@ impl<'b> Reader<'b> {
         }
         let ints_count = header.get(Header::INTS);
         let ints = if ints_count > 0 {
-            at = checked_align(at, 4).ok_or_else(cut_short)?;
+            at = at.checked_next_multiple_of(4).ok_or_else(cut_short)?;
             let len = ints_count.checked_mul(4).ok_or_else(cut_short)?;
             let slice = take(second, at, len)?;
             at = at.checked_add(len).ok_or_else(cut_short)?;
@@ -442,7 +448,7 @@ impl<'b> Reader<'b> {
         };
         let eights_count = header.get(Header::EIGHTS);
         let eights = if eights_count > 0 {
-            at = checked_align(at, 8).ok_or_else(cut_short)?;
+            at = at.checked_next_multiple_of(8).ok_or_else(cut_short)?;
             let len = eights_count.checked_mul(8).ok_or_else(cut_short)?;
             let slice = take(second, at, len)?;
             at = at.checked_add(len).ok_or_else(cut_short)?;
@@ -616,10 +622,6 @@ struct Writer {
 }
 
 impl Writer {
-    fn string(&mut self, text: &str) -> i32 {
-        self.strings.intern(text)
-    }
-
     fn int(&mut self, value: i32, side: bool) {
         let target = if side { &mut self.side_ints } else { &mut self.ints };
         target.extend_from_slice(&value.to_le_bytes());
@@ -671,7 +673,7 @@ impl Writer {
             Value::Int(_, value) => self.eight(value.to_le_bytes(), side),
             Value::Double(value) => self.eight(value.to_le_bytes(), side),
             Value::String(text) => {
-                let index = text.as_deref().map_or(-1, |text| self.string(text));
+                let index = text.as_deref().map_or(-1, |text| self.strings.intern(text));
                 self.int(index, side);
             }
             Value::Array(items) if !side => {
@@ -689,7 +691,7 @@ impl Writer {
                 self.objects += 1;
                 self.counts.extend_from_slice(&len.to_le_bytes());
                 for (name, value) in members {
-                    let index = if name.is_empty() { -1 } else { self.string(name) };
+                    let index = if name.is_empty() { -1 } else { self.strings.intern(name) };
                     self.int(index, false);
                     self.value(value, None, false)?;
                 }
@@ -750,22 +752,22 @@ pub fn encode_block_uncompressed(format_guid: [u8; 16], value: &Value) -> Result
         first.push(0);
     }
     let string_bytes = first.len();
-    first.resize(align(first.len(), 4), 0);
+    first.resize(first.len().next_multiple_of(4), 0);
     first.extend_from_slice(&(writer.strings.strings.len() as u32).to_le_bytes());
     first.extend_from_slice(&writer.side_ints);
     if !writer.side_eights.is_empty() {
-        first.resize(align(first.len(), 8), 0);
+        first.resize(first.len().next_multiple_of(8), 0);
         first.extend_from_slice(&writer.side_eights);
     }
 
     let mut second = writer.counts.clone();
     second.extend_from_slice(&writer.bytes);
     if !writer.ints.is_empty() {
-        second.resize(align(second.len(), 4), 0);
+        second.resize(second.len().next_multiple_of(4), 0);
         second.extend_from_slice(&writer.ints);
     }
     if !writer.eights.is_empty() {
-        second.resize(align(second.len(), 8), 0);
+        second.resize(second.len().next_multiple_of(8), 0);
         second.extend_from_slice(&writer.eights);
     }
     second.extend_from_slice(&writer.kinds);
@@ -816,116 +818,126 @@ pub fn write(value: &Value, like: &[u8]) -> Result<Vec<u8>> {
     if like.get(..4) != Some(MAGIC.as_slice()) || like.len() < HEADER {
         return Err(Error::format(WHAT, "its values are not KeyValues 3 of the fifth version"));
     }
-    if !matches!(u32_at(like, 20)?, UNPACKED | LZ4) {
-        return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know"));
-    }
     let format_guid: [u8; 16] = like[4..20]
         .try_into()
         .map_err(|_| Error::format(WHAT, "its values are cut short"))?;
     encode_block_uncompressed(format_guid, value)
 }
 
-pub fn replace_strings_same_len(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+pub fn replace_strings_same_len(block: &[u8], map: &HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+    replace_in_table(block, map, true)
+}
+
+pub fn replace_strings(block: &[u8], map: &HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+    replace_in_table(block, map, false)
+}
+
+fn replace_in_table(block: &[u8], map: &HashMap<String, String>, same_len: bool) -> Result<Option<Vec<u8>>> {
     if map.is_empty() || block.len() < 4 {
         return Ok(None);
     }
+    let refused = |version: u8| {
+        let done = if same_len { "redirected" } else { "rewritten" };
+        Err(Error::format(WHAT, format!("KeyValues 3 version {version} cannot have its string table {done}")))
+    };
     if &block[..4] == b"VKV\x03" {
-        return Err(Error::format(WHAT, "KeyValues 3 version 1 cannot have its string table redirected"));
+        return refused(1);
     }
     if &block[1..4] != b"3VK" {
         return Ok(None);
     }
     match block[0] {
-        5 => replace_strings_v5(block, map),
-        2..=4 => replace_strings_earlier(block, map),
-        ver => Err(Error::format(WHAT, format!("KeyValues 3 version {ver} cannot have its string table redirected"))),
+        5 => replace_strings_v5(block, map, same_len),
+        2..=4 => replace_strings_earlier(block, map, same_len),
+        version => refused(version),
     }
 }
 
-fn replace_c_strings(table: &mut [u8], limit: Option<usize>, map: &std::collections::HashMap<String, String>) -> Result<bool> {
-    let mut changed = false;
+fn rewrite_c_strings(blob: &[u8], count: usize, map: &HashMap<String, String>, same_len: bool) -> Result<(bool, Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(blob.len());
     let mut pos = 0usize;
-    let mut seen = 0usize;
-    while pos < table.len() {
-        if limit.is_some_and(|max| seen >= max) {
-            break;
-        }
-        let Some(rel_end) = memchr::memchr(0, &table[pos..]) else { break };
-        let end = pos + rel_end;
-        if let Ok(text) = std::str::from_utf8(&table[pos..end])
-            && let Some(alias) = map.get(crate::resource::normal_cow(text).as_ref())
-        {
-            if alias.len() != end - pos {
-                return Err(Error::format(WHAT, format!("replacement path {alias} does not match length of {text}")));
+    let mut changed = false;
+    for _ in 0..count {
+        let Some(len) = memchr::memchr(0, &blob[pos..]) else {
+            if same_len {
+                break;
             }
-            table[pos..end].copy_from_slice(alias.as_bytes());
-            changed = true;
+            return Err(Error::format(WHAT, "its values are cut short"));
+        };
+        let raw = &blob[pos..pos + len];
+        if let Ok(text) = std::str::from_utf8(raw)
+            && let Some(replacement) = map.get(crate::resource::normal_cow(text).as_ref())
+        {
+            if same_len && replacement.len() != len {
+                return Err(Error::format(WHAT, format!("replacement path {replacement} does not match length of {text}")));
+            }
+            changed |= same_len || replacement != text;
+            out.extend_from_slice(replacement.as_bytes());
+        } else {
+            out.extend_from_slice(raw);
         }
-        pos = end + 1;
-        seen += 1;
+        out.push(0);
+        pos += len + 1;
     }
-    Ok(changed)
+    Ok((changed, out, pos))
 }
 
-fn replace_strings_v5(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+fn replace_strings_v5(block: &[u8], map: &HashMap<String, String>, same_len: bool) -> Result<Option<Vec<u8>>> {
     if block.len() < HEADER {
         return Err(Error::format(WHAT, "its values are cut short"));
     }
-    let mut header = Header::default();
-    for (index, number) in header.numbers.iter_mut().enumerate() {
-        *number = u32_at(block, 20 + 4 * index)?;
-    }
-    let cut_short = || Error::format(WHAT, "its values are cut short");
-    let compression = header.numbers[Header::COMPRESSION];
-    if compression != UNPACKED && header.numbers[Header::BLOCKS] != 0 {
+    let mut header = Header::read(block)?;
+    let compressed = header.numbers[Header::COMPRESSION] != UNPACKED;
+    if compressed && header.numbers[Header::BLOCKS] != 0 {
         return Err(Error::format(WHAT, "its compressed values carry trailing binary blocks"));
     }
-    let (mut first, second, tail_start) = match compression {
-        UNPACKED => {
-            let first_end = HEADER.checked_add(header.get(Header::FIRST_SIZE)).ok_or_else(cut_short)?;
-            let second_end = first_end.checked_add(header.get(Header::SECOND_SIZE)).ok_or_else(cut_short)?;
-            let first = block.get(HEADER..first_end).ok_or_else(cut_short)?.to_vec();
-            let second = block.get(first_end..second_end).ok_or_else(cut_short)?.to_vec();
-            (first, second, second_end)
+    let ends = header.ends()?;
+    if compressed && ends[1] < block.len() {
+        return Err(Error::format(WHAT, "its compressed values carry trailing binary data"));
+    }
+    let (mut first, second) = buffers(block, &header, ends)?;
+    if same_len {
+        let table = &first[..header.get(Header::STRING_BYTES).min(first.len())];
+        let (changed, strings, consumed) = rewrite_c_strings(table, usize::MAX, map, true)?;
+        if !changed {
+            return Ok(None);
         }
-        LZ4 => {
-            let first_end = HEADER.checked_add(header.get(Header::FIRST_PACKED)).ok_or_else(cut_short)?;
-            let second_end = first_end.checked_add(header.get(Header::SECOND_PACKED)).ok_or_else(cut_short)?;
-            if second_end < block.len() {
-                return Err(Error::format(WHAT, "its compressed values carry trailing binary data"));
-            }
-            let first = lz4::unpack(block.get(HEADER..first_end).ok_or_else(cut_short)?, header.get(Header::FIRST_SIZE))?;
-            let second = lz4::unpack(block.get(first_end..second_end).ok_or_else(cut_short)?, header.get(Header::SECOND_SIZE))?;
-            (first, second, second_end)
+        first[..consumed].copy_from_slice(&strings);
+    } else {
+        let First { strings: table, count, side_ints, side_eights } = first_buffer(&header, &first)?;
+        let (changed, mut anew, consumed) = rewrite_c_strings(table, count, map, false)?;
+        if !changed {
+            return Ok(None);
         }
-        _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
-    };
-    let string_bytes = header.get(Header::STRING_BYTES).min(first.len());
-    if !replace_c_strings(&mut first[..string_bytes], None, map)? {
-        return Ok(None);
+        anew.extend_from_slice(&table[consumed..]);
+        let string_bytes = anew.len();
+        anew.resize(anew.len().next_multiple_of(4), 0);
+        anew.extend_from_slice(&(count as u32).to_le_bytes());
+        anew.extend_from_slice(side_ints);
+        if !side_eights.is_empty() {
+            anew.resize(anew.len().next_multiple_of(8), 0);
+            anew.extend_from_slice(side_eights);
+        }
+        first = anew;
+        for (field, number) in [(Header::STRING_BYTES, string_bytes), (Header::FIRST_SIZE, first.len()), (Header::TOTAL, first.len() + second.len())] {
+            header.numbers[field] = u32::try_from(number).map_err(|_| Error::format(WHAT, "it would be too big"))?;
+        }
     }
     header.numbers[Header::COMPRESSION] = UNPACKED;
     header.numbers[1] = 0;
     header.numbers[Header::TOTAL_PACKED] = header.numbers[Header::TOTAL];
     header.numbers[Header::FIRST_PACKED] = 0;
     header.numbers[Header::SECOND_PACKED] = 0;
-    let tail = &block[tail_start..];
-    let mut out = Vec::with_capacity(HEADER + first.len() + second.len() + tail.len());
-    out.extend_from_slice(&block[..20]);
-    for number in header.numbers {
-        out.extend_from_slice(&number.to_le_bytes());
-    }
-    out.extend_from_slice(&first);
-    out.extend_from_slice(&second);
-    out.extend_from_slice(tail);
-    Ok(Some(out))
+    let numbers: Vec<u8> = header.numbers.iter().flat_map(|number| number.to_le_bytes()).collect();
+    Ok(Some([&block[..20], &numbers, &first, &second, &block[ends[1]..]].concat()))
 }
 
-fn replace_strings_earlier(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
+fn replace_strings_earlier(block: &[u8], map: &HashMap<String, String>, same_len: bool) -> Result<Option<Vec<u8>>> {
+    let cut_short = || Error::format(WHAT, "its values are cut short");
     let ver = block[0];
     let header_len = if ver >= 4 { 72 } else { 64 };
     if block.len() < header_len {
-        return Err(Error::format(WHAT, "its values are cut short"));
+        return Err(cut_short());
     }
     let compression = u32_at(block, 20)?;
     let bytes_cnt = u32_at(block, 28)? as usize;
@@ -936,8 +948,8 @@ fn replace_strings_earlier(block: &[u8], map: &std::collections::HashMap<String,
     let packed = u32_at(block, 52)? as usize;
     let blocks_cnt = u32_at(block, 56)?;
     let twos = if ver >= 4 { u32_at(block, 64)? as usize } else { 0 };
-    let payload_end = header_len.checked_add(packed).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
-    let payload = block.get(header_len..payload_end).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
+    let payload_end = header_len.checked_add(packed).ok_or_else(cut_short)?;
+    let payload = block.get(header_len..payload_end).ok_or_else(cut_short)?;
     if compression != UNPACKED && (blocks_cnt != 0 || payload_end < block.len()) {
         return Err(Error::format(WHAT, "its compressed values carry trailing binary blocks"));
     }
@@ -946,254 +958,44 @@ fn replace_strings_earlier(block: &[u8], map: &std::collections::HashMap<String,
         LZ4 => lz4::unpack(payload, size)?,
         _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
     };
-    let cut_short = || Error::format(WHAT, "its values are cut short");
     let after_twos = if ver >= 4 && twos > 0 {
-        checked_align(bytes_cnt, 2)
+        bytes_cnt
+            .checked_next_multiple_of(2)
             .and_then(|start| twos.checked_mul(2).and_then(|len| start.checked_add(len)))
             .ok_or_else(cut_short)?
     } else {
         bytes_cnt
     };
-    let ints_at = checked_align(after_twos, 4).ok_or_else(cut_short)?;
+    let ints_at = after_twos.checked_next_multiple_of(4).ok_or_else(cut_short)?;
     let string_count = u32_at(&buf, ints_at)? as usize;
     let eights_at = ints_cnt
         .checked_mul(4)
         .and_then(|len| ints_at.checked_add(len))
-        .and_then(|end| checked_align(end, 8))
+        .and_then(|end| end.checked_next_multiple_of(8))
         .ok_or_else(cut_short)?;
     let rest_at = eights_cnt
         .checked_mul(8)
         .and_then(|len| eights_at.checked_add(len))
         .ok_or_else(cut_short)?;
     let rest_end = rest_at.checked_add(sk_len).ok_or_else(cut_short)?;
-    if rest_end > buf.len() {
-        return Err(Error::format(WHAT, "its values are cut short"));
-    }
-    if !replace_c_strings(&mut buf[rest_at..rest_end], Some(string_count), map)? {
+    let table = buf.get(rest_at..rest_end).ok_or_else(cut_short)?;
+
+    let (changed, strings, consumed) = rewrite_c_strings(table, string_count, map, same_len)?;
+    if !changed {
         return Ok(None);
     }
-    let tail = &block[payload_end..];
-    let mut out = Vec::with_capacity(header_len + buf.len() + tail.len());
-    out.extend_from_slice(&block[..header_len]);
+    let sk_len = sk_len - consumed + strings.len();
+    buf.splice(rest_at..rest_at + consumed, strings);
+    let size = if same_len { size } else { buf.len() };
+
+    let mut out = block[..header_len].to_vec();
     out[20..28].fill(0);
-    out[52..56].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+    for (at, number) in [(40, sk_len), (48, size), (52, buf.len())] {
+        let number = u32::try_from(number).map_err(|_| Error::format(WHAT, "it would be too big"))?;
+        out[at..at + 4].copy_from_slice(&number.to_le_bytes());
+    }
     out.extend_from_slice(&buf);
-    out.extend_from_slice(tail);
-    Ok(Some(out))
-}
-
-pub fn replace_strings(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
-    if map.is_empty() || block.len() < 4 {
-        return Ok(None);
-    }
-    if &block[..4] == b"VKV\x03" {
-        return Err(Error::format(WHAT, "KeyValues 3 version 1 cannot have its string table rewritten"));
-    }
-    if &block[1..4] != b"3VK" {
-        return Ok(None);
-    }
-    match block[0] {
-        5 => replace_strings_var_v5(block, map),
-        2..=4 => replace_strings_var_earlier(block, map),
-        ver => Err(Error::format(WHAT, format!("KeyValues 3 version {ver} cannot have its string table rewritten"))),
-    }
-}
-
-fn rewrite_c_strings(blob: &[u8], count: usize, map: &std::collections::HashMap<String, String>) -> Result<(bool, Vec<u8>, usize)> {
-    let mut out = Vec::with_capacity(blob.len());
-    let mut pos = 0usize;
-    let mut changed = false;
-    for _ in 0..count {
-        let rel_end = memchr::memchr(0, &blob[pos..]).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
-        let end = pos + rel_end;
-        let raw = &blob[pos..end];
-        if let Ok(text) = std::str::from_utf8(raw)
-            && let Some(replacement) = map.get(crate::resource::normal_cow(text).as_ref())
-        {
-            if replacement != text {
-                changed = true;
-            }
-            out.extend_from_slice(replacement.as_bytes());
-        } else {
-            out.extend_from_slice(raw);
-        }
-        out.push(0);
-        pos = end + 1;
-    }
-    Ok((changed, out, pos))
-}
-
-fn replace_strings_var_v5(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
-    if block.len() < HEADER {
-        return Err(Error::format(WHAT, "its values are cut short"));
-    }
-    let mut header = Header::default();
-    for (index, number) in header.numbers.iter_mut().enumerate() {
-        *number = u32_at(block, 20 + 4 * index)?;
-    }
-    let cut_short = || Error::format(WHAT, "its values are cut short");
-    let compression = header.numbers[Header::COMPRESSION];
-    if compression != UNPACKED && header.numbers[Header::BLOCKS] != 0 {
-        return Err(Error::format(WHAT, "its compressed values carry trailing binary blocks"));
-    }
-    let (first, second, tail_start) = match compression {
-        UNPACKED => {
-            let first_end = HEADER.checked_add(header.get(Header::FIRST_SIZE)).ok_or_else(cut_short)?;
-            let second_end = first_end.checked_add(header.get(Header::SECOND_SIZE)).ok_or_else(cut_short)?;
-            let first = block.get(HEADER..first_end).ok_or_else(cut_short)?.to_vec();
-            let second = block.get(first_end..second_end).ok_or_else(cut_short)?.to_vec();
-            (first, second, second_end)
-        }
-        LZ4 => {
-            let first_end = HEADER.checked_add(header.get(Header::FIRST_PACKED)).ok_or_else(cut_short)?;
-            let second_end = first_end.checked_add(header.get(Header::SECOND_PACKED)).ok_or_else(cut_short)?;
-            if second_end < block.len() {
-                return Err(Error::format(WHAT, "its compressed values carry trailing binary data"));
-            }
-            let first = lz4::unpack(block.get(HEADER..first_end).ok_or_else(cut_short)?, header.get(Header::FIRST_SIZE))?;
-            let second = lz4::unpack(block.get(first_end..second_end).ok_or_else(cut_short)?, header.get(Header::SECOND_SIZE))?;
-            (first, second, second_end)
-        }
-        _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
-    };
-    let string_bytes = header.get(Header::STRING_BYTES);
-    let blob = checked_take(&first, 0, string_bytes, WHAT)?;
-    let ints_at = checked_align(string_bytes, 4).ok_or_else(cut_short)?;
-    let first_ints = header.get(Header::FIRST_INTS);
-    if first_ints == 0 {
-        return Err(Error::format(WHAT, "its first buffer is laid out in a way this tool does not know"));
-    }
-    let string_count = u32_at(&first, ints_at)? as usize;
-    let side_ints_at = ints_at.checked_add(4).ok_or_else(cut_short)?;
-    let side_ints_len = (first_ints - 1).checked_mul(4).ok_or_else(cut_short)?;
-    let side_ints = checked_take(&first, side_ints_at, side_ints_len, WHAT)?;
-    let after_ints = side_ints_at.checked_add(side_ints_len).ok_or_else(cut_short)?;
-    let side_eights_count = header.get(Header::FIRST_EIGHTS);
-    let side_eights_at = if side_eights_count > 0 {
-        checked_align(after_ints, 8).ok_or_else(cut_short)?
-    } else {
-        after_ints
-    };
-    let side_eights_len = side_eights_count.checked_mul(8).ok_or_else(cut_short)?;
-    let side_eights = checked_take(&first, side_eights_at, side_eights_len, WHAT)?;
-    if side_eights_at.checked_add(side_eights_len) != Some(first.len()) {
-        return Err(Error::format(WHAT, "its first buffer is not the size it says"));
-    }
-
-    let (changed, mut new_blob, consumed) = rewrite_c_strings(blob, string_count, map)?;
-    if !changed {
-        return Ok(None);
-    }
-    if consumed < blob.len() {
-        new_blob.extend_from_slice(&blob[consumed..]);
-    }
-    let new_string_bytes = new_blob.len();
-    let mut new_first = new_blob;
-    new_first.resize(align(new_first.len(), 4), 0);
-    new_first.extend_from_slice(&(string_count as u32).to_le_bytes());
-    new_first.extend_from_slice(side_ints);
-    if !side_eights.is_empty() {
-        new_first.resize(align(new_first.len(), 8), 0);
-        new_first.extend_from_slice(side_eights);
-    }
-
-    let too_big = |_| Error::format(WHAT, "it would be too big");
-    let total = new_first.len().checked_add(second.len()).ok_or_else(|| Error::format(WHAT, "it would be too big"))?;
-    header.numbers[Header::COMPRESSION] = UNPACKED;
-    header.numbers[1] = 0;
-    header.numbers[Header::STRING_BYTES] = u32::try_from(new_string_bytes).map_err(too_big)?;
-    header.numbers[Header::FIRST_SIZE] = u32::try_from(new_first.len()).map_err(too_big)?;
-    header.numbers[Header::FIRST_PACKED] = 0;
-    header.numbers[Header::SECOND_SIZE] = u32::try_from(second.len()).map_err(too_big)?;
-    header.numbers[Header::SECOND_PACKED] = 0;
-    header.numbers[Header::TOTAL] = u32::try_from(total).map_err(too_big)?;
-    header.numbers[Header::TOTAL_PACKED] = header.numbers[Header::TOTAL];
-
-    let tail = &block[tail_start..];
-    let mut out = Vec::with_capacity(HEADER + total + tail.len());
-    out.extend_from_slice(&block[..20]);
-    for number in header.numbers {
-        out.extend_from_slice(&number.to_le_bytes());
-    }
-    out.extend_from_slice(&new_first);
-    out.extend_from_slice(&second);
-    out.extend_from_slice(tail);
-    Ok(Some(out))
-}
-
-fn replace_strings_var_earlier(block: &[u8], map: &std::collections::HashMap<String, String>) -> Result<Option<Vec<u8>>> {
-    let ver = block[0];
-    let header_len = if ver >= 4 { 72 } else { 64 };
-    if block.len() < header_len {
-        return Err(Error::format(WHAT, "its values are cut short"));
-    }
-    let compression = u32_at(block, 20)?;
-    let bytes_cnt = u32_at(block, 28)? as usize;
-    let ints_cnt = u32_at(block, 32)? as usize;
-    let eights_cnt = u32_at(block, 36)? as usize;
-    let sk_len = u32_at(block, 40)? as usize;
-    let size = u32_at(block, 48)? as usize;
-    let packed = u32_at(block, 52)? as usize;
-    let blocks_cnt = u32_at(block, 56)?;
-    let twos = if ver >= 4 { u32_at(block, 64)? as usize } else { 0 };
-    let payload_end = header_len.checked_add(packed).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
-    let payload = block.get(header_len..payload_end).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?;
-    if compression != UNPACKED && (blocks_cnt != 0 || payload_end < block.len()) {
-        return Err(Error::format(WHAT, "its compressed values carry trailing binary blocks"));
-    }
-    let buf = match compression {
-        UNPACKED => payload.to_vec(),
-        LZ4 => lz4::unpack(payload, size)?,
-        _ => return Err(Error::format(WHAT, "its values are compressed in a way this tool does not know")),
-    };
-    let cut_short = || Error::format(WHAT, "its values are cut short");
-    let after_twos = if ver >= 4 && twos > 0 {
-        checked_align(bytes_cnt, 2)
-            .and_then(|start| twos.checked_mul(2).and_then(|len| start.checked_add(len)))
-            .ok_or_else(cut_short)?
-    } else {
-        bytes_cnt
-    };
-    let ints_at = checked_align(after_twos, 4).ok_or_else(cut_short)?;
-    let string_count = u32_at(&buf, ints_at)? as usize;
-    let eights_at = ints_cnt
-        .checked_mul(4)
-        .and_then(|len| ints_at.checked_add(len))
-        .and_then(|end| checked_align(end, 8))
-        .ok_or_else(cut_short)?;
-    let rest_at = eights_cnt
-        .checked_mul(8)
-        .and_then(|len| eights_at.checked_add(len))
-        .ok_or_else(cut_short)?;
-    let rest_end = rest_at.checked_add(sk_len).ok_or_else(cut_short)?;
-    if rest_end > buf.len() {
-        return Err(cut_short());
-    }
-
-    let (changed, new_strings, consumed) = rewrite_c_strings(&buf[rest_at..rest_end], string_count, map)?;
-    if !changed {
-        return Ok(None);
-    }
-    let kinds = &buf[rest_at + consumed..rest_end];
-    let after_rest = &buf[rest_end..];
-    let new_sk_len = new_strings.len().checked_add(kinds.len()).ok_or_else(|| Error::format(WHAT, "it would be too big"))?;
-    let mut new_buf = Vec::with_capacity(rest_at + new_sk_len + after_rest.len());
-    new_buf.extend_from_slice(&buf[..rest_at]);
-    new_buf.extend_from_slice(&new_strings);
-    new_buf.extend_from_slice(kinds);
-    new_buf.extend_from_slice(after_rest);
-
-    let too_big = |_| Error::format(WHAT, "it would be too big");
-    let tail = &block[payload_end..];
-    let mut out = Vec::with_capacity(header_len + new_buf.len() + tail.len());
-    out.extend_from_slice(&block[..header_len]);
-    out[20..28].fill(0);
-    out[40..44].copy_from_slice(&u32::try_from(new_sk_len).map_err(too_big)?.to_le_bytes());
-    let new_size = u32::try_from(new_buf.len()).map_err(too_big)?;
-    out[48..52].copy_from_slice(&new_size.to_le_bytes());
-    out[52..56].copy_from_slice(&new_size.to_le_bytes());
-    out.extend_from_slice(&new_buf);
-    out.extend_from_slice(tail);
+    out.extend_from_slice(&block[payload_end..]);
     Ok(Some(out))
 }
 

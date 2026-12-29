@@ -216,12 +216,7 @@ impl<'a> Cursor<'a> {
                 self.skip_block()?;
             }
         }
-        if self.depth != 0 {
-            return Err(Error::format(
-                self.what,
-                format!("{} opening brace(s) are never closed", self.depth),
-            ));
-        }
+        debug_assert_eq!(self.depth, 0);
         Ok(())
     }
 
@@ -277,26 +272,24 @@ impl<'a> Cursor<'a> {
                     return Ok(None);
                 }
                 b'{' => {
+                    self.pos = start + 1;
                     self.depth += 1;
-                    let close = self.scan_to_block_end(start + 1)?;
-                    self.pos = close + 1;
-                    self.depth -= 1;
-                    self.validate_tail_of_block()?;
+                    self.skip_block()?;
+                    if self.depth == 0 {
+                        validate(src, self.what)?;
+                        self.pos = end;
+                    } else {
+                        self.skip_block()?;
+                    }
                     return Ok(None);
                 }
                 _ => {}
             }
             let (key, after_key) = self.read_string_checked(start)?;
             let value_at = skip_trivia(src, after_key, end);
-            if value_at >= end {
-                self.pos = end;
-                if self.depth != 0 {
-                    return Err(Error::format(
-                        self.what,
-                        format!("{} opening brace(s) are never closed", self.depth),
-                    ));
-                }
-                return Ok(None);
+            if value_at >= end || src[value_at] == b'}' {
+                self.pos = value_at;
+                continue;
             }
             match src[value_at] {
                 b'{' => {
@@ -304,59 +297,11 @@ impl<'a> Cursor<'a> {
                     self.depth += 1;
                     return Ok(Some((key, CursorVal::Block)));
                 }
-                b'}' => {
-                    self.pos = value_at;
-                    continue;
-                }
                 _ => {
                     let (value, after_value) = self.read_string_checked(value_at)?;
                     self.pos = after_value;
                     return Ok(Some((key, CursorVal::Str(value))));
                 }
-            }
-        }
-    }
-
-    fn validate_tail_of_block(&mut self) -> Result<()> {
-        let (src, end) = (self.src, self.src.len());
-        let stop_depth = self.depth.saturating_sub(1);
-        let at_top = self.depth == 0;
-        loop {
-            self.pos = skip_trivia(src, self.pos, end);
-            if self.pos >= end {
-                if self.depth != 0 {
-                    return Err(Error::format(
-                        self.what,
-                        format!("{} opening brace(s) are never closed", self.depth),
-                    ));
-                }
-                return Ok(());
-            }
-            match src[self.pos] {
-                b'{' => {
-                    self.depth += 1;
-                    self.pos += 1;
-                }
-                b'}' => {
-                    if self.depth == 0 {
-                        return Err(Error::format(
-                            self.what,
-                            format!("closing brace without an opening brace at byte {}", self.pos),
-                        ));
-                    }
-                    self.depth -= 1;
-                    self.pos += 1;
-                    if !at_top && self.depth == stop_depth {
-                        return Ok(());
-                    }
-                }
-                b'"' => {
-                    let open = self.pos;
-                    self.pos = skip_quoted(src, open, end).ok_or_else(|| {
-                        Error::format(self.what, format!("text in quotes never ends, from byte {open}"))
-                    })?;
-                }
-                _ => self.pos = skip_bare(src, self.pos, end),
             }
         }
     }
@@ -419,11 +364,17 @@ impl<'a> Cursor<'a> {
 }
 
 pub fn unescape(raw: &[u8]) -> String {
+    let mut out = String::new();
+    unescape_into(&mut out, raw);
+    out
+}
+
+pub(crate) fn unescape_into(out: &mut String, raw: &[u8]) {
     let text = String::from_utf8_lossy(raw);
     if !text.contains('\\') {
-        return text.into_owned();
+        out.push_str(&text);
+        return;
     }
-    let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
@@ -437,7 +388,15 @@ pub fn unescape(raw: &[u8]) -> String {
             None => out.push('\\'),
         }
     }
-    out
+}
+
+pub(crate) fn escape_into(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
 }
 
 fn skip_trivia(src: &[u8], mut pos: usize, end: usize) -> usize {
@@ -685,6 +644,76 @@ mod tests {
         ] {
             let mut c = Cursor::new(bad, "test");
             assert!(c.read_document(|_, _, _| Ok(())).is_err(), "{bad:?}");
+        }
+    }
+
+    fn read_all(src: &[u8]) -> (Vec<String>, std::result::Result<(), String>) {
+        fn visit<'a>(c: &mut Cursor<'a>, key: &'a [u8], val: CursorVal<'a>, seen: &mut Vec<String>) -> Result<()> {
+            let value = match val {
+                CursorVal::Str(value) => value,
+                CursorVal::Block => {
+                    let block = c.read_block(|c, k, v| visit(c, k, v, seen))?;
+                    &block.src[block.start - 1..=block.end]
+                }
+            };
+            seen.push(format!("{}={}", text(key), text(value)));
+            Ok(())
+        }
+        let mut seen = Vec::new();
+        let read = Cursor::new(src, "test").read_document(|c, k, v| visit(c, k, v, &mut seen));
+        (seen, read.map_err(|e| e.to_string()))
+    }
+
+    #[test]
+    fn a_block_without_a_key_at_the_top_ends_the_pairs_and_the_rest_is_still_checked() {
+        let good = "a 1 { x { y \"}\" } // }\n } b 2 c { d 3 }";
+        assert_eq!(read_all(good.as_bytes()), (vec!["a=1".to_string()], Ok(())));
+        assert_eq!(Block::document(good.as_bytes()).pairs().count(), 1);
+        assert_eq!(read_all("{}".repeat(100_000).as_bytes()), (vec![], Ok(())));
+        let mut cursor = Cursor::new(good.as_bytes(), "test");
+        let mut pairs = 0;
+        for _ in 0..2 {
+            cursor.read_document(|_, _, _| { pairs += 1; Ok(()) }).unwrap();
+        }
+        assert_eq!(pairs, 1, "asked again, the cursor is at the end");
+
+        for (bad, why) in [
+            ("a 1 { x ", "1 opening brace(s) are never closed"),
+            ("a 1 { x { } ", "1 opening brace(s) are never closed"),
+            ("a 1 { \"x }", "text in quotes never ends, from byte 6"),
+            ("a 1 { } }", "closing brace without an opening brace at byte 8"),
+            ("a 1 { } b { } }", "closing brace without an opening brace at byte 14"),
+            ("a 1 { } b { c { ", "2 opening brace(s) are never closed"),
+            ("a 1 { } b \"2", "text in quotes never ends, from byte 10"),
+        ] {
+            let (seen, read) = read_all(bad.as_bytes());
+            let error = read.unwrap_err();
+            assert_eq!(seen, ["a=1"], "{bad}");
+            assert!(error.contains(why), "{bad}: {error}");
+            assert_eq!(error, validate(bad.as_bytes(), "test").unwrap_err().to_string(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_block_without_a_key_inside_another_ends_the_pairs_of_that_one_alone() {
+        let good = "r { a 1 deep { b 2 { x 3 } c { d \"}\" } // }\n } e 4 { } f 5 } after 6";
+        let deep = "{ b 2 { x 3 } c { d \"}\" } // }\n }";
+        let all = ["a=1", "b=2", &format!("deep={deep}"), "e=4", &format!("r={}", &good[2..good.len() - 8]), "after=6"];
+        assert_eq!(read_all(good.as_bytes()), (all.map(str::to_string).to_vec(), Ok(())));
+        assert_eq!(Block::document(good.as_bytes()).block("r").unwrap().pairs().count(), 3);
+
+        for (bad, why) in [
+            ("r { a 1 { x ", "2 opening brace(s) are never closed"),
+            ("r { a 1 { x } ", "1 opening brace(s) are never closed"),
+            ("r { a 1 { x } b { c { ", "3 opening brace(s) are never closed"),
+            ("r { a 1 { x } \"b } ", "text in quotes never ends, from byte 14"),
+            ("r { a 1 { \"x } } ", "text in quotes never ends, from byte 10"),
+        ] {
+            let (seen, read) = read_all(bad.as_bytes());
+            let error = read.unwrap_err();
+            assert_eq!(seen, ["a=1"], "{bad}");
+            assert!(error.contains(why), "{bad}: {error}");
+            assert_eq!(error, validate(bad.as_bytes(), "test").unwrap_err().to_string(), "{bad}");
         }
     }
 }

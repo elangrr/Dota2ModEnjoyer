@@ -9,6 +9,19 @@ fn like() -> Vec<u8> {
     block
 }
 
+fn packed(plain: &[u8], blocks: u32, tail: &[u8]) -> Vec<u8> {
+    let (mut numbers, first, second) = unpacked(plain).unwrap();
+    let (first, second) = (lz4::pack(&first), lz4::pack(&second));
+    numbers[Header::COMPRESSION] = LZ4;
+    numbers[1] = 0x4000_0000;
+    numbers[Header::BLOCKS] = blocks;
+    numbers[Header::FIRST_PACKED] = first.len() as u32;
+    numbers[Header::SECOND_PACKED] = second.len() as u32;
+    numbers[Header::TOTAL_PACKED] = (first.len() + second.len()) as u32;
+    let numbers: Vec<u8> = numbers.iter().flat_map(|number| number.to_le_bytes()).collect();
+    [&plain[..20], &numbers, &first, &second, tail].concat()
+}
+
 pub(crate) fn text(value: &str) -> Value {
     Value::String(Some(value.to_string()))
 }
@@ -84,20 +97,7 @@ fn the_header_says_how_much_of_each_there_is() {
 #[test]
 fn an_lz4_compressed_block_is_read_and_written_back_uncompressed() {
     let plain = write(&events(), &like()).unwrap();
-    let (mut numbers, first, second) = unpacked(&plain).unwrap();
-    let (first_packed, second_packed) = (lz4::pack(&first), lz4::pack(&second));
-    numbers[Header::COMPRESSION] = LZ4;
-    numbers[1] = 0x4000_0000;
-    numbers[Header::FIRST_PACKED] = first_packed.len() as u32;
-    numbers[Header::SECOND_PACKED] = second_packed.len() as u32;
-    numbers[Header::TOTAL_PACKED] = (first_packed.len() + second_packed.len()) as u32;
-    let mut packed = plain[..20].to_vec();
-    for number in numbers {
-        packed.extend_from_slice(&number.to_le_bytes());
-    }
-    packed.extend_from_slice(&first_packed);
-    packed.extend_from_slice(&second_packed);
-
+    let packed = packed(&plain, 0, &[]);
     assert_eq!(read(&packed).unwrap(), events());
     assert_eq!(write(&read(&packed).unwrap(), &packed).unwrap(), plain);
 }
@@ -115,18 +115,28 @@ fn a_string_is_listed_once_where_it_is_first_used() {
 
 #[test]
 fn values_of_another_version_or_compression_are_refused() {
-    let mut block = write(&events(), &like()).unwrap();
-    block[0] = 4;
-    assert!(read(&block).is_err());
-    let mut other = like();
-    other[20] = 2;
-    assert!(write(&events(), &other).is_err());
+    let block = write(&events(), &like()).unwrap();
+    for (at, byte) in [(0, 4), (20, 2)] {
+        let mut other = block.clone();
+        other[at] = byte;
+        assert!(read(&other).is_err());
+    }
 }
 
 #[test]
 fn values_cut_short_are_refused() {
     let block = write(&events(), &like()).unwrap();
     assert!(read(&block[..block.len() - 1]).is_err());
+}
+
+#[test]
+fn a_block_that_is_refused_is_not_called_a_kind_of_file_it_may_not_be() {
+    let fifth = write(&events(), &like()).unwrap();
+    let fourth = earlier::Document::made(4, UNPACKED, object(&[("a", text("b"))])).write().unwrap();
+    for block in [fifth, fourth] {
+        let told = decode_block(&block[..block.len() - 1]).unwrap_err().to_string();
+        assert!(told.contains("a compiled file of the game's"), "{told}");
+    }
 }
 
 #[test]
@@ -145,39 +155,16 @@ fn bytes_packed_as_lz4_unpack_to_themselves() {
     }
 }
 
-fn compiled_in(values: &Value, data_last: bool) -> Vec<u8> {
-    file_with(&write(values, &like()).unwrap(), data_last)
-}
-
 pub(crate) fn file_with(data: &[u8], data_last: bool) -> Vec<u8> {
-    let other = b"RED2 editing info".to_vec();
-    let data = data.to_vec();
-    let mut blocks = vec![(b"RED2", &other), (b"DATA", &data)];
+    let mut blocks = [(b"RED2", 16, b"RED2 editing info".as_slice()), (b"DATA", 16, data)];
     if !data_last {
         blocks.reverse();
     }
-    let mut file = vec![0; 16 + 24];
-    file[4..6].copy_from_slice(&12u16.to_le_bytes());
-    file[6..8].copy_from_slice(&1u16.to_le_bytes());
-    file[8..12].copy_from_slice(&8u32.to_le_bytes());
-    file[12..16].copy_from_slice(&2u32.to_le_bytes());
-    let mut at = 48;
-    for (index, (name, block)) in blocks.into_iter().enumerate() {
-        let entry = 16 + 12 * index;
-        file[entry..entry + 4].copy_from_slice(name);
-        file[entry + 4..entry + 8].copy_from_slice(&((at - entry - 4) as u32).to_le_bytes());
-        file[entry + 8..entry + 12].copy_from_slice(&(block.len() as u32).to_le_bytes());
-        file.resize(at, 0);
-        file.extend_from_slice(block);
-        at = file.len().div_ceil(16) * 16;
-    }
-    let len = file.len() as u32;
-    file[0..4].copy_from_slice(&len.to_le_bytes());
-    file
+    crate::resource::tests::build_multi_block_file(&blocks)
 }
 
 pub(crate) fn compiled(values: &Value) -> Vec<u8> {
-    compiled_in(values, true)
+    file_with(&write(values, &like()).unwrap(), true)
 }
 
 #[test]
@@ -200,7 +187,7 @@ fn a_compiled_file_gets_other_values_and_keeps_the_rest() {
 
 #[test]
 fn a_compiled_file_whose_values_are_not_last_is_refused() {
-    let file = compiled_in(&events(), false);
+    let file = file_with(&write(&events(), &like()).unwrap(), false);
     assert!(Compiled::parse(&file).is_err());
 }
 
@@ -246,28 +233,8 @@ fn replace_strings_rejects_compressed_trailing_blocks_and_v1_blocks() {
     assert!(replace_strings_same_len(b"VKV\x03rest", &map).is_err());
 
     let plain = write(&events(), &like()).unwrap();
-    let (mut numbers, first, second) = unpacked(&plain).unwrap();
-    let (first_packed, second_packed) = (lz4::pack(&first), lz4::pack(&second));
-    numbers[Header::COMPRESSION] = LZ4;
-    numbers[1] = 0x4000_0000;
-    numbers[Header::FIRST_PACKED] = first_packed.len() as u32;
-    numbers[Header::SECOND_PACKED] = second_packed.len() as u32;
-    numbers[Header::TOTAL_PACKED] = (first_packed.len() + second_packed.len()) as u32;
-
-    let build_v5 = |nums: &[u32; 25], tail: &[u8]| {
-        let mut out = plain[..20].to_vec();
-        for n in nums {
-            out.extend_from_slice(&n.to_le_bytes());
-        }
-        out.extend_from_slice(&first_packed);
-        out.extend_from_slice(&second_packed);
-        out.extend_from_slice(tail);
-        out
-    };
-    let mut with_blocks = numbers;
-    with_blocks[Header::BLOCKS] = 1;
-    assert!(replace_strings_same_len(&build_v5(&with_blocks, &[]), &map).is_err());
-    assert!(replace_strings_same_len(&build_v5(&numbers, &[1, 2, 3, 4]), &map).is_err());
+    assert!(replace_strings_same_len(&packed(&plain, 1, &[]), &map).is_err());
+    assert!(replace_strings_same_len(&packed(&plain, 0, &[1, 2, 3, 4]), &map).is_err());
 
     let earlier_doc = earlier::Document::made(2, LZ4, object(&[("ref", text("sounds/a.vsnd"))])).write().unwrap();
     let mut earlier_blocks = earlier_doc.clone();
@@ -464,19 +431,7 @@ fn replace_strings_supports_variable_length_rewrites_across_v2_to_v5_including_s
         ("m_sideDoubles", Value::Typed(kind::SIDE_ARRAY, kind::DOUBLE, vec![Value::Double(1.25), Value::Double(-3.5)])),
     ]);
     let v5_block = encode_block_uncompressed(guid, &v5_val).unwrap();
-    let (mut nums, f, s) = unpacked(&v5_block).unwrap();
-    let (fp, sp) = (lz4::pack(&f), lz4::pack(&s));
-    nums[Header::COMPRESSION] = LZ4;
-    nums[1] = 0x4000_0000;
-    nums[Header::FIRST_PACKED] = fp.len() as u32;
-    nums[Header::SECOND_PACKED] = sp.len() as u32;
-    nums[Header::TOTAL_PACKED] = (fp.len() + sp.len()) as u32;
-    let mut v5_lz4 = v5_block[..20].to_vec();
-    for n in nums {
-        v5_lz4.extend_from_slice(&n.to_le_bytes());
-    }
-    v5_lz4.extend_from_slice(&fp);
-    v5_lz4.extend_from_slice(&sp);
+    let v5_lz4 = packed(&v5_block, 0, &[]);
 
     let updated = replace_strings(&v5_lz4, &map).unwrap().expect("must rewrite");
     let decoded = decode_block(&updated).unwrap().value;
@@ -508,5 +463,77 @@ fn replace_strings_supports_variable_length_rewrites_across_v2_to_v5_including_s
         assert_eq!(decoded.get("m_other"), Some(&text("materials/s.vmat")));
         assert_eq!(decoded.get("m_num"), Some(&Value::Double(42.5)));
         assert!(replace_strings(&updated, &map).unwrap().is_none());
+    }
+}
+
+fn renumber(block: &mut [u8], at: usize, change: impl Fn(u32) -> u32) {
+    let number = change(u32_at(block, at).unwrap());
+    block[at..at + 4].copy_from_slice(&number.to_le_bytes());
+}
+
+#[test]
+fn a_replacement_of_the_same_length_changes_that_string_alone() {
+    let map = HashMap::from([("sounds/a.vsnd".to_string(), "sounds/z.vsnd".to_string())]);
+    let expected = |block: &[u8]| {
+        let mut block = block.to_vec();
+        let at = block.windows(14).position(|bytes| bytes == b"sounds/a.vsnd\0").unwrap();
+        block[at + 7] = b'z';
+        block
+    };
+    let same_len = |block: &[u8]| replace_strings_same_len(block, &map).unwrap().unwrap();
+    let field = |field: usize| 20 + 4 * field;
+
+    let fifth = write(&events(), &like()).unwrap();
+    assert_eq!(same_len(&fifth), expected(&fifth));
+    assert_eq!(same_len(&packed(&fifth, 0, &[])), expected(&fifth));
+    assert_eq!(replace_strings(&fifth, &map).unwrap().unwrap(), expected(&fifth));
+
+    let mut with_tail = [&fifth[..], &[1, 2, 3, 4, 5]].concat();
+    renumber(&mut with_tail, field(Header::BLOCKS), |_| 1);
+    renumber(&mut with_tail, field(Header::TOTAL), |total| total + 5);
+    renumber(&mut with_tail, field(Header::TOTAL_PACKED), |total| total + 5);
+    assert_eq!(same_len(&with_tail), expected(&with_tail));
+    let general = replace_strings(&with_tail, &map).unwrap().unwrap();
+    assert_eq!(&general[HEADER..], &expected(&with_tail)[HEADER..], "the general way keeps them too, and counts anew");
+    assert_eq!(u32_at(&general, field(Header::TOTAL)).unwrap(), u32_at(&fifth, field(Header::TOTAL)).unwrap());
+
+    let mut unknown = with_tail.clone();
+    renumber(&mut unknown, field(Header::FIRST_INTS), |_| 0);
+    let mut unended = with_tail.clone();
+    renumber(&mut unended, field(Header::STRING_BYTES), |bytes| bytes - 1);
+    for block in [unknown, unended] {
+        assert_eq!(same_len(&block), expected(&block));
+        assert!(replace_strings(&block, &map).is_err());
+    }
+
+    for version in 2..=4u8 {
+        let made = |compression| earlier::Document::made(version, compression, object(&[("ref", text("sounds/a.vsnd")), ("n", Value::Double(2.5))])).write().unwrap();
+        let mut block = made(UNPACKED);
+        assert_eq!(same_len(&made(LZ4)), expected(&block), "v{version}");
+        if version == 4 {
+            block.splice(72..72, [9; 8]);
+            renumber(&mut block, 64, |_| 4);
+            renumber(&mut block, 48, |size| size + 8);
+            renumber(&mut block, 52, |size| size + 8);
+        }
+        renumber(&mut block, 56, |_| 1);
+        block.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(same_len(&block), expected(&block), "v{version}");
+        assert_eq!(replace_strings(&block, &map).unwrap().unwrap(), expected(&block), "v{version}");
+    }
+}
+
+#[test]
+fn only_a_replacement_of_any_length_may_be_of_another_length() {
+    let map = HashMap::from([("sounds/a.vsnd".to_string(), "sounds/longer.vsnd".to_string())]);
+    let mut blocks = vec![write(&events(), &like()).unwrap()];
+    blocks.extend((2..=4).map(|version| earlier::Document::made(version, LZ4, object(&[("ref", text("sounds/a.vsnd")), ("other", text("sounds/b.vsnd"))])).write().unwrap()));
+    for block in blocks {
+        let told = replace_strings_same_len(&block, &map).unwrap_err().to_string();
+        assert!(told.contains("sounds/longer.vsnd does not match length of sounds/a.vsnd"), "v{}: {told}", block[0]);
+        let mut found = Vec::new();
+        let changed = decode_block(&replace_strings(&block, &map).unwrap().unwrap()).unwrap().value;
+        changed.for_each_string(&mut |_, text| found.push(text.to_string()));
+        assert!(found.iter().any(|text| text == "sounds/longer.vsnd") && !found.iter().any(|text| text == "sounds/a.vsnd"), "v{}", block[0]);
     }
 }

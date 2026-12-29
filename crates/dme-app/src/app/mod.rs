@@ -1,4 +1,5 @@
 mod actions;
+mod compatibility;
 mod history;
 mod chrome;
 mod sheets;
@@ -41,6 +42,7 @@ use crate::views::loadout::{Page, Row};
 use crate::views::{self, dim, title_bar};
 use crate::worker::{Failure, GameState, Job, Worker};
 
+pub(crate) use actions::settled_picks;
 use chrome::primary;
 use sync::{MOST_MENDS, active_shop_builds};
 
@@ -73,6 +75,7 @@ impl From<StartupTab> for Tab {
 
 pub(super) enum Sheet {
     Setup(Box<setup::Panel>),
+    Compatibility(compatibility::SheetState),
     Help,
     Settings {
         pool: views::settings::PoolState,
@@ -119,13 +122,14 @@ pub(super) struct Banner {
     pub title: Option<String>,
     pub undo: Option<Loadout>,
     pub update: bool,
+    pub compatibility: bool,
     pub sticky: bool,
     pub since: Option<f64>,
 }
 
 impl Banner {
     pub(super) fn new(tone: Tone, text: impl Into<String>) -> Banner {
-        Banner { tone, text: text.into(), details: None, title: None, undo: None, update: false, sticky: false, since: None }
+        Banner { tone, text: text.into(), details: None, title: None, undo: None, update: false, compatibility: false, sticky: false, since: None }
     }
 
     pub(super) fn stays(&self) -> Option<f64> {
@@ -157,7 +161,9 @@ pub(super) struct ShopBuildsKey {
 
 impl ShopBuildsKey {
     pub(super) fn of(rank: Rank, role: Option<Role>, builds: &Builds) -> ShopBuildsKey {
-        ShopBuildsKey { rank, role, made: builds.made, patch_hash: fnv1a_str(&builds.patch) }
+        let mut patch_hash = views::FNV_OFFSET;
+        views::fnv1a_bytes(&mut patch_hash, builds.patch.as_bytes());
+        ShopBuildsKey { rank, role, made: builds.made, patch_hash }
     }
 }
 
@@ -179,51 +185,23 @@ impl FactsCache {
         }
         let in_game = game.is_some_and(|game| game.shows(loadout.picks(), loadout.effects_for(), shop_tag));
         let reach_nobody = apply::reach_nobody(loadout.picks(), loadout.effects_for());
-        match &mut self.key {
-            Some((cached_loadout, cached_game, cached_tag)) => {
-                *cached_loadout = loadout_rev;
-                *cached_game = game_rev;
-                cached_tag.clear();
-                cached_tag.push_str(shop_tag);
-            }
-            None => self.key = Some((loadout_rev, game_rev, shop_tag.to_string())),
-        }
+        self.key = Some((loadout_rev, game_rev, shop_tag.to_string()));
         self.in_game = in_game;
         self.reach_nobody = reach_nobody;
         (in_game, reach_nobody)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartupFrameGate {
-    RequestFollowUp,
-    ClearRecovery,
-    Done,
-}
-
-fn advance_startup_frame(frames_drawn: &mut u8) -> StartupFrameGate {
-    match *frames_drawn {
-        0 => {
-            *frames_drawn = 1;
-            StartupFrameGate::RequestFollowUp
-        }
-        1 => {
-            *frames_drawn = 2;
-            StartupFrameGate::ClearRecovery
-        }
-        _ => StartupFrameGate::Done,
-    }
-}
-
 fn finish_startup_frame(frames_drawn: &mut u8, data_dir: &Path, request_repaint: impl FnOnce(), clear_making_window: impl FnOnce()) {
-    match advance_startup_frame(frames_drawn) {
-        StartupFrameGate::RequestFollowUp => request_repaint(),
-        StartupFrameGate::ClearRecovery => {
+    match *frames_drawn {
+        0 => request_repaint(),
+        1 => {
             let _ = std::fs::remove_file(data_dir.join(crate::TRYING_GLASS_FILE));
             clear_making_window();
         }
-        StartupFrameGate::Done => {}
+        _ => return,
     }
+    *frames_drawn += 1;
 }
 
 struct Recovery {
@@ -242,8 +220,14 @@ impl Recovery {
     }
 }
 
+struct NoSettings {
+    look_at: f64,
+    asked: Option<String>,
+}
+
 pub struct App {
     recovery: Option<Recovery>,
+    no_settings: Option<NoSettings>,
     pub(super) options: Options,
     pub(super) data_dir: PathBuf,
     pub(super) settings: Settings,
@@ -275,13 +259,14 @@ pub struct App {
     pub(super) archive_stamp: crate::worker::FileStamp,
     pub(super) reading_again: bool,
     pub(super) read_again: (String, u32),
+    pub(super) ask_again_at: Option<f64>,
 
     pub(super) tab: Tab,
     pub(super) hero: Option<String>,
     hero_search: String,
     pub(super) found: views::heroes::Found,
     pub(super) presets: Presets,
-    pub(super) preset_name: String,
+    pub(super) preset_bar: views::picks::PresetBar,
     hero_filter: views::heroes::Filter,
     hero_row: Row,
     world_row: Row,
@@ -300,6 +285,7 @@ pub struct App {
     han_in: bool,
     pub(super) rarities_asked: BTreeSet<usize>,
     pub(super) sheet: Option<Sheet>,
+    compatibility: compatibility::State,
     history: history::History,
     pub(super) whats_new: Option<Vec<changelog::Version>>,
     look: (theme::Theme, Option<egui::Theme>),
@@ -316,13 +302,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(creation: &eframe::CreationContext<'_>, options: Options, mut settings: Settings, glass: bool) -> App {
+    pub fn new(creation: &eframe::CreationContext<'_>, options: Options, settings: Settings, glass: bool) -> App {
         let ctx = &creation.egui_ctx;
         let data_dir = options.data_dir.clone().unwrap_or_else(engine::default_data_dir);
-        let language = lang::initial(settings.language.as_deref(), theme::han_font().is_some());
-        lang::choose(language.code);
-        let first_start = settings.language.is_none();
-        settings.language = Some(language.code.to_string());
+        let language = lang::current();
         let han = language.letters == lang::Letters::Han || options.game_language.as_deref().is_some_and(|game| game.contains("chinese"));
         let han_in = theme::install_fonts(ctx, han);
         theme::apply(ctx, settings.theme);
@@ -340,24 +323,9 @@ impl App {
         let updater = Updater::start(&options, ctx);
         let numbers = numbers::draft_numbers(&options, &data_dir);
         let builds = numbers::hero_builds(&options, &data_dir);
-        let before = version_before(options.updated_from.as_deref(), &settings, options.screenshot.is_some());
-        let whats_new = before.map(|before| changelog::since(&before, VERSION)).filter(|news| !news.is_empty());
-        let updated = options.updated_from.as_deref().is_some_and(|before| before != VERSION);
-        let mut banner = (updated && whats_new.is_none()).then(|| Banner::new(Tone::Good, tr!(AppUpdated, version = VERSION)));
-        if let Some(details) = crash::left_from_last_time(&data_dir) {
-            banner = Some(Banner::failure(Failure { sentence: tr!(ClosedLastTime).to_string(), english: tr_en!(ClosedLastTime).to_string(), details }));
-        }
-        let (found, last_found_changed) = resolve_dota(options.dota.as_deref(), &mut settings, DotaInstall::find);
-        let mut persist_settings = last_found_changed && options.screenshot.is_none();
-        if whats_new.is_none() && options.screenshot.is_none() && (settings.seen_version.as_deref() != Some(VERSION) || first_start) {
-            settings.seen_version = Some(VERSION.to_string());
-            persist_settings = true;
-        }
-        if persist_settings {
-            let _ = settings.save(&data_dir.join(SETTINGS_FILE));
-        }
-
-        let initial_tab = if options.screenshot.is_some() { Tab::Heroes } else { Tab::from(settings.startup_tab) };
+        let banner = crash::left_from_last_time(&data_dir)
+            .map(|details| Banner::failure(Failure { sentence: tr!(ClosedLastTime).to_string(), english: tr_en!(ClosedLastTime).to_string(), details }));
+        let no_settings = settings.unread.is_some().then_some(NoSettings { look_at: 0.0, asked: None });
         let mut app = App {
             options,
             data_dir,
@@ -388,13 +356,15 @@ impl App {
             archive_stamp: None,
             reading_again: false,
             read_again: (String::new(), 0),
-            tab: initial_tab,
+            ask_again_at: None,
+            tab: Tab::Heroes,
             hero: None,
             hero_search: String::new(),
             found: views::heroes::Found::default(),
             presets: Presets::default(),
             recovery: None,
-            preset_name: String::new(),
+            no_settings,
+            preset_bar: Default::default(),
             hero_filter: views::heroes::Filter::default(),
             hero_row: Row::Sets,
             world_row: Row::Sets,
@@ -413,8 +383,9 @@ impl App {
             han_in,
             rarities_asked: BTreeSet::new(),
             sheet: None,
+            compatibility: compatibility::State::default(),
             history: history::History::default(),
-            whats_new,
+            whats_new: None,
             look,
             backdrop,
             frames_drawn: 0,
@@ -425,11 +396,60 @@ impl App {
             pictures: Pictures::new(ctx),
             script,
         };
-        match found {
-            Ok(dota) => app.connect(dota, ctx),
-            Err(error) => app.find_error = Some(crate::lang::words::error(&error, Path::new(""))),
+        if app.no_settings.is_none() {
+            app.begin(ctx);
         }
         app
+    }
+
+    fn begin(&mut self, ctx: &egui::Context) {
+        let language = lang::initial(self.settings.language.as_deref(), theme::han_font().is_some());
+        lang::choose(language.code);
+        if language.letters == lang::Letters::Han && !self.han_in {
+            self.han_in = theme::install_fonts(ctx, true);
+        }
+        let first_start = self.settings.language.replace(language.code.to_string()).is_none();
+        let picture_only = self.options.screenshot.is_some();
+        let before = version_before(self.options.updated_from.as_deref(), &self.settings, picture_only);
+        self.whats_new = before.map(|before| changelog::since(&before, VERSION)).filter(|news| !news.is_empty());
+        let updated = self.options.updated_from.as_deref().is_some_and(|before| before != VERSION);
+        if updated && self.whats_new.is_none() && self.banner.is_none() {
+            self.banner = Some(Banner::new(Tone::Good, tr!(AppUpdated, version = VERSION)));
+        }
+        if !picture_only {
+            self.tab = Tab::from(self.settings.startup_tab);
+        }
+        let (found, last_found_changed) = resolve_dota(self.options.dota.as_deref(), &mut self.settings, DotaInstall::find);
+        let mut persist_settings = last_found_changed && !picture_only;
+        if self.whats_new.is_none() && !picture_only && (self.settings.seen_version.as_deref() != Some(VERSION) || first_start) {
+            self.settings.seen_version = Some(VERSION.to_string());
+            persist_settings = true;
+        }
+        if persist_settings {
+            self.settings.save_at_the_start(&self.data_dir.join(SETTINGS_FILE));
+        }
+        match found {
+            Ok(dota) => self.connect(dota, ctx),
+            Err(error) => self.find_error = Some(crate::lang::words::error(&error, Path::new(""))),
+        }
+    }
+
+    fn begin_without_settings(&mut self, ctx: &egui::Context) {
+        if self.settings.read_again(&self.data_dir.join(SETTINGS_FILE)).is_err() {
+            let shown = self.no_settings.as_ref().and_then(|waiting| waiting.asked.as_deref()).unwrap_or_default();
+            if self.folder_text != shown {
+                let folder = PathBuf::from(self.folder_text.trim().trim_matches('"'));
+                if let Err(error) = DotaInstall::at(&folder) {
+                    self.find_error = Some(crate::lang::words::error(&error, &folder));
+                    return;
+                }
+                self.settings.dota_folder = Some(folder);
+            }
+            self.save_settings();
+        }
+        self.no_settings = None;
+        self.begin(ctx);
+        self.settings.changes_start_here();
     }
 
     fn connect(&mut self, dota: DotaInstall, ctx: &egui::Context) {
@@ -452,6 +472,7 @@ impl App {
             }
         };
         self.history = history::History::open(&self.data_dir, &self.loadout);
+        self.compatibility.open(&self.data_dir);
         self.saved = self.loadout.clone();
         self.loadout_rev = self.loadout_rev.wrapping_add(1);
         let never_saved = self.loadout != Loadout::default() && !engine.loadout_file().exists();
@@ -552,6 +573,7 @@ impl App {
                 }
             }
             Some("setup") => self.open_setup(false),
+            Some("compatibility") => self.open_compatibility(None),
             Some("history") => self.open_setup(true),
             Some("help") => self.sheet = Some(Sheet::Help),
             Some("settings") => self.sheet = Some(Sheet::settings(false)),
@@ -586,7 +608,7 @@ impl App {
         };
         let half_undone = mods.is_half_undone();
         let may_write = self.options.screenshot.is_none() || self.options.dota.is_some();
-        let undone = self.settings.auto_mend
+        let undone = self.mends_by_itself()
             && self.game.as_ref().is_some_and(|game| {
                 let (tries, _, given_up) = self.mend_tries(game);
                 (half_undone || game.undone) && tries < MOST_MENDS && !given_up && may_write
@@ -625,30 +647,16 @@ impl App {
     }
 
     fn type_to_search(&mut self, ctx: &egui::Context) {
-        if self.catalog.is_none()
-            || self.modal_open()
-            || self.tab == Tab::Picks
-            || ctx.memory(|memory| memory.has_focus(views::effect_search_id()))
-        {
+        if self.catalog.is_none() || self.modal_open() || self.tab == Tab::Picks {
             return;
         }
-        let (typed, erased, escaped) = ctx.input(|input| {
-            let typed = input.events.iter().any(|event| matches!(event, egui::Event::Text(text) if !text.trim().is_empty()));
-            (typed, input.key_pressed(egui::Key::Backspace), input.key_pressed(egui::Key::Escape))
-        });
         let search = match self.tab {
             Tab::Heroes if self.hero.is_none() => &mut self.hero_search,
             Tab::Draft => &mut self.draft.search,
             Tab::Builds => &mut self.build.search,
             _ => &mut self.item_search,
         };
-        if escaped && !egui::Popup::is_any_open(ctx) {
-            search.clear();
-        }
-        let for_the_box = typed || (erased && !search.is_empty());
-        if for_the_box && !ctx.memory(|memory| memory.has_focus(views::search_id())) {
-            ctx.memory_mut(|memory| memory.request_focus(views::search_id()));
-        }
+        views::type_to_search(ctx, search);
     }
 
     fn run_script(&mut self, ctx: &egui::Context) {
@@ -695,7 +703,7 @@ impl App {
             Tab::Builds => self.builds_page(ui, &catalog),
             Tab::Picks => {
                 let can_apply = self.facts(ui.ctx()).can_play();
-                let answer = views::picks::show(ui, &catalog, &mut self.loadout, &mut self.pictures, self.presets.all(), &mut self.preset_name, self.game.as_ref(), can_apply);
+                let answer = views::picks::show(ui, &catalog, &mut self.loadout, &mut self.pictures, &self.presets, &mut self.preset_bar, self.game.as_ref(), can_apply);
                 if answer.history {
                     self.open_setup(true);
                 } else if answer.apply {
@@ -703,7 +711,11 @@ impl App {
                 }
                 self.picks_changed |= answer.changed;
                 if answer.save {
-                    self.save_preset();
+                    self.save_preset(None);
+                } else if let Some(place) = answer.replace_preset {
+                    self.save_preset(Some(place));
+                } else if let Some((place, name)) = answer.rename_preset {
+                    self.rename_preset(place, &name);
                 } else if let Some(place) = answer.use_preset {
                     self.use_preset(&catalog, place);
                 } else if let Some(place) = answer.forget_preset {
@@ -711,7 +723,7 @@ impl App {
                 } else if answer.share {
                     let picks = self.loadout.picks().to_vec();
                     self.share(ui.ctx(), None, &picks, tr!(SharedMine, count = picks.len()));
-                } else if let Some(preset) = answer.share_preset.and_then(|place| self.presets.get(place)).cloned() {
+                } else if let Some(preset) = answer.share_preset.and_then(|place| self.presets.all().get(place)).cloned() {
                     self.share(ui.ctx(), Some(&preset.name), &preset.picks, tr!(SharedPreset, name = preset.name));
                 } else if answer.take_code {
                     self.sheet = Some(Sheet::share());
@@ -767,7 +779,6 @@ impl App {
                 dme_core::fsutil::recover_saved::<Loadout>(&problem.path, previous)
             };
             if let Err(error) = result {
-                ui.label(crate::lang::words::error(&error, Path::new("")));
                 self.banner = Some(Banner::new(Tone::Warn, crate::lang::words::error(&error, Path::new(""))));
                 return;
             }
@@ -775,6 +786,39 @@ impl App {
         }
         if retry && let Some(engine) = &self.engine {
             self.connect(engine.dota.clone(), ui.ctx());
+        }
+    }
+
+    fn without_settings(&mut self, ui: &mut Ui) {
+        let asked = self.no_settings.as_ref().is_some_and(|waiting| waiting.asked.is_some());
+        let mut go_on = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.23).max(0.0));
+            if !asked {
+                ui.spinner();
+                return;
+            }
+            ui.set_max_width(560.0);
+            ui.label(theme::title(tr!(UnreadableSettings), 22.0));
+            ui.add_space(10.0);
+            ui.label(tr!(UnreadableSettingsHow));
+            ui.add_space(10.0);
+            ui.add(egui::TextEdit::singleline(&mut self.folder_text).desired_width(560.0));
+            if let Some(error) = &self.find_error {
+                ui.label(dim(error));
+            }
+            ui.add_space(16.0);
+            go_on = ui.add(primary(tr!(GoOnWithDefaults))).clicked();
+            ui.add_space(8.0);
+            if ui.button(tr!(OpenDataFolder)).clicked() {
+                self.open_folder(&self.data_dir);
+            }
+            if let Some(why) = &self.settings.unread {
+                ui.label(dim(report::without_the_profile(why)).small());
+            }
+        });
+        if go_on {
+            self.begin_without_settings(ui.ctx());
         }
     }
 
@@ -902,18 +946,31 @@ impl App {
             let button = ui.add_enabled(any, egui::Button::new(tr!(ResetWorld)));
             reset = button.on_hover_text(tr!(ResetWorldHint)).clicked();
             let current = self.loadout.effects_for();
-            let total = catalog.every_hero.len();
-            let count = catalog.every_hero.iter().filter(|(id, _)| current.reaches(id, self.loadout.picks())).count();
+            let heroes = catalog.all_heroes();
+            let (total, count) = (heroes.len(), heroes.iter().filter(|hero| current.reaches(&hero.id, self.loadout.picks())).count());
             let scope = ui.button(tr!(WorldScope, count, total));
             let mut choice = None;
-            egui::Popup::from_toggle_button_response(&scope).show(|ui| {
+            let mut popup = egui::Popup::from_toggle_button_response(&scope).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let (ctx, id) = (ui.ctx().clone(), popup.get_id());
+            let list_open = id.with("list open");
+            if ctx.data_mut(|data| data.remove_temp::<bool>(list_open)).is_some() && ctx.read_response(id).is_some() {
+                popup = popup.open(true);
+            }
+            let shown = popup.show(|ui| {
                 ui.set_width(330.0);
                 ui.label(views::dim(tr!(ScopeNote)).small());
                 ui.separator();
-                egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(290.0).min_scrolled_height(290.0).show(ui, |ui| {
                     choice = views::settings::effects_for(ui, Some(catalog), current);
                 });
             });
+            if shown.is_some_and(|shown| choice.is_some() || !shown.response.should_close()) {
+                if !egui::Popup::is_any_open(&ctx) {
+                    egui::Popup::open_id(&ctx, id);
+                } else if !egui::Popup::is_id_open(&ctx, id) {
+                    ctx.data_mut(|data| data.insert_temp(list_open, true));
+                }
+            }
             if let Some(scope) = choice {
                 self.loadout.set_effects_for(scope);
                 self.picks_changed = true;
@@ -1000,8 +1057,8 @@ impl App {
     }
 
     fn open_source(&mut self) {
-        if !self.open_page(views::draft::SOURCE_PAGE) {
-            self.banner = Some(Banner::new(Tone::Plain, tr!(PageNotOpened, address = views::draft::SOURCE_PAGE)));
+        if !self.open_page(views::widgets::SOURCE_PAGE) {
+            self.banner = Some(Banner::new(Tone::Plain, tr!(PageNotOpened, address = views::widgets::SOURCE_PAGE)));
         }
     }
 
@@ -1020,10 +1077,7 @@ impl App {
             Some(hero) => {
                 let active_role = builds
                     .as_deref()
-                    .and_then(|b| {
-                        let roles = b.roles(hero, self.settings.draft_rank);
-                        self.build.role.filter(|r| roles.contains(r)).or_else(|| roles.first().copied())
-                    })
+                    .and_then(|b| self.build.role_of(&b.roles(hero, self.settings.draft_rank)))
                     .or(self.build.role)
                     .or(self.settings.draft_role)
                     .unwrap_or(Role::Carry);
@@ -1035,23 +1089,8 @@ impl App {
             self.numbers.wanted(ui.ctx());
         }
         let numbers = self.numbers.get().cloned();
-        let shop_tag = active_shop_builds(
-            self.settings.shop_builds,
-            self.shop_builds_cache.as_ref(),
-            builds.as_deref(),
-            self.settings.draft_rank,
-            self.settings.draft_role,
-        )
-        .map(|sb| sb.tag.as_str());
-        let shop_builds_synced = self.settings.shop_builds
-            && shop_tag.is_some_and(|tag| {
-                !tag.is_empty()
-                    && self
-                        .game
-                        .as_ref()
-                        .is_some_and(|game| game.mods == ModState::On && game.package_is_current && game.shop_builds_tag == tag)
-            });
-        let drafted_heroes = if self.build.hero.is_none() { self.draft.drafted_heroes() } else { Vec::new() };
+        let shop_builds_synced = self.shop_builds_in_game();
+        let drafted_heroes = if self.build.hero.is_none() { self.draft.picked() } else { Vec::new() };
         let view = views::builds::View {
             catalog,
             pictures: &mut self.pictures,
@@ -1170,7 +1209,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.pictures.begin_frame();
         theme::paint_backdrop(&ui.ctx().layer_painter(egui::LayerId::background()), ui.ctx().content_rect(), self.backdrop);
-        if self.recovery.is_some() {
+        if self.no_settings.is_some() {
+            egui::CentralPanel::default().show(ui, |ui| self.without_settings(ui));
+            self.footer_top = ui.ctx().content_rect().bottom();
+            self.message(ui.ctx());
+        } else if self.recovery.is_some() {
             egui::CentralPanel::default().show(ui, |ui| self.recover_choices(ui));
             self.footer_top = ui.ctx().content_rect().bottom();
             self.message(ui.ctx());
@@ -1222,7 +1265,6 @@ fn resolve_dota(
         return (Ok(install), false);
     }
     if let Some(cached) = &settings.last_found_dota
-        && settings.dota_folder.as_deref() != Some(cached.as_path())
         && let Ok(install) = DotaInstall::at(cached)
     {
         return (Ok(install), false);
@@ -1247,17 +1289,6 @@ fn version_before(updated_from: Option<&str>, settings: &Settings, picture_only:
         return None;
     }
     Some(settings.seen_version.clone().unwrap_or_default())
-}
-
-fn fnv1a_str(text: &str) -> u64 {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
-    let mut hash = OFFSET;
-    for &byte in text.as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
 }
 
 #[cfg(test)]
@@ -1437,5 +1468,137 @@ mod tests {
         assert_eq!(Tab::from(StartupTab::Heroes), Tab::Heroes);
         assert_eq!(Tab::from(StartupTab::Draft), Tab::Draft);
         assert_eq!(Tab::from(StartupTab::Builds), Tab::Builds);
+    }
+
+    struct WorldPage {
+        ctx: egui::Context,
+        app: App,
+        catalog: Catalog,
+        time: f64,
+        _dir: tempfile::TempDir,
+    }
+
+    impl WorldPage {
+        fn new() -> WorldPage {
+            let hero = |id: &str, name: &str| dme_core::catalog::Hero {
+                id: format!("npc_dota_hero_{id}"),
+                name: name.to_string(),
+                aliases: Vec::new(),
+                attribute: None,
+                picture: None,
+                sets: Vec::new(),
+                slots: Vec::new(),
+            };
+            let mut catalog = Catalog { heroes: vec![hero("axe", "Axe"), hero("zuus", "Zeus")], plain_heroes: vec![hero("bane", "Bane"), hero("kez", "Kez")], ..Catalog::default() };
+            catalog.rebuild_indexes();
+            let (ctx, dir) = (egui::Context::default(), tempfile::tempdir().unwrap());
+            let mut app = chrome::headless::app(&ctx, dir.path(), Settings::default());
+            app.loadout.set_effects_for(EffectsFor::These(vec!["npc_dota_hero_bane".to_string()]));
+            app.item_search = "ward".to_string();
+            WorldPage { ctx, app, catalog, time: 0.0, _dir: dir }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.5;
+            chrome::headless::frame(&self.ctx, self.time, events, |ui| {
+                views::type_to_search(ui.ctx(), &mut self.app.item_search);
+                self.app.world_page(ui, &self.catalog);
+            })
+        }
+
+        fn place(&mut self, text: &str) -> Option<egui::Pos2> {
+            self.frame(Vec::new());
+            chrome::headless::drawn(&self.frame(Vec::new()), text)
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+                self.frame(vec![event]);
+            }
+        }
+
+        fn click(&mut self, text: &str) {
+            let place = self.place(text).unwrap_or_else(|| panic!("{text:?} is not there"));
+            self.click_at(place);
+        }
+
+        fn click_scope(&mut self, count: usize) {
+            self.click(&tr!(WorldScope, count, total = 4));
+        }
+
+        fn open(&mut self) -> (bool, bool) {
+            (self.place(tr!(OnlyChosen)).is_some(), self.place("Zeus").is_some())
+        }
+
+        fn chosen(&self) -> Vec<&str> {
+            match self.app.loadout.effects_for() {
+                EffectsFor::These(heroes) => heroes.iter().map(|hero| hero.trim_start_matches("npc_dota_hero_")).collect(),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn heroes_are_added_and_taken_off_one_after_another_in_the_choice_on_the_world_page() {
+        let mut page = WorldPage::new();
+        page.click_scope(1);
+        assert_eq!(page.open(), (true, false));
+        page.click(tr!(AddHero));
+        assert_eq!(page.open(), (true, true), "the list opens, and the choice it is in stays");
+        page.click("Kez");
+        assert_eq!(page.chosen(), ["bane", "kez"]);
+        assert!(std::mem::take(&mut page.app.picks_changed));
+        assert_eq!(page.open(), (true, false));
+        page.click(tr!(AddHero));
+        page.click("Axe");
+        assert_eq!(page.chosen(), ["bane", "kez", "axe"]);
+        page.click("Bane  ×");
+        assert_eq!(page.chosen(), ["kez", "axe"]);
+        page.click(tr!(EveryHero));
+        assert!(page.app.loadout.effects_for().is_every());
+        page.click(tr!(OnlyChosen));
+        page.click(tr!(AddHero));
+        page.click("Zeus");
+        assert_eq!(page.chosen(), ["zuus"]);
+        assert_eq!(page.open(), (true, false));
+        page.click_scope(1);
+        assert_eq!(page.open(), (false, false));
+    }
+
+    #[test]
+    fn the_choice_of_heroes_on_the_world_page_closes_by_escape_its_button_and_a_click_beside_it() {
+        for with_list in [false, true] {
+            for way in ["Escape", "its button", "a click beside it", "another page"] {
+                let mut page = WorldPage::new();
+                page.click_scope(1);
+                if with_list {
+                    page.click(tr!(AddHero));
+                }
+                assert_eq!(page.open(), (true, with_list), "{way}");
+                match way {
+                    "Escape" => {
+                        let key = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+                        page.frame(vec![key]);
+                    }
+                    "its button" => page.click_scope(1),
+                    "a click beside it" => page.click_at(egui::pos2(640.0, 1300.0)),
+                    _ => {
+                        let ctx = page.ctx.clone();
+                        for _ in 0..3 {
+                            chrome::headless::frame(&ctx, page.time, Vec::new(), |ui| egui::Popup::open_id(ui.ctx(), egui::Id::unique("another")));
+                        }
+                    }
+                }
+                assert_eq!(page.open(), (false, false), "{way}, with the list: {with_list}");
+                assert!(!egui::Popup::is_any_open(&page.ctx), "{way}, with the list: {with_list}");
+                assert_eq!((page.chosen(), page.app.item_search.as_str()), (vec!["bane"], "ward"), "{way}, with the list: {with_list}");
+
+                page.click_scope(1);
+                page.click(tr!(AddHero));
+                page.click("Zeus");
+                assert_eq!(page.chosen(), ["bane", "zuus"], "{way}, with the list: {with_list}");
+            }
+        }
     }
 }

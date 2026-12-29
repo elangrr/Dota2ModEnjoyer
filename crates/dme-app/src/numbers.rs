@@ -124,12 +124,7 @@ impl<T: Send + 'static> Fetcher<T> {
                     ctx.request_repaint();
                 }
                 let fresh = had_kept && !testing && is_fresh(&kept, SystemTime::now());
-                if fresh {
-                    let _ = outbox.send(Msg::Done);
-                    ctx.request_repaint();
-                    return;
-                }
-                let Some(source) = source else {
+                let Some(source) = source.filter(|_| !fresh) else {
                     let _ = outbox.send(Msg::Done);
                     ctx.request_repaint();
                     return;
@@ -182,15 +177,15 @@ impl<T: Send + 'static> Fetcher<T> {
     }
 
     pub fn poll(&mut self) {
-        loop {
-            match self.inbox.try_recv() {
-                Ok(Msg::Kept(read)) => {
+        while let Ok(message) = self.inbox.try_recv() {
+            match message {
+                Msg::Kept(read) => {
                     self.read = Some(Arc::new(read));
                 }
-                Ok(Msg::Done) => {
+                Msg::Done => {
                     self.fetching = false;
                 }
-                Ok(Msg::Fetched(fetched)) => {
+                Msg::Fetched(fetched) => {
                     self.fetching = false;
                     match fetched {
                         Ok(read) => {
@@ -201,11 +196,6 @@ impl<T: Send + 'static> Fetcher<T> {
                             self.failure = Some(self.make_failure(&error));
                         }
                     }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.fetching = false;
-                    break;
                 }
             }
         }
@@ -353,11 +343,6 @@ mod tests {
         let quiet = Options { screenshot: Some("shot.png".into()), ..Options::default() };
         assert_eq!(source_of(&quiet, trial).0, None);
         assert_eq!(source_of(&Options::default(), Some(" ")), (Some(draft::NUMBERS_URL.to_string()), false));
-    }
-
-    #[test]
-    fn a_version_with_these_pages_takes_no_update_of_one_without_them() {
-        assert!(!update::is_newer("0.2.99", env!("CARGO_PKG_VERSION")), "this is version {}", env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

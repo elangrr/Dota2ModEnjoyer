@@ -788,7 +788,7 @@ fn slot_comes_from_the_item_or_its_prefab() {
 #[test]
 fn default_items_and_sets_are_found_per_hero() {
     let game = ItemsGame::parse(SAMPLE.as_bytes()).unwrap();
-    let ids: Vec<&str> = game.default_items("npc_dota_hero_axe").iter().map(|i| i.id).collect();
+    let ids: Vec<&str> = game.hero_slots("npc_dota_hero_axe").iter().map(|(_, i)| i.id).collect();
     assert_eq!(ids, ["2", "4", "8653"]);
     assert_eq!(game.heroes(), ["npc_dota_hero_axe", "npc_dota_hero_bane"]);
 
@@ -1066,9 +1066,6 @@ fn an_item_says_what_sits_in_the_sockets_it_comes_with() {
     for other in ["static socket", "static socket ", "static socket x", "static socket 1 ", "static socket -1", "socket 1", "gem type", ""] {
         assert_eq!(socket_number(other.as_bytes()), None, "{other:?}");
     }
-    assert_eq!(socket_name(3), "static socket 3");
-    assert_eq!(socket_number(socket_name(5).as_bytes()), Some(5));
-    assert_eq!(SOCKETS.into_iter().collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
 }
 
 #[test]
@@ -1129,7 +1126,7 @@ fn cached_item_fields_chained_prefabs_and_default_iterators_match_full_scan() {
     assert_eq!(vanguard.item_name(), Some("#DOTA_Item_Axe_of_the_Vanguard"));
     assert_eq!(vanguard.image_inventory(), Some("econ/items/axe/vanguard_weapon"));
     assert!(vanguard.visuals().is_some());
-    assert!(vanguard.static_attributes().is_none());
+    assert!(vanguard.static_attributes.is_none());
 
     let defaults: Vec<&str> = game.default_item_iter().map(|i| i.id).collect();
     let expected: Vec<&str> = game.items().iter().filter(|i| i.is_default()).map(|i| i.id).collect();
@@ -1210,11 +1207,19 @@ fn non_wearable_prefabs_do_not_fit_hero_slots_while_wearables_and_prefabless_ite
         }
         assert_eq!(ids(&game.items_for(Some(INVOKER), "head")), ["10", "11"]);
         assert_eq!(game.items_to_pick().get(&(INVOKER.to_string(), "head".to_string())).copied(), Some(2));
-        assert_eq!(game.raw_sets_len(), 2);
         assert_eq!(game.item_named("Real Hat").unwrap().id, "10");
         assert_eq!(
             game.hero_default_items().into_iter().map(|(h, i)| (h, i.id)).collect::<Vec<_>>(),
             [(INVOKER, "1")]
         );
+    }
+    let keys = |game: ItemsGame<'_>| game.sets().iter().map(|set| set.key.to_string()).collect::<Vec<_>>();
+    assert_eq!(keys(ItemsGame::parse(text.as_bytes()).unwrap()), ["s1", "s2"]);
+    assert!(keys(ItemsGame::parse_fast(text.as_bytes()).unwrap()).is_empty());
+    let broken = text.replace("\"Real Hat\" \"1\" } }", "\"Real Hat\" \"1\" }");
+    assert_ne!(broken, text);
+    for read in [ItemsGame::parse, ItemsGame::parse_fast] {
+        let error = read(broken.as_bytes()).err().unwrap().to_string();
+        assert!(error.contains("never closed"), "{error}");
     }
 }

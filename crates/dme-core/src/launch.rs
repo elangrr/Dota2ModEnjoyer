@@ -126,10 +126,6 @@ fn is_valid_value_token(token: &str) -> bool {
     bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn is_blocked_flag(lower: &str) -> bool {
-    BLOCKED_CUSTOM_FLAGS.contains(&lower)
-}
-
 pub fn validate_custom_args(raw: &str) -> (Vec<String>, Vec<String>) {
     let mut accepted: Vec<String> = Vec::new();
     let mut rejected: Vec<String> = Vec::new();
@@ -149,7 +145,7 @@ pub fn validate_custom_args(raw: &str) -> (Vec<String>, Vec<String>) {
                 continue;
             }
             let lower = token.to_ascii_lowercase();
-            if is_blocked_flag(&lower) {
+            if BLOCKED_CUSTOM_FLAGS.contains(&lower.as_str()) {
                 rejected.push(token.to_string());
                 continue;
             }
@@ -173,22 +169,10 @@ pub fn validate_custom_args(raw: &str) -> (Vec<String>, Vec<String>) {
     (accepted, rejected)
 }
 
-pub fn settings(low_end: bool) -> &'static [Setting] {
-    if low_end { LOW_END } else { &[] }
-}
-
-pub fn start_dota(settings: &[Setting]) -> Result<()> {
-    spawn_steam(launch_arguments(settings))
-}
-
 pub fn start_dota_with(options: &LaunchOptions) -> Result<()> {
-    spawn_steam(launch_arguments_for(options))
-}
-
-fn spawn_steam(arguments: Vec<String>) -> Result<()> {
     let steam = find_steam(&dota::steam_folders()).ok_or(Error::NoSteam)?;
     Command::new(&steam)
-        .args(arguments)
+        .args(launch_arguments_for(options))
         .spawn()
         .map(drop)
         .map_err(|error| Error::Launch(format!("{} did not start ({error}).", steam.display())))
@@ -196,14 +180,6 @@ fn spawn_steam(arguments: Vec<String>) -> Result<()> {
 
 fn find_steam(folders: &[PathBuf]) -> Option<PathBuf> {
     folders.iter().map(|folder| folder.join("steam.exe")).find(|program| program.is_file())
-}
-
-fn launch_arguments(settings: &[Setting]) -> Vec<String> {
-    let mut arguments = vec!["-applaunch".to_string(), DOTA_APP_ID.to_string()];
-    for (name, value) in settings {
-        arguments.extend([format!("+{name}"), value.to_string()]);
-    }
-    arguments
 }
 
 pub fn launch_arguments_for(options: &LaunchOptions) -> Vec<String> {
@@ -230,10 +206,7 @@ pub fn launch_arguments_for(options: &LaunchOptions) -> Vec<String> {
     let mut skip_next_value = false;
     for token in custom {
         if token.starts_with(['-', '+']) {
-            let duplicate_structured = (options.novid && token.eq_ignore_ascii_case("-novid"))
-                || (options.high && token.eq_ignore_ascii_case("-high"))
-                || (options.console && token.eq_ignore_ascii_case("-console"))
-                || (options.nojoy && token.eq_ignore_ascii_case("-nojoy"))
+            let duplicate_structured = arguments.iter().any(|given| given.eq_ignore_ascii_case(&token))
                 || (!options.graphics_api.is_default()
                     && (token.eq_ignore_ascii_case("-dx11") || token.eq_ignore_ascii_case("-vulkan")));
             skip_next_value = duplicate_structured;
@@ -246,8 +219,10 @@ pub fn launch_arguments_for(options: &LaunchOptions) -> Vec<String> {
             skip_next_value = false;
         }
     }
-    for (name, value) in settings(options.low_end) {
-        arguments.extend([format!("+{name}"), value.to_string()]);
+    if options.low_end {
+        for (name, value) in LOW_END {
+            arguments.extend([format!("+{name}"), value.to_string()]);
+        }
     }
     arguments
 }
@@ -272,24 +247,12 @@ mod tests {
     }
 
     #[test]
-    fn steam_is_asked_to_start_dota() {
-        assert_eq!(launch_arguments(&[]), ["-applaunch", "570"]);
-        assert_eq!(launch_arguments(settings(false)), ["-applaunch", "570"]);
-    }
-
-    #[test]
-    fn settings_for_the_game_follow_its_number() {
-        let arguments = launch_arguments(&[("dota_cheap_water", "1"), ("r_ssao", "0")]);
-        assert_eq!(arguments, ["-applaunch", "570", "+dota_cheap_water", "1", "+r_ssao", "0"]);
-        assert_eq!(launch_arguments(settings(true)).len(), 2 + 2 * LOW_END.len());
-    }
-
-    #[test]
     fn launch_options_pass_boosters_before_low_end_settings() {
         assert_eq!(launch_arguments_for(&LaunchOptions::default()), ["-applaunch", "570"]);
         let all = LaunchOptions { low_end: true, map_dota: true, novid: true, high: true, ..LaunchOptions::default() };
         let args = launch_arguments_for(&all);
         assert_eq!(&args[..6], ["-applaunch", "570", "-map", "dota", "-novid", "-high"]);
+        assert_eq!(&args[6..10], ["+cl_globallight_shadow_mode", "0", "+dota_cheap_water", "1"]);
         assert_eq!(args.len(), 6 + 2 * LOW_END.len());
 
         let only_map = LaunchOptions { map_dota: true, ..LaunchOptions::default() };

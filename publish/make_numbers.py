@@ -246,8 +246,6 @@ def fetch_json(url, timeout, what, tries=3):
             last_error = error
             if attempt + 1 < tries:
                 time.sleep(5.0 * (2 ** attempt))
-                continue
-            break
     print(f"  {what} could not be asked ({last_error})")
     return None
 
@@ -311,7 +309,6 @@ class Asker:
             # A short rest, to stay far inside the limit of questions a second.
             time.sleep(0.3)
             return data
-        sys.exit("STRATZ kept refusing")
 
 
 def opendota_patches():
@@ -544,23 +541,9 @@ def pros_since(patch_began, now):
     return min(patch_began, now - PRO_LEAST_DAYS * 24 * 3600)
 
 
-class NameTable:
-    """An append-only list of names with O(1) index lookup."""
-
-    def __init__(self):
-        self.names = []
-        self._index = {}
-
-    def place(self, name):
-        idx = self._index.get(name)
-        if idx is None:
-            idx = len(self.names)
-            self.names.append(name)
-            self._index[name] = idx
-        return idx
-
-    def get(self, name):
-        return self._index.get(name)
+def place_of(names, name):
+    """The place of a name in `names`, a dict of names and their places in order: a new one goes last."""
+    return names.setdefault(name, len(names))
 
 
 def roled_players_cte(extra_select, from_where, extra_cols):
@@ -582,6 +565,19 @@ def roled_players_cte(extra_select, from_where, extra_cols):
             FROM placed
         )
     """
+
+
+def explorer_rows(sql, what, refused):
+    """The rows OpenDota answers a question in SQL with. Where it cannot be asked, or did not
+    like the question (`refused`, with a {} for what it said of it), says so and gives none."""
+    said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what=what)
+    if said is None:
+        return []
+    if not isinstance(said, dict) or said.get("err") or not isinstance(said.get("rows"), list):
+        err = said.get("err") if isinstance(said, dict) else type(said).__name__
+        print("  OpenDota did not like " + refused.format(err))
+        return []
+    return said["rows"]
 
 
 def pro_builds_sql(began, now):
@@ -622,16 +618,9 @@ def pro_builds(began, now):
     hits at minute 10 is taken for the carry and the other for the hard support; of the two in
     the off lane, the one with more for the offlaner and the other for the soft support; and
     the one in mid with the most for the mid. A third player in a lane is left out."""
-    sql = pro_builds_sql(began, now)
-    said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota pro builds")
-    if said is None:
-        return 0, {}
-    if not isinstance(said, dict) or said.get("err") or not isinstance(said.get("rows"), list):
-        err = said.get("err") if isinstance(said, dict) else type(said).__name__
-        print(f"  OpenDota did not like the question ({err}): the file has nothing of what pros buy")
-        return 0, {}
+    rows = explorer_rows(pro_builds_sql(began, now), "OpenDota pro builds", "the question ({}): the file has nothing of what pros buy")
     heroes, matches = {}, 0
-    for row in said["rows"]:
+    for row in rows:
         item = row.get("item") if isinstance(row, dict) else None
         if not item:
             continue
@@ -697,15 +686,7 @@ def neutral_rows(now):
     enhancement. One without a trinket kept the one before and took only a new enhancement.
     What comes after the fourth is made again at tier 4, and is not counted. The roles are told
     apart as for what pros buy (`pro_builds`)."""
-    sql = neutral_sql(now)
-    said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota neutral items")
-    if said is None:
-        return []
-    if not isinstance(said, dict) or said.get("err") or not isinstance(said.get("rows"), list):
-        err = said.get("err") if isinstance(said, dict) else type(said).__name__
-        print(f"  OpenDota did not like the question ({err}): the file has no neutral items")
-        return []
-    return said["rows"]
+    return explorer_rows(neutral_sql(now), "OpenDota neutral items", "the question ({}): the file has no neutral items")
 
 
 def neutrals_of(rows):
@@ -736,7 +717,7 @@ def neutrals_of(rows):
                 reached[(hero, role, tier)] += count
             name = "item_" + OPENDOTA_NEUTRALS.get(name, name)
             taken.setdefault((hero, role, tier), {"kept": 0, "t": collections.Counter(), "e": collections.Counter()})[kind][name] += count
-    names, heroes = NameTable(), {}
+    names, heroes = {}, {}
     for hero in sorted({hero for hero, _ in players}):
         roles = [role for role in range(ANY_ROLE) if players.get((hero, role), 0) >= LEAST_NEUTRAL_PROS]
         # The hero in any role, for the roles too few pros played it in for their own.
@@ -753,12 +734,12 @@ def neutrals_of(rows):
 
                 def most(entries, at_most):
                     enough = [(name, count) for name, count in entries.items() if count >= least and count >= NEUTRAL_SHARE * got]
-                    return [[names.place(name), count] for name, count in sorted(enough, key=lambda entry: (-entry[1], entry[0]))[:at_most]]
+                    return [[place_of(names, name), count] for name, count in sorted(enough, key=lambda entry: (-entry[1], entry[0]))[:at_most]]
 
                 tiers.append([tier, got, of_tier["kept"], most(of_tier["t"], MOST_TRINKETS), most(of_tier["e"], MOST_ENHANCEMENTS)])
             if tiers:
                 heroes.setdefault(hero, []).append([role, players[(hero, role)], tiers])
-    out = {"source": "OpenDota", "patch": patch, "matches": matches, "names": names.names, "heroes": heroes}
+    out = {"source": "OpenDota", "patch": patch, "matches": matches, "names": list(names), "heroes": heroes}
     if any(minutes):
         out["minutes"] = minutes
     return out
@@ -766,15 +747,13 @@ def neutrals_of(rows):
 
 def scale_pro_talents(total_games, raw_talents, build_matches):
     """Scales pro talent counts `(m, w)` out of `total_games` to match `build_matches`,
-    so `Build::share` and win-rate display accurately reflect the pro pick% and win%."""
-    if total_games <= 0 or build_matches <= 0:
-        return []
+    so `Build::share` and win-rate display accurately reflect the pro pick% and win%.
+    `total_games` is at least LEAST_PRO_SKILLS, and w <= m <= `total_games`."""
     scaled = []
     for name, m, w in raw_talents:
-        scaled_m = min(build_matches, max(0, round(m * build_matches / total_games)))
-        scaled_w = min(scaled_m, max(0, round(w * build_matches / total_games)))
+        scaled_m = round(m * build_matches / total_games)
         if scaled_m > 0:
-            scaled.append([name, scaled_m, scaled_w])
+            scaled.append([name, scaled_m, round(w * build_matches / total_games)])
     return scaled
 
 
@@ -845,15 +824,8 @@ def pro_skills_and_talents(now, hero_ids):
     ability_names = fetch_json(OPENDOTA_ABILITY_IDS, timeout=60, what="OpenDota ability map")
     if not isinstance(ability_names, dict):
         return {}, {}
-    sql = pro_skills_sql(now, hero_ids)
-    said = fetch_json(PRO_API + urllib.parse.quote(" ".join(sql.split())), timeout=180, what="OpenDota pro skills")
-    if said is None:
-        return {}, {}
-    if not isinstance(said, dict) or said.get("err") or not isinstance(said.get("rows"), list):
-        err = said.get("err") if isinstance(said, dict) else type(said).__name__
-        print(f"  OpenDota did not like the pro skills question ({err})")
-        return {}, {}
-    return pro_skills_from_rows(said["rows"], ability_names)
+    rows = explorer_rows(pro_skills_sql(now, hero_ids), "OpenDota pro skills", "the pro skills question ({})")
+    return pro_skills_from_rows(rows, ability_names)
 
 
 def sample_of(asker, hero, role):
@@ -883,13 +855,13 @@ def sample_of(asker, hero, role):
 
 def collect_pro_heroes(pros, counted_names, of_hero, hero_names, items):
     """Maps OpenDota pro-bought rows into `{hero_name: [[role, players, [[idx, count, minute]]]]}`,
-    always keeping `LOST_BY_STRATZ` countable and checking `hero in of_hero` before `items.place`."""
+    always keeping `LOST_BY_STRATZ` countable and checking `hero in of_hero` before `place_of`."""
     countable = set(counted_names) | LOST_BY_STRATZ
     pro_heroes = {}
     for (hero, role), (players, bought) in sorted(pros.items()):
         if hero not in of_hero or hero not in hero_names:
             continue
-        said = [[items.place(name), count, minute] for name, count, minute in bought if name in countable]
+        said = [[place_of(items, name), count, minute] for name, count, minute in bought if name in countable]
         if said:
             pro_heroes.setdefault(hero_names[hero], []).append([role, players, said])
     return pro_heroes
@@ -962,11 +934,11 @@ def make_builds(asker, now, numbers, heroes, few, patch):
     # The items and skills the builds name, each once, by the names the game's files know them
     # by. A build names them by their place in these lists. What STRATZ has no name for is
     # left out of the builds.
-    items, skills = NameTable(), NameTable()
+    items, skills = {}, {}
 
     def place_in(table, known, number):
         name = known.get(number)
-        return None if name is None else table.place(name)
+        return None if name is None else place_of(table, name)
 
     def named(entries, table, known):
         placed = [[place_in(table, known, entry[0])] + entry[1:] for entry in entries]
@@ -1017,7 +989,7 @@ def make_builds(asker, now, numbers, heroes, few, patch):
                     got = pro_orders.get((hero, role)) or pro_orders.get((hero, ANY_ROLE))
                     if got:
                         count_pro, seq = got
-                        orders.setdefault(hero, []).append([role, count_pro, [skills.place(name) for name in seq]])
+                        orders.setdefault(hero, []).append([role, count_pro, [place_of(skills, name) for name in seq]])
                         added_orders += 1
             for made in builds:
                 if not made["talents"]:
@@ -1026,7 +998,7 @@ def make_builds(asker, now, numbers, heroes, few, patch):
                         total_games, raw_talents = got
                         scaled = scale_pro_talents(total_games, raw_talents, made["matches"])
                         if scaled:
-                            made["talents"] = [[skills.place(name), m, w] for name, m, w in scaled]
+                            made["talents"] = [[place_of(skills, name), m, w] for name, m, w in scaled]
                             added_talents += 1
         if added_orders or added_talents:
             print(f"  pro skill/talent fallback: {added_orders} skill orders, {added_talents} builds with talents")
@@ -1064,8 +1036,8 @@ def make_builds(asker, now, numbers, heroes, few, patch):
         # numbers add up.
         "patch": patch["name"],
         "sampled": sampled,
-        "items": items.names,
-        "skills": skills.names,
+        "items": list(items),
+        "skills": list(skills),
         "heroes": {hero_names[hero]: builds for hero, builds in of_hero.items()},
         "orders": {hero_names[hero]: of_it for hero, of_it in orders.items()},
         "against": against,
@@ -1105,14 +1077,17 @@ def _is_int(value):
 def verify_folder(folder):
     """Checks `draft.json` and `builds.json` in `folder` against the exact size limits,
     schema, and non-hollow floors the app expects. Raises ValueError on failure."""
-    draft_path = os.path.join(folder, "draft.json")
-    if not os.path.isfile(draft_path):
-        raise ValueError(f"missing {draft_path}")
-    draft_size = os.path.getsize(draft_path)
-    if draft_size <= 0 or draft_size > LIMITS["draft.json"]:
-        raise ValueError(f"draft.json has {draft_size} bytes; the app takes up to {LIMITS['draft.json']}")
-    with open(draft_path, encoding="utf-8") as file:
-        numbers = json.load(file)
+    def load(name):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            raise ValueError(f"missing {path}")
+        size = os.path.getsize(path)
+        if size <= 0 or size > LIMITS[name]:
+            raise ValueError(f"{name} has {size} bytes; the app takes up to {LIMITS[name]}")
+        with open(path, encoding="utf-8") as file:
+            return json.load(file)
+
+    numbers = load("draft.json")
     heroes = len(numbers["heroes"])
     if numbers.get("format") != 1:
         raise ValueError("draft.json has unexpected format")
@@ -1158,14 +1133,7 @@ def verify_folder(folder):
                     if len(table) != 5 or not all(len(row) == heroes for row in table):
                         raise ValueError("draft.json weekly table does not fit heroes")
 
-    builds_path = os.path.join(folder, "builds.json")
-    if not os.path.isfile(builds_path):
-        raise ValueError(f"missing {builds_path}")
-    builds_size = os.path.getsize(builds_path)
-    if builds_size <= 0 or builds_size > LIMITS["builds.json"]:
-        raise ValueError(f"builds.json has {builds_size} bytes; the app takes up to {LIMITS['builds.json']}")
-    with open(builds_path, encoding="utf-8") as file:
-        builds = json.load(file)
+    builds = load("builds.json")
     if builds.get("format") != 2:
         raise ValueError("builds.json has unexpected format")
     items, skills = builds.get("items"), builds.get("skills")
@@ -1639,7 +1607,6 @@ def check():
     assert pro_ord[(145, ANY_ROLE)][0] == 10
     scaled = scale_pro_talents(*pro_tal[(145, 0)], 10000)
     assert scaled == [["special_bonus_unique_kez_1", 8000, 4000]], "8/10 pro rate scales to 80% of 10,000 ranked matches"
-    assert scale_pro_talents(0, [["t", 1, 1]], 100) == []
 
     # Pro skills SQL filters hero_id AFTER roled CTE so supports keep their true role.
     sql = pro_skills_sql(1_700_000_000, [145, 146])
@@ -1658,7 +1625,7 @@ def check():
     assert weekly_pair([10 * WEEK]) == [10 * WEEK, 9 * WEEK]
 
     # collect_pro_heroes always keeps LOST_BY_STRATZ countable and skips unknown heroes before placing items.
-    table = NameTable()
+    table = {}
     pro_collected = collect_pro_heroes(
         {
             (1, 1): (20, [["item_bottle", 18, 2], ["item_tpscroll", 20, 1]]),
@@ -1670,16 +1637,10 @@ def check():
         items=table,
     )
     assert pro_collected == {"hero_one": [[1, 20, [[0, 18, 2]]]]}, "Bottle kept despite empty STRATZ count, TP dropped, non-of_hero skipped"
-    assert table.names == ["item_bottle"], "items.place must not be called for skipped heroes"
+    assert list(table) == ["item_bottle"], "place_of must not be called for skipped heroes"
 
     # Retry loops catch HTTPException / OSError and guard non-dict / null data responses.
     import io
-
-    class _FakeResp(io.BytesIO):
-        def __enter__(self):
-            return self
-        def __exit__(self, *exc):
-            return False
 
     orig_urlopen, orig_sleep = urllib.request.urlopen, time.sleep
     try:
@@ -1692,7 +1653,7 @@ def check():
                 ev = next(it)
                 if isinstance(ev, BaseException):
                     raise ev
-                return _FakeResp(ev)
+                return io.BytesIO(ev)
 
             return _open
 
@@ -1782,26 +1743,52 @@ def check():
         write(tmp, "builds.json", bad_builds)
         _expect_verify_fail(tmp, "hollow")
 
+        # Where either file cannot be written, main() writes neither, as it says.
+        import contextlib
+        from unittest import mock
+        made = {"patch": "7.42", "weeks": 4, **draft}
+        for of_hero, limits, needle in (
+            (bad_builds, {}, "hollow"),
+            (full_builds, {"builds.json": 10}, "builds.json would have"),
+            (full_builds, {"draft.json": 10}, "draft.json would have"),
+        ):
+            stand_ins = {"token": lambda: "tok", "make": lambda *_: (made, [], None), "make_builds": lambda *_, b=of_hero: {"sampled": 0, **b}}
+            with tempfile.TemporaryDirectory() as out, mock.patch.dict(globals(), stand_ins), mock.patch.dict(LIMITS, limits), \
+                    mock.patch.dict(os.environ, {"DME_FEW_HEROES": ""}), mock.patch.object(sys, "argv", ["", out]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    main()
+                except SystemExit as error:
+                    assert needle in str(error) and "nothing was written" in str(error), error
+                    assert os.listdir(out) == [], f"{needle}: {os.listdir(out)} left behind"
+                else:
+                    raise AssertionError(f"expected main() to stop with {needle!r}")
+
     print("The sums are right.")
+
+
+def encoded(name, what):
+    """One of the two files as it is written. Ends the run where the app would not take it."""
+    data = (json.dumps(what, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > LIMITS[name]:
+        sys.exit(f"{name} would have {len(data):,} bytes, more than the app takes: nothing was written")
+    return data
 
 
 def write(folder, name, what):
     """Writes one of the two files atomically, and says how large it is."""
-    text = json.dumps(what, separators=(",", ":")) + "\n"
-    encoded = text.encode("utf-8")
-    if len(encoded) > LIMITS[name]:
-        sys.exit(f"{name} would have {len(encoded):,} bytes, more than the app takes: nothing was written")
+    data = encoded(name, what)
     path = os.path.join(folder, name)
     tmp = path + ".tmp"
     try:
         with open(tmp, "wb") as file:
-            file.write(encoded)
+            file.write(data)
         os.replace(tmp, path)
     except OSError:
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
-    return f"{path}: {len(encoded):,} bytes"
+    return f"{path}: {len(data):,} bytes"
 
 
 def main():
@@ -1821,17 +1808,18 @@ def main():
     asker = Asker(token())
     now = int(time.time())
     numbers, heroes, patch = make(asker, now)
-    print(write(folder, "draft.json", numbers) + f", {len(numbers['heroes'])} heroes, patch {numbers['patch']}, {numbers['weeks']} weeks, {asker.asked} questions asked")
+    # Neither file is written before both are known to be good. One too large is refused here,
+    # before the many questions for builds.json are asked.
+    encoded("draft.json", numbers)
+    print(f"  draft.json: {len(numbers['heroes'])} heroes, patch {numbers['patch']}, {numbers['weeks']} weeks, {asker.asked} questions asked")
     few = int(os.environ.get("DME_FEW_HEROES") or 0)
     builds = make_builds(asker, now, numbers, heroes, few, patch)
     count = sum(len(of_hero) for of_hero in builds["heroes"].values())
     lacks = hollow(builds)
     if lacks and not few:
-        # draft.json goes too: a run that ends here publishes neither (publish/server/update_numbers.sh),
-        # and draft.json alone would take builds.json off the branch the apps read.
-        os.remove(os.path.join(folder, "draft.json"))
         sys.exit(f"STRATZ's builds are hollow ({lacks}): nothing was written")
     print(write(folder, "builds.json", builds) + f", {count} builds of {len(builds['heroes'])} heroes, {builds['sampled']:,} single matches, {asker.asked} questions asked in all")
+    print(write(folder, "draft.json", numbers))
 
 
 if __name__ == "__main__":

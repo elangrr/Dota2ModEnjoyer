@@ -3,12 +3,10 @@ use crate::error::{Error, Result};
 use crate::hash::{self, FxBuildHasher, FxHashMap, FxHashSet};
 use crate::items::{self, Item, ItemsGame};
 use crate::kv::Block;
-use crate::kv3::{self, Compiled, Value};
+use crate::kv3::{self, Compiled, Value, kind};
 use crate::vpk::{Archive, NewFile};
 
 pub const FOLDER: &str = "soundevents/game_sounds_heroes/";
-
-const KV3_DOUBLE_ZERO: u8 = 17;
 
 const LAYER_DEDUPE_DURATION: f64 = 0.25;
 
@@ -33,25 +31,16 @@ pub fn companion_edits(swaps: &[Swap], changes: &[Change]) -> (Vec<Swap>, Vec<La
             .any(|swap| swap.from.eq_ignore_ascii_case(from) && swap.to.eq_ignore_ascii_case(to))
     };
     let mut push_swap = |from: &str, to: &str| {
-        if swaps.iter().any(|s| s.from.eq_ignore_ascii_case(from))
-            || extra_swaps.iter().any(|s| s.from.eq_ignore_ascii_case(from))
-        {
-            return;
+        if !swaps.iter().any(|s| s.from.eq_ignore_ascii_case(from)) {
+            extra_swaps.push(Swap { from: from.to_string(), to: to.to_string() });
         }
-        extra_swaps.push(Swap { from: from.to_string(), to: to.to_string() });
     };
-    let mut push_layer = |on: &str, add: &str| {
-        if layers.iter().any(|l| l.on.eq_ignore_ascii_case(on) && l.add.eq_ignore_ascii_case(add)) {
-            return;
-        }
-        layers.push(Layer { on: on.to_string(), add: add.to_string() });
-    };
+    let mut push_layer = |on: &str, add: &str| layers.push(Layer { on: on.to_string(), add: add.to_string() });
 
     let qop_arcana_sonic = has_swap("Hero_QueenOfPain.SonicWave.Precast", "Hero_QueenOfPain.SonicWave.Precast.Arcana");
     let qop_arcana_worn = changes
         .iter()
-        .any(|c| c.item_id == "12930" && items::effects_slot(&c.slot).is_none())
-        || (changes.is_empty() && qop_arcana_sonic);
+        .any(|c| c.item_id == "12930" && items::effects_slot(&c.slot).is_none());
     let qop_other_sonic_fx = changes.iter().any(|c| {
         c.hero.as_deref().is_some_and(|h| h.eq_ignore_ascii_case("npc_dota_hero_queenofpain"))
             && items::effects_slot(&c.slot).is_some_and(|fx| fx.number == 4 && fx.whose.is_empty())
@@ -137,12 +126,7 @@ fn swaps_in_visuals(visuals: Option<Block<'_>>, first_style: bool) -> Vec<Swap> 
         if !block.str("type").is_some_and(|written| written.eq_ignore_ascii_case(b"sound")) {
             continue;
         }
-        if first_style
-            && !block
-                .str("style")
-                .and_then(|s| std::str::from_utf8(s).ok()?.trim().parse::<u32>().ok())
-                .is_none_or(|style| style == 0)
-        {
+        if first_style && !block.str("style").and_then(items::number_of).is_none_or(|style| style == 0) {
             continue;
         }
         let (Some(asset), Some(modifier)) = (block.str("asset"), block.str("modifier")) else { continue };
@@ -182,14 +166,6 @@ impl Sounds {
         Ok(Sounds::from_files(files))
     }
 
-    pub fn read_for_swaps<'a>(
-        archive: &Archive,
-        swaps: &[Swap],
-        heroes: impl IntoIterator<Item = &'a str>,
-    ) -> Result<Sounds> {
-        Self::read_for_edits(archive, swaps, &[], heroes)
-    }
-
     pub fn read_for_edits<'a>(
         archive: &Archive,
         swaps: &[Swap],
@@ -219,9 +195,6 @@ impl Sounds {
                 push_token(token);
             }
         }
-        if wanted_tokens.is_empty() {
-            return Ok(Sounds { files: Vec::new(), events: FxHashMap::default() });
-        }
 
         let paths = archive.paths_in_dir(FOLDER, Some("vsndevts_c"));
         let selected: Vec<String> = paths
@@ -234,9 +207,6 @@ impl Sounds {
                 wanted_tokens.iter().any(|tok| tok == &norm)
             })
             .collect();
-        if selected.is_empty() {
-            return Ok(Sounds { files: Vec::new(), events: FxHashMap::default() });
-        }
         let open = crate::vpk::OpenFiles::default();
         let files = read_sound_files(archive, &open, &selected)?;
         Ok(Sounds::from_files(files))
@@ -253,12 +223,8 @@ impl Sounds {
         Sounds { files, events }
     }
 
-    pub fn len(&self) -> usize {
+    pub fn event_count(&self) -> usize {
         self.events.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
     }
 
     fn lookup_event(&self, name: &str) -> Option<(usize, usize)> {
@@ -321,9 +287,7 @@ impl Sounds {
                 made.left.push((swap.clone(), "the item's sound plays the hero's own along with it"));
                 continue;
             }
-            if !replaced.contains_key(&(file, place)) {
-                edit_order.push((file, place));
-            }
+            edit_order.push((file, place));
             replaced.insert((file, place), to.clone());
             made.done.push(swap.clone());
         }
@@ -381,10 +345,6 @@ impl Sounds {
         (made, edits)
     }
 
-    pub fn files_for(&self, swaps: &[Swap]) -> Result<Made> {
-        self.files_for_edits(swaps, &[])
-    }
-
     pub fn files_for_edits(&self, swaps: &[Swap], layers: &[Layer]) -> Result<Made> {
         let (mut made, edits) = self.plan_edits(swaps, layers);
         for (file, places) in edits {
@@ -397,10 +357,6 @@ impl Sounds {
             made.files.push((sound_file.path.clone(), bytes));
         }
         Ok(made)
-    }
-
-    pub fn into_files_for(self, swaps: &[Swap]) -> Result<Made> {
-        self.into_files_for_edits(swaps, &[])
     }
 
     pub fn into_files_for_edits(mut self, swaps: &[Swap], layers: &[Layer]) -> Result<Made> {
@@ -420,16 +376,8 @@ impl Sounds {
 
 fn add_sound_layer(event: &Value, layer_name: &str) -> Option<Value> {
     let Value::Object(members) = event else { return None };
-    let supports_layers = members.iter().any(|(k, v)| {
-        k == "type"
-            && matches!(
-                v,
-                Value::String(Some(kind))
-                    if kind.eq_ignore_ascii_case("dota_update_default")
-                        || kind.eq_ignore_ascii_case("dota_src1_3d")
-            )
-    });
-    if !supports_layers {
+    let stack = event.get("type").and_then(Value::as_str)?;
+    if !stack.eq_ignore_ascii_case("dota_update_default") && !stack.eq_ignore_ascii_case("dota_src1_3d") {
         return None;
     }
     let already_layered = members.iter().any(|(k, v)| {
@@ -456,15 +404,7 @@ fn add_sound_layer(event: &Value, layer_name: &str) -> Option<Value> {
 
 fn dedupe_layered_event(event: &Value) -> Option<Value> {
     let Value::Object(members) = event else { return None };
-    let stack = members.iter().find_map(|(k, v)| {
-        if k == "type"
-            && let Value::String(Some(kind)) = v
-        {
-            Some(kind.as_str())
-        } else {
-            None
-        }
-    })?;
+    let stack = event.get("type").and_then(Value::as_str)?;
     let fields: &[(&str, Value)] = if stack.eq_ignore_ascii_case("dota_update_default") {
         let limiter_active = members.iter().any(|(k, v)| k.eq_ignore_ascii_case("limiter_on") && is_nonzero_kv3(v));
         if limiter_active {
@@ -472,14 +412,14 @@ fn dedupe_layered_event(event: &Value) -> Option<Value> {
         }
         &[
             ("block_duration", Value::Double(LAYER_DEDUPE_DURATION)),
-            ("block_distance", Value::Plain(KV3_DOUBLE_ZERO)),
+            ("block_distance", Value::Plain(kind::DOUBLE_ZERO)),
         ]
     } else if stack.eq_ignore_ascii_case("dota_src1_3d") {
         &[
             ("block_multiple_instances", Value::Plain(kv3::DOUBLE_ONE)),
-            ("block_match_entity", Value::Plain(KV3_DOUBLE_ZERO)),
+            ("block_match_entity", Value::Plain(kind::DOUBLE_ZERO)),
             ("block_duration", Value::Double(LAYER_DEDUPE_DURATION)),
-            ("block_distance", Value::Plain(KV3_DOUBLE_ZERO)),
+            ("block_distance", Value::Plain(kind::DOUBLE_ZERO)),
         ]
     } else {
         return None;
@@ -507,7 +447,7 @@ fn dedupe_layered_event(event: &Value) -> Option<Value> {
 
 fn is_nonzero_kv3(value: &Value) -> bool {
     match value {
-        Value::Plain(kind) => matches!(*kind, 13 | 16 | kv3::DOUBLE_ONE),
+        Value::Plain(written) => matches!(*written, kind::TRUE | kind::INT_ONE | kind::DOUBLE_ONE),
         Value::Bool(flag) => *flag,
         Value::Int(_, n) => *n != 0,
         Value::Double(n) => *n != 0.0,

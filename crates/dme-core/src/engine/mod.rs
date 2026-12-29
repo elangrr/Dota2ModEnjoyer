@@ -28,7 +28,7 @@ use crate::apply::{self, Change, EffectsFor, Pick};
 use crate::dota::{DotaInstall, GameVersion, MOD_FOLDER};
 use crate::error::{Error, Result, VERIFY_HINT};
 use crate::hash::{FxHashMap, FxHashSet};
-use crate::heroes::{HeroFiles, UnitFiles};
+use crate::heroes::{self, HeroFiles, UnitFiles};
 use crate::items::ItemsGame;
 use crate::loadout::{Loadout, same_picks};
 use crate::resource::{self, Wholeness};
@@ -39,7 +39,7 @@ use crate::{aseq, bodies, effects, fsutil, gameinfo, map_effect, process, sounds
 
 pub const ITEMS_GAME: &str = "scripts/items/items_game.txt";
 
-const REWRITE_RULES: u32 = 29;
+const REWRITE_RULES: u32 = 31;
 
 #[derive(Default)]
 struct Contents {
@@ -214,6 +214,13 @@ pub enum Ready {
     Normal(Restored),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guides {
+    NoneThere,
+    Kept,
+    TakenOut,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
     picks: Vec<Pick>,
@@ -233,6 +240,13 @@ struct Saved {
     package_id: String,
     #[serde(default)]
     generation: String,
+}
+
+impl Saved {
+    fn is_for(&self, build: &str, stamp: (Option<u64>, Option<u64>)) -> bool {
+        !self.package_id.is_empty() && self.game_build == build && stamp.0.is_some() && stamp.1.is_some()
+            && (self.pak01_dir_len, self.pak01_dir_mtime) == stamp
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -255,30 +269,22 @@ pub struct ApplyOptions<'a> {
 }
 
 impl Engine {
-    pub fn new(dota: DotaInstall) -> Engine {
-        Engine { dota, data_dir: default_data_dir(), refuse_while_running: true }
-    }
-
     pub fn make_ready(&self, picks: &[Pick], effects_for: &EffectsFor) -> Result<Ready> {
         self.make_ready_with(picks, &ApplyOptions { effects_for: effects_for.clone(), ..ApplyOptions::default() })
     }
 
-    pub fn make_ready_with_archive(&self, picks: &[Pick], effects_for: &EffectsFor, archive: Option<&Archive>) -> Result<Ready> {
-        self.make_ready_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds: None })
-    }
-
-    pub fn make_ready_with_options(
-        &self,
-        picks: &[Pick],
-        effects_for: &EffectsFor,
-        archive: Option<&Archive>,
-        shop_builds: Option<&ShopBuilds>,
-    ) -> Result<Ready> {
-        self.make_ready_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds })
-    }
-
     pub fn make_ready_with(&self, picks: &[Pick], options: &ApplyOptions<'_>) -> Result<Ready> {
         let _guard = self.begin_write()?;
+        self.make_ready_locked(picks, options)
+    }
+
+    pub fn make_ready_keeping_guides(&self, picks: &[Pick], options: ApplyOptions<'_>) -> Result<(Ready, Guides)> {
+        let _guard = self.begin_write()?;
+        let (kept, guides) = self.guides_to_keep()?;
+        Ok((self.make_ready_locked(picks, &ApplyOptions { shop_builds: kept.as_ref(), ..options })?, guides))
+    }
+
+    fn make_ready_locked(&self, picks: &[Pick], options: &ApplyOptions<'_>) -> Result<Ready> {
         let status = self.status()?;
         let shop = options.shop_builds.filter(|sb| !sb.files.is_empty());
         let wanted_tag = shop.map_or("", |sb| sb.tag.as_str());
@@ -304,20 +310,6 @@ impl Engine {
 
     pub fn mend(&self, picks: &[Pick], effects_for: &EffectsFor) -> Result<Mended> {
         self.mend_with(picks, &ApplyOptions { effects_for: effects_for.clone(), ..ApplyOptions::default() })
-    }
-
-    pub fn mend_with_archive(&self, picks: &[Pick], effects_for: &EffectsFor, archive: Option<&Archive>) -> Result<Mended> {
-        self.mend_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds: None })
-    }
-
-    pub fn mend_with_options(
-        &self,
-        picks: &[Pick],
-        effects_for: &EffectsFor,
-        archive: Option<&Archive>,
-        shop_builds: Option<&ShopBuilds>,
-    ) -> Result<Mended> {
-        self.mend_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive, shop_builds })
     }
 
     pub fn mend_with(&self, picks: &[Pick], options: &ApplyOptions<'_>) -> Result<Mended> {
@@ -364,27 +356,15 @@ impl Engine {
         self.apply_with(picks, &ApplyOptions { effects_for: EffectsFor::Every, ..ApplyOptions::default() })
     }
 
-    pub fn apply_for(&self, picks: &[Pick], effects_for: &EffectsFor) -> Result<Applied> {
-        self.apply_with(picks, &ApplyOptions { effects_for: effects_for.clone(), ..ApplyOptions::default() })
-    }
-
-    pub fn apply_for_with_archive(&self, picks: &[Pick], effects_for: &EffectsFor, open_archive: Option<&Archive>) -> Result<Applied> {
-        self.apply_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive: open_archive, shop_builds: None })
-    }
-
-    pub fn apply_for_with_options(
-        &self,
-        picks: &[Pick],
-        effects_for: &EffectsFor,
-        open_archive: Option<&Archive>,
-        shop_builds: Option<&ShopBuilds>,
-    ) -> Result<Applied> {
-        self.apply_with(picks, &ApplyOptions { effects_for: effects_for.clone(), archive: open_archive, shop_builds })
-    }
-
     pub fn apply_with(&self, picks: &[Pick], options: &ApplyOptions<'_>) -> Result<Applied> {
         let _guard = self.begin_write()?;
         self.apply_locked(picks, options)
+    }
+
+    pub fn apply_keeping_guides(&self, picks: &[Pick], options: ApplyOptions<'_>) -> Result<(Applied, Guides)> {
+        let _guard = self.begin_write()?;
+        let (kept, guides) = self.guides_to_keep()?;
+        Ok((self.apply_locked(picks, &ApplyOptions { shop_builds: kept.as_ref(), ..options })?, guides))
     }
 
     fn apply_locked(&self, picks: &[Pick], options: &ApplyOptions<'_>) -> Result<Applied> {
@@ -454,8 +434,7 @@ impl Engine {
             add_world_files(archive, None, picks, &mut out.changes, &mut out.own_files)?;
             return Ok(out);
         }
-        let vanilla = archive
-            .read(ITEMS_GAME)?
+        let vanilla = heroes::read_text(archive, ITEMS_GAME, &crate::vpk::OpenFiles::default())?
             .ok_or_else(|| Error::format("the game's archive", format!("{ITEMS_GAME} is missing")))?;
         let game = ItemsGame::parse_fast(&vanilla)?;
         if !picks.is_empty() && for_items.is_empty() {
@@ -463,7 +442,7 @@ impl Engine {
             add_world_files(archive, Some(&game), picks, &mut out.changes, &mut out.own_files)?;
             return Ok(out);
         }
-        let hero_open = crate::vpk::OpenFiles::default();
+        let open = crate::vpk::OpenFiles::default();
         let has_world_hero_fx = for_items.iter().any(apply::is_for_heroes);
         let needs_all_hero_files = has_world_hero_fx && effects_for.is_every();
         let mut init_hero_files = if needs_all_hero_files { HeroFiles::read(archive) } else { HeroFiles::default() };
@@ -476,7 +455,7 @@ impl Engine {
                 needed_heroes.extend(chosen.iter().map(String::as_str));
             }
             for hero in needed_heroes {
-                if !init_hero_files.load_hero(archive, &hero_open, hero) {
+                if !init_hero_files.load_hero(archive, &open, hero) {
                     init_hero_files = HeroFiles::read(archive);
                     all_heroes_loaded = true;
                     break;
@@ -534,7 +513,7 @@ impl Engine {
         };
         let hero_model = |hero: &str| {
             let mut state = hero_cell.borrow_mut();
-            if !state.1 && !state.0.load_hero(archive, &hero_open, hero) {
+            if !state.1 && !state.0.load_hero(archive, &open, hero) {
                 state.0 = HeroFiles::read(archive);
                 state.1 = true;
             }
@@ -549,10 +528,8 @@ impl Engine {
         )?;
         let final_referenced = prepared.referenced_files();
         let attached_particles = std::mem::take(&mut prepared.attached_particles);
-        let bodygroups = std::mem::take(&mut prepared.bodygroups);
-        let hero_skins = std::mem::take(&mut prepared.hero_skins);
+        let body_patches = prepared.take_body_patches();
         let preload_particles = std::mem::take(&mut prepared.preload_particles);
-        let open = crate::vpk::OpenFiles::default();
         let mut hero_fx_files: Vec<NewFile> = Vec::new();
         for (id, roshan) in attached_particles {
             let effect = game.attached_effect(id).ok_or_else(|| Error::NotFound(format!("there is no effect numbered {id}")))?;
@@ -646,67 +623,26 @@ impl Engine {
                 Ok(Some(aligned)) => aligned,
                 Ok(None) | Err(_) => data,
             };
+            let data = match aseq::has_checked_loops(&placed.model, &placed.at).then(|| archive.read_keeping_open(&compiled(&placed.at), open_files)) {
+                Some(Ok(Some(own))) => aseq::align_loops(&placed.model, &placed.at, &own, &data).ok().flatten().unwrap_or(data),
+                _ => data,
+            };
             Ok((compiled(&placed.at), data))
         };
-        let mut placed_files: Vec<NewFile> = if all_placed.len() < 8 {
-            let mut files = Vec::with_capacity(all_placed.len());
-            for placed in &all_placed {
-                files.push(read_placed(placed, &open)?);
-            }
-            files
-        } else {
-            let workers = std::thread::available_parallelism()
-                .map_or(4, |n| n.get())
-                .clamp(2, 8)
-                .min(all_placed.len());
-            let chunk_size = all_placed.len().div_ceil(workers);
-            let chunks: Vec<Result<Vec<NewFile>>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for slice in all_placed.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        let thread_open = crate::vpk::OpenFiles::default();
-                        let mut out = Vec::with_capacity(slice.len());
-                        for placed in slice {
-                            out.push(read_placed(placed, &thread_open)?);
-                        }
-                        Ok(out)
-                    }));
+        let panicked = ("the game's archive", "background model read panicked");
+        let mut placed_files: Vec<NewFile> =
+            bodies::in_chunks(&all_placed, 8, &open, panicked, |slice, open| slice.iter().map(|placed| read_placed(placed, open)).collect())?;
+        for (hero, (bgs, skin)) in body_patches {
+            let Some(model_path) = hero_model(&hero) else { continue };
+            let target = compiled(&model_path);
+            if let Some((_, bytes)) = placed_files.iter_mut().find(|(path, _)| path == &target) {
+                if let Ok(Some(patched_vmdl)) = bodies::patch_vmdl_data(bytes, &bgs, skin) {
+                    *bytes = patched_vmdl;
                 }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| Err(Error::format("the game's archive", "background model read panicked"))))
-                    .collect()
-            });
-            let mut files = Vec::with_capacity(all_placed.len());
-            for chunk in chunks {
-                files.extend(chunk?);
-            }
-            files
-        };
-        if !bodygroups.is_empty() || !hero_skins.is_empty() {
-            type BodyPatch = (Vec<(String, u32)>, Option<u32>);
-            let mut body_patches: std::collections::BTreeMap<String, BodyPatch> = std::collections::BTreeMap::new();
-            for (hero, bgs) in bodygroups {
-                body_patches.entry(hero).or_default().0 = bgs;
-            }
-            for (hero, skin) in hero_skins {
-                body_patches.entry(hero).or_default().1 = Some(skin);
-            }
-            for (hero, (bgs, skin)) in body_patches {
-                if bgs.is_empty() && skin.is_none() {
-                    continue;
-                }
-                let Some(model_path) = hero_model(&hero) else { continue };
-                let target = compiled(&model_path);
-                if let Some((_, bytes)) = placed_files.iter_mut().find(|(path, _)| path == &target) {
-                    if let Ok(Some(patched_vmdl)) = bodies::patch_vmdl_data(bytes, &bgs, skin) {
-                        *bytes = patched_vmdl;
-                    }
-                } else if let Some(bytes) = archive.read_keeping_open(&target, &open)?
-                    && let Ok(Some(patched_vmdl)) = bodies::patch_vmdl_data(&bytes, &bgs, skin)
-                {
-                    placed_files.push((target, patched_vmdl));
-                }
+            } else if let Some(bytes) = archive.read_keeping_open(&target, &open)?
+                && let Ok(Some(patched_vmdl)) = bodies::patch_vmdl_data(&bytes, &bgs, skin)
+            {
+                placed_files.push((target, patched_vmdl));
             }
         }
         placed_files.extend(courier_models);
@@ -777,10 +713,8 @@ impl Engine {
         if files.has_our_lines {
             fsutil::write_atomic(&self.dota.gameinfo_branch(), files.branch_without_ours.as_bytes())?;
             done.gameinfo_restored = true;
-            if !files.branch_is_valves {
-                done.notes.push(Note::BranchNotValves);
-            }
-        } else if !files.branch_is_valves {
+        }
+        if !files.branch_is_valves {
             done.notes.push(Note::BranchNotValves);
         }
         if files.has_extra_lines {
@@ -911,11 +845,8 @@ impl Engine {
 
         let version = self.dota.version()?;
         let saved = self.load();
-        let (cur_len, cur_mtime) = self.pak01_dir_stamp();
-        let archive_current = cur_len.is_some() && cur_mtime.is_some()
-            && saved.pak01_dir_len == cur_len && saved.pak01_dir_mtime == cur_mtime;
         Ok(Status {
-            package_is_current: !saved.package_id.is_empty() && saved.game_build == version.build && saved.rewrite_rules == REWRITE_RULES && archive_current,
+            package_is_current: saved.is_for(&version.build, self.pak01_dir_stamp()) && saved.rewrite_rules == REWRITE_RULES,
             version,
             running: process::is_dota_running(),
             steam_busy: self.dota.steam_is_busy(),
@@ -955,7 +886,7 @@ impl Engine {
             has_extra_lines: !parsed.extra.trim().is_empty(),
             extra_line_matches_branch: parsed
                 .extra_lines()
-                .any(|line| is_branch_file(line.path) && signatures::matches(&line, branch.as_bytes())),
+                .any(|line| signatures::names_file(line.path, BRANCH_FILE) && signatures::matches(&line, branch.as_bytes())),
             declared_path: declared.map(|line| line.path.to_string()),
             line_break: parsed.newline,
             has_our_lines: gameinfo::has_our_lines(&branch),
@@ -964,8 +895,7 @@ impl Engine {
         })
     }
 
-    fn back_up_originals(&self, files: &GameFiles) -> Result<()> {
-        let build = self.dota.version().map(|v| v.build).unwrap_or_else(|_| "unknown".to_string());
+    fn back_up_originals(&self, files: &GameFiles, build: &str) -> Result<()> {
         let folder = self.data_dir.join("backup").join(build);
         fsutil::create_dir_all(&folder)?;
         for (name, contents) in [("dota.signatures", &files.valve_signatures), (BRANCH_FILE, &files.branch_without_ours)] {
@@ -979,12 +909,14 @@ impl Engine {
     }
 
     fn pak01_dir_stamp(&self) -> (Option<u64>, Option<u64>) {
+        self.read_pak01_dir_stamp().unwrap_or_default()
+    }
+
+    fn read_pak01_dir_stamp(&self) -> Result<(Option<u64>, Option<u64>)> {
         let path = self.dota.game_archive();
-        let Ok(meta) = std::fs::metadata(fsutil::long_path(&path).as_ref()) else {
-            return (None, None);
-        };
+        let meta = std::fs::metadata(fsutil::long_path(&path).as_ref()).map_err(|e| Error::io("inspect", &path, e))?;
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).and_then(|d| u64::try_from(d.as_nanos()).ok());
-        (Some(meta.len()), mtime)
+        Ok((Some(meta.len()), mtime))
     }
 
     fn state_file(&self) -> PathBuf {
@@ -1095,13 +1027,6 @@ fn dedup_own_files(files: &mut Vec<NewFile>) {
     }
     let mut cursor = keep.into_iter();
     files.retain(|_| cursor.next().unwrap_or(false));
-}
-
-fn is_branch_file(declared_path: &str) -> bool {
-    declared_path
-        .rsplit(['\\', '/'])
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case(BRANCH_FILE))
 }
 
 #[cfg(test)]

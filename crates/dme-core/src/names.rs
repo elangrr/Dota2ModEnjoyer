@@ -1,5 +1,5 @@
 use crate::hash;
-use crate::kv::{Cursor, CursorVal};
+use crate::kv::{self, Cursor, CursorVal};
 
 const EMPTY_BUCKET: u32 = u32::MAX;
 
@@ -18,9 +18,6 @@ impl Names {
     }
 
     pub fn parse_into(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
         if self.entries.is_empty() {
             let est = (bytes.len() / 56).max(16);
             self.arena.reserve(bytes.len());
@@ -52,21 +49,6 @@ impl Names {
         });
     }
 
-    pub fn extend(&mut self, other: Names) {
-        if other.entries.is_empty() {
-            return;
-        }
-        if self.entries.is_empty() {
-            *self = other;
-            return;
-        }
-        for &(ks, kl, vs, vl) in &other.entries {
-            let key = slice(&other.arena, ks, kl);
-            let val = slice(&other.arena, vs, vl);
-            self.insert_unescaped(key, val);
-        }
-    }
-
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -76,27 +58,9 @@ impl Names {
     }
 
     pub fn get(&self, token: &str) -> Option<&str> {
-        if self.buckets.is_empty() {
-            return None;
-        }
         let key = token.strip_prefix('#').unwrap_or(token);
-        let h = hash::fnv1a_lower(key.as_bytes());
-        let mask = self.buckets.len() - 1;
-        let mut slot = bucket_slot(h, mask);
-        loop {
-            let (bh, idx) = self.buckets[slot];
-            if idx == EMPTY_BUCKET {
-                return None;
-            }
-            if bh == h {
-                let (ks, kl, vs, vl) = self.entries[idx as usize];
-                let stored = slice(&self.arena, ks, kl);
-                if stored.eq_ignore_ascii_case(key) {
-                    return Some(slice(&self.arena, vs, vl));
-                }
-            }
-            slot = (slot + 1) & mask;
-        }
+        let (_, _, start, len) = self.entries[self.find(key, hash::fnv1a_lower(key.as_bytes()))?];
+        Some(slice(&self.arena, start, len))
     }
 
     pub fn search(&self, part: &str) -> Vec<(&str, &str)> {
@@ -115,47 +79,33 @@ impl Names {
 
     fn insert_raw(&mut self, key: &str, raw_value: &[u8]) {
         let h = hash::fnv1a_lower(key.as_bytes());
-        if self.contains_hashed(key, h) {
+        if self.find(key, h).is_some() {
             return;
         }
         let Ok(k_start) = u32::try_from(self.arena.len()) else { return };
         hash::with_ascii_lower(key, |lower| self.arena.push_str(lower));
         let Ok(k_len) = u32::try_from(self.arena.len() - k_start as usize) else { return };
         let Ok(v_start) = u32::try_from(self.arena.len()) else { return };
-        unescape_into(&mut self.arena, raw_value);
+        kv::unescape_into(&mut self.arena, raw_value);
         let Ok(v_len) = u32::try_from(self.arena.len() - v_start as usize) else { return };
         self.push_entry(h, (k_start, k_len, v_start, v_len));
     }
 
-    fn insert_unescaped(&mut self, key: &str, value: &str) {
-        let h = hash::fnv1a_lower(key.as_bytes());
-        if self.contains_hashed(key, h) {
-            return;
-        }
-        let Ok(k_start) = u32::try_from(self.arena.len()) else { return };
-        hash::with_ascii_lower(key, |lower| self.arena.push_str(lower));
-        let Ok(k_len) = u32::try_from(self.arena.len() - k_start as usize) else { return };
-        let Ok(v_start) = u32::try_from(self.arena.len()) else { return };
-        self.arena.push_str(value);
-        let Ok(v_len) = u32::try_from(self.arena.len() - v_start as usize) else { return };
-        self.push_entry(h, (k_start, k_len, v_start, v_len));
-    }
-
-    fn contains_hashed(&self, key: &str, h: u64) -> bool {
+    fn find(&self, key: &str, h: u64) -> Option<usize> {
         if self.buckets.is_empty() {
-            return false;
+            return None;
         }
         let mask = self.buckets.len() - 1;
         let mut slot = bucket_slot(h, mask);
         loop {
             let (bh, idx) = self.buckets[slot];
             if idx == EMPTY_BUCKET {
-                return false;
+                return None;
             }
             if bh == h {
                 let (ks, kl, _, _) = self.entries[idx as usize];
                 if slice(&self.arena, ks, kl).eq_ignore_ascii_case(key) {
-                    return true;
+                    return Some(idx as usize);
                 }
             }
             slot = (slot + 1) & mask;
@@ -164,9 +114,6 @@ impl Names {
 
     fn push_entry(&mut self, h: u64, span: (u32, u32, u32, u32)) {
         let Ok(idx) = u32::try_from(self.entries.len()) else { return };
-        if idx == EMPTY_BUCKET {
-            return;
-        }
         self.ensure_capacity(self.entries.len() + 1);
         self.entries.push(span);
         let mask = self.buckets.len() - 1;
@@ -210,27 +157,6 @@ fn bucket_slot(h: u64, mask: usize) -> usize {
     ((h ^ (h >> 32)) as usize) & mask
 }
 
-fn unescape_into(out: &mut String, raw: &[u8]) {
-    let text = String::from_utf8_lossy(raw);
-    if memchr::memchr(b'\\', text.as_bytes()).is_none() {
-        out.push_str(&text);
-        return;
-    }
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,7 +179,7 @@ mod tests {
     fn names_of_several_files_can_be_put_together() {
         let file = |tokens: &str| format!("\"lang\" {{ \"Tokens\" {{ {tokens} }} }}");
         let mut names = Names::parse(file("\"Item_A\" \"A\" \"Shared\" \"first\"").as_bytes());
-        names.extend(Names::parse(file("\"Style_B\" \"B\" \"SHARED\" \"second\"").as_bytes()));
+        names.parse_into(file("\"Style_B\" \"B\" \"SHARED\" \"second\"").as_bytes());
         names.parse_into(file("\"Style_C\" \"C\" \"SHARED\" \"third\"").as_bytes());
         assert_eq!(names.len(), 4);
         assert_eq!(names.get("#Style_B"), Some("B"));

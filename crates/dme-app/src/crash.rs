@@ -85,12 +85,10 @@ fn shortened(text: &str) -> String {
     short
 }
 
-pub fn write(text: &str) -> Option<PathBuf> {
+fn write(text: &str) -> Option<()> {
     let watch = WATCH.get()?;
-    let path = watch.data_dir.join(FILE);
     std::fs::create_dir_all(&watch.data_dir).ok()?;
-    std::fs::write(&path, text).ok()?;
-    Some(path)
+    std::fs::write(watch.data_dir.join(FILE), text).ok()
 }
 
 pub fn left_from_last_time(data_dir: &Path) -> Option<String> {

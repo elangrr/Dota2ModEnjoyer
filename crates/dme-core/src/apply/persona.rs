@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::items::{self, Item, ItemsGame};
 use crate::kv::Pair;
 
-use super::rewrite::{as_text, is_stripped_visual, parse_number};
+use super::rewrite::{as_text, is_stripped_visual, listed, parse_number};
 use super::{AMBIENT_SLOT, Pick, carries_an_emblem};
 
 pub(super) const HERO_BASE: &str = "hero_base";
@@ -74,13 +74,8 @@ impl<'g, 'a> Persona<'g, 'a> {
             .filter(|pair| {
                 pair.value.as_block().is_some_and(|block| {
                     let Some(kind) = block.str("type") else { return false };
-                    let excluded_kind = kind.eq_ignore_ascii_case(b"persona")
-                        || kind.eq_ignore_ascii_case(b"entity_model")
-                        || kind.eq_ignore_ascii_case(b"entity_clientside_model")
-                        || kind.eq_ignore_ascii_case(b"hero_model_change")
-                        || kind.eq_ignore_ascii_case(b"model")
-                        || kind.eq_ignore_ascii_case(b"additional_wearable")
-                        || is_stripped_visual(block);
+                    const EXCLUDED: &[&str] = &["persona", "entity_model", "entity_clientside_model", "hero_model_change", "model", "additional_wearable"];
+                    let excluded_kind = listed(EXCLUDED, kind) || is_stripped_visual(block);
                     let loadout_only = block.str("spawn_in_loadout_only").and_then(as_text).is_some_and(|v| v.trim() == "1");
                     let loadout_asset = block.str("asset").and_then(as_text).is_some_and(|a| a.trim().eq_ignore_ascii_case("npc_dota_loadout_generic"));
                     !excluded_kind
@@ -93,16 +88,12 @@ impl<'g, 'a> Persona<'g, 'a> {
     }
 }
 
-fn persona_number(item: &Item<'_>) -> Option<u32> {
-    item.persona_number()
-}
-
 pub(super) fn personas<'g, 'a>(game: &'g ItemsGame<'a>, picks: &[Pick], live: &dyn Fn(&str, &str) -> bool) -> Result<Vec<Persona<'g, 'a>>> {
     let mut active: Vec<(usize, String, &'g Item<'a>, u32, u32, bool)> = Vec::new();
     for (index, pick) in picks.iter().enumerate() {
         let Some(hero) = pick.hero.as_deref().filter(|_| pick.slot.eq_ignore_ascii_case(PERSONA_SELECTOR)) else { continue };
         let Some(item) = game.item(&pick.item).filter(|item| game.fits(item, Some(hero), PERSONA_SELECTOR)) else { continue };
-        let Some(number) = persona_number(item) else { continue };
+        let Some(number) = item.persona_number() else { continue };
         if active.iter().any(|(_, known, ..)| known.eq_ignore_ascii_case(hero)) {
             return Err(Error::Refused(format!("{} is picked more than once", pick.place())));
         }
@@ -120,7 +111,7 @@ pub(super) fn personas<'g, 'a>(game: &'g ItemsGame<'a>, picks: &[Pick], live: &d
         if has_normal_conflict {
             continue;
         }
-        if let Some(item) = game.items_for(Some(hero), PERSONA_SELECTOR).into_iter().find(|item| persona_number(item) == Some(number)) {
+        if let Some(item) = game.items_for(Some(hero), PERSONA_SELECTOR).into_iter().find(|item| item.persona_number() == Some(number)) {
             active.push((index, hero.to_string(), item, 0, number, false));
         }
     }
@@ -187,15 +178,7 @@ pub(super) fn personas<'g, 'a>(game: &'g ItemsGame<'a>, picks: &[Pick], live: &d
             }
         }
         let mut placed: Vec<Option<Worn<'g, 'a>>> = worn_by_hero.iter().map(|_| None).collect();
-        let mut with_model: Vec<Worn<'g, 'a>> = Vec::new();
-        let mut without_model: Vec<Worn<'g, 'a>> = Vec::new();
-        for part in parts {
-            if part_has_model(&part) {
-                with_model.push(part);
-            } else {
-                without_model.push(part);
-            }
-        }
+        let (with_model, without_model): (Vec<_>, Vec<_>) = parts.into_iter().partition(part_has_model);
         let stands_for_slot = |part: &Worn<'_, '_>| part.slot[..part.slot.len() - suffix.len()].to_ascii_lowercase();
         let exact_pos = |stands_for: &str| worn_by_hero.iter().position(|(slot, _)| slot.eq_ignore_ascii_case(stands_for));
         let find_free = |placed: &[Option<Worn<'_, '_>>], pred: &dyn Fn(&str, &Item<'_>) -> bool| {
@@ -205,58 +188,29 @@ pub(super) fn personas<'g, 'a>(game: &'g ItemsGame<'a>, picks: &[Pick], live: &d
                 .position(|(taken, (slot, default))| taken.is_none() && pred(slot, default))
         };
 
-        let mut homeless_with_model: Vec<Worn<'g, 'a>> = Vec::new();
-        for part in with_model {
-            let stands_for = stands_for_slot(&part);
-            if let Some(at) = exact_pos(&stands_for)
-                && worn_by_hero[at].1.model.is_some()
-                && placed[at].is_none()
-            {
-                placed[at] = Some(part);
-            } else {
-                homeless_with_model.push(part);
+        for (parts, wants_model) in [(with_model, true), (without_model, false)] {
+            let alike = |default: &Item<'_>| default.model.is_some() == wants_model;
+            let mut homeless: Vec<Worn<'g, 'a>> = Vec::new();
+            for part in parts {
+                match exact_pos(&stands_for_slot(&part)).filter(|&at| alike(worn_by_hero[at].1) && placed[at].is_none()) {
+                    Some(at) => placed[at] = Some(part),
+                    None => homeless.push(part),
+                }
             }
-        }
-        for part in homeless_with_model {
-            let stands_for = stands_for_slot(&part);
-            let no_persona_match = |slot: &str| !parts_stand_for(slots.as_slice(), slot, &suffix);
-            let free = find_free(&placed, &|slot, default| default.model.is_some() && slot != AMBIENT_SLOT && no_persona_match(slot))
-                .or_else(|| find_free(&placed, &|slot, default| default.model.is_some() && slot != AMBIENT_SLOT))
-                .or_else(|| find_free(&placed, &|_, default| default.model.is_some()))
-                .or_else(|| exact_pos(&stands_for).filter(|&at| placed[at].is_none()))
-                .or_else(|| find_free(&placed, &|slot, _| slot != AMBIENT_SLOT && no_persona_match(slot)))
-                .or_else(|| find_free(&placed, &|slot, _| slot != AMBIENT_SLOT))
-                .or_else(|| find_free(&placed, &|_, _| true));
-            match free {
-                Some(at) => placed[at] = Some(part),
-                None => return Err(Error::Refused(format!("{place}: the hero has no slot left for the persona's {}", part.slot))),
-            }
-        }
-
-        let mut homeless_without_model: Vec<Worn<'g, 'a>> = Vec::new();
-        for part in without_model {
-            let stands_for = stands_for_slot(&part);
-            if let Some(at) = exact_pos(&stands_for)
-                && worn_by_hero[at].1.model.is_none()
-                && placed[at].is_none()
-            {
-                placed[at] = Some(part);
-            } else {
-                homeless_without_model.push(part);
-            }
-        }
-        for part in homeless_without_model {
-            let stands_for = stands_for_slot(&part);
-            let no_persona_match = |slot: &str| !parts_stand_for(slots.as_slice(), slot, &suffix);
-            let free = find_free(&placed, &|slot, default| default.model.is_none() && slot != AMBIENT_SLOT && no_persona_match(slot))
-                .or_else(|| find_free(&placed, &|slot, default| default.model.is_none() && slot != AMBIENT_SLOT))
-                .or_else(|| exact_pos(&stands_for).filter(|&at| placed[at].is_none()))
-                .or_else(|| find_free(&placed, &|slot, _| slot != AMBIENT_SLOT && no_persona_match(slot)))
-                .or_else(|| find_free(&placed, &|slot, _| slot != AMBIENT_SLOT))
-                .or_else(|| find_free(&placed, &|_, _| true));
-            match free {
-                Some(at) => placed[at] = Some(part),
-                None => return Err(Error::Refused(format!("{place}: the hero has no slot left for the persona's {}", part.slot))),
+            for part in homeless {
+                let stands_for = stands_for_slot(&part);
+                let no_persona_match = |slot: &str| !parts_stand_for(slots.as_slice(), slot, &suffix);
+                let free = find_free(&placed, &|slot, default| alike(default) && slot != AMBIENT_SLOT && no_persona_match(slot))
+                    .or_else(|| find_free(&placed, &|slot, default| alike(default) && slot != AMBIENT_SLOT))
+                    .or_else(|| find_free(&placed, &|_, default| wants_model && alike(default)))
+                    .or_else(|| exact_pos(&stands_for).filter(|&at| placed[at].is_none()))
+                    .or_else(|| find_free(&placed, &|slot, _| slot != AMBIENT_SLOT && no_persona_match(slot)))
+                    .or_else(|| find_free(&placed, &|slot, _| slot != AMBIENT_SLOT))
+                    .or_else(|| find_free(&placed, &|_, _| true));
+                match free {
+                    Some(at) => placed[at] = Some(part),
+                    None => return Err(Error::Refused(format!("{place}: the hero has no slot left for the persona's {}", part.slot))),
+                }
             }
         }
         let mut mapped: Vec<PersonaSlot<'g, 'a>> = worn_by_hero.iter().zip(placed).map(|((slot, default), worn)| PersonaSlot { slot, default, worn }).collect();

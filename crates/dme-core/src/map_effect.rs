@@ -16,7 +16,6 @@ const WHAT: &str = "a map effect material";
 const OUTLINES_SHADER: &str = "deferred_post_process_outlines.vfx";
 const FOG_MODULATION_PARAM: &str = "g_tFogModulationTexture";
 pub(crate) const MIST_TEXTURE: &str = "materials/models/effects/mist_00_color_psd_e168b78b.vtex";
-const RESOURCE_ID_SEED: u32 = 0xEDAB_CDEF;
 
 pub fn is_pick(pick: &Pick) -> bool {
     pick.hero.is_none() && pick.slot.eq_ignore_ascii_case(SLOT)
@@ -71,10 +70,7 @@ pub fn patch_outlines_fog_texture(file: &[u8]) -> Result<Option<Vec<u8>>> {
     let Some(data_blk) = blocks.iter().rfind(|b| &b.name == b"DATA") else {
         return Ok(None);
     };
-    let Some(data_end) = data_blk.end() else {
-        return Ok(None);
-    };
-    let data = &file[data_blk.start..data_end];
+    let data = data_blk.bytes(file, WHAT)?;
     if !earlier::is_earlier(data) {
         return Ok(None);
     }
@@ -101,10 +97,7 @@ pub fn patch_outlines_fog_texture(file: &[u8]) -> Result<Option<Vec<u8>>> {
         return Err(Error::format(WHAT, "it does not come out as it went in"));
     }
 
-    let Value::Object(members) = &mut document.root else {
-        return Ok(None);
-    };
-    let Some((_, texture_params)) = members.iter_mut().find(|(name, _)| name == "m_textureParams") else {
+    let Some(texture_params) = document.root.get_mut("m_textureParams") else {
         return Ok(None);
     };
     *texture_params = Value::Typed(
@@ -120,7 +113,7 @@ pub fn patch_outlines_fog_texture(file: &[u8]) -> Result<Option<Vec<u8>>> {
 
     let mut new_refs: Vec<&str> = existing_refs.iter().map(String::as_str).collect();
     new_refs.push(MIST_TEXTURE);
-    let new_rerl = build_rerl_block(&new_refs)?;
+    let new_rerl = resource::build_rerl_block(8, &new_refs, WHAT)?;
 
     let has_rerl = blocks.iter().any(|b| &b.name == b"RERL");
     let mut out_blocks: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(blocks.len() + usize::from(!has_rerl));
@@ -128,69 +121,16 @@ pub fn patch_outlines_fog_texture(file: &[u8]) -> Result<Option<Vec<u8>>> {
         out_blocks.push((*b"RERL", new_rerl.clone()));
     }
     for block in &blocks {
-        let end = block.end().ok_or_else(|| Error::format(WHAT, "the file is cut short"))?;
         let payload = if &block.name == b"RERL" {
             new_rerl.clone()
         } else if &block.name == b"DATA" {
             new_data.clone()
         } else {
-            file[block.start..end].to_vec()
+            block.bytes(file, WHAT)?.to_vec()
         };
         out_blocks.push((block.name, payload));
     }
-    rebuild_vrf(&file[4..8], &out_blocks).map(Some)
-}
-
-fn build_rerl_block(paths: &[&str]) -> Result<Vec<u8>> {
-    let count = u32::try_from(paths.len()).map_err(|_| Error::format(WHAT, "too many references"))?;
-    let strings_start = 8usize
-        .checked_add(paths.len().checked_mul(16).ok_or_else(|| Error::format(WHAT, "too many references"))?)
-        .ok_or_else(|| Error::format(WHAT, "too many references"))?;
-    let total_strings: usize = paths.iter().map(|p| p.len() + 1).sum();
-    let mut out = Vec::with_capacity(strings_start + total_strings);
-    out.extend_from_slice(&8u32.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    let mut string_pos = strings_start;
-    for (i, path) in paths.iter().enumerate() {
-        let rid = resource::murmur64b(path.as_bytes(), RESOURCE_ID_SEED);
-        let rel_field_at = 8 + i * 16 + 8;
-        let path_rel = u32::try_from(string_pos - rel_field_at).map_err(|_| Error::format(WHAT, "reference table too large"))?;
-        out.extend_from_slice(&rid.to_le_bytes());
-        out.extend_from_slice(&path_rel.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        string_pos += path.len() + 1;
-    }
-    for path in paths {
-        out.extend_from_slice(path.as_bytes());
-        out.push(0);
-    }
-    Ok(out)
-}
-
-fn rebuild_vrf(version_bytes: &[u8], blocks: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>> {
-    let count = u32::try_from(blocks.len()).map_err(|_| Error::format(WHAT, "too many blocks"))?;
-    let table_end = 16usize
-        .checked_add(blocks.len().checked_mul(12).ok_or_else(|| Error::format(WHAT, "too many blocks"))?)
-        .ok_or_else(|| Error::format(WHAT, "too many blocks"))?;
-    let mut out = vec![0u8; table_end];
-    out[4..8].copy_from_slice(version_bytes);
-    out[8..12].copy_from_slice(&8u32.to_le_bytes());
-    out[12..16].copy_from_slice(&count.to_le_bytes());
-    for (index, (tag, payload)) in blocks.iter().enumerate() {
-        let aligned = out.len().div_ceil(16) * 16;
-        out.resize(aligned, 0);
-        let start = out.len();
-        out.extend_from_slice(payload);
-        let entry = 16 + index * 12;
-        let rel = u32::try_from(start - (entry + 4)).map_err(|_| Error::format(WHAT, "the file would be too big"))?;
-        let len = u32::try_from(payload.len()).map_err(|_| Error::format(WHAT, "the file would be too big"))?;
-        out[entry..entry + 4].copy_from_slice(tag);
-        out[entry + 4..entry + 8].copy_from_slice(&rel.to_le_bytes());
-        out[entry + 8..entry + 12].copy_from_slice(&len.to_le_bytes());
-    }
-    let total = u32::try_from(out.len()).map_err(|_| Error::format(WHAT, "the file would be too big"))?;
-    out[0..4].copy_from_slice(&total.to_le_bytes());
-    Ok(out)
+    resource::build_file(&file[4..8], &out_blocks, WHAT).map(Some)
 }
 
 fn compiled(material: &str) -> String {
@@ -200,7 +140,7 @@ fn compiled(material: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::trees::tests::archive_with;
+    use crate::trees::tests::{archive_of, archive_with};
 
     pub(crate) const MAP_EFFECTS: &str = r##"
 "items_game"
@@ -343,12 +283,12 @@ pub(crate) mod tests {
         let data = earlier::Document::made(4, 1, root).write().unwrap();
         let mut blocks = Vec::new();
         if with_rerl {
-            blocks.push((*b"RERL", build_rerl_block(&[]).unwrap()));
+            blocks.push((*b"RERL", resource::build_rerl_block(8, &[""; 0], WHAT).unwrap()));
         }
         blocks.push((*b"RED2", b"fake-red2-metadata".to_vec()));
         blocks.push((*b"DATA", data));
         blocks.push((*b"INSG", b"fake-insg-block".to_vec()));
-        rebuild_vrf(&[12, 0, 1, 0], &blocks).unwrap()
+        resource::build_file(&[12, 0, 1, 0], &blocks, WHAT).unwrap()
     }
 
     #[test]
@@ -370,7 +310,7 @@ pub(crate) mod tests {
         let rerl = &patched[blocks[0].start..blocks[0].end().unwrap()];
         assert_eq!(rerl.len(), 81);
         let rid = u64::from_le_bytes(rerl[8..16].try_into().unwrap());
-        assert_eq!(rid, resource::murmur64b(MIST_TEXTURE.as_bytes(), RESOURCE_ID_SEED));
+        assert_eq!(rid, resource::murmur64b(MIST_TEXTURE.as_bytes(), 0xEDAB_CDEF));
         assert_eq!(resource::references(&patched).unwrap(), vec![MIST_TEXTURE.to_string()]);
 
         let data = &patched[blocks[2].start..blocks[2].end().unwrap()];
@@ -398,9 +338,6 @@ pub(crate) mod tests {
 
     #[test]
     fn files_patches_outlines_material_only_when_mist_texture_exists() {
-        use crate::vpk::{self, PackFile};
-        use std::path::PathBuf;
-
         let text = MAP_EFFECTS.replace("deferred_post_process_graphic.vmat\"", "deferred_post_process_outlines.vmat\"");
         let game = ItemsGame::parse(text.as_bytes()).unwrap();
         let effect = game.item("18380").unwrap();
@@ -408,30 +345,14 @@ pub(crate) mod tests {
         let mist_path = compiled(MIST_TEXTURE);
         let raw = fake_outlines_vmat(OUTLINES_SHADER, false, Value::Array(Vec::new()));
 
-        let with_mist = Archive::from_bytes(
-            PathBuf::from("pak01_dir.vpk"),
-            vpk::build(&[
-                PackFile { path: OWN_FILE, data: b"own" },
-                PackFile { path: outlines_path, data: &raw },
-                PackFile { path: &mist_path, data: b"mist" },
-            ])
-            .unwrap(),
-        )
-        .unwrap();
+        let packed = [(OWN_FILE, b"own".as_slice()), (outlines_path, &raw), (&mist_path, b"mist")];
+        let with_mist = archive_of(&packed);
         let made = files(&game, &with_mist, effect).unwrap();
         assert_eq!(made.len(), 1);
         assert_eq!(made[0].0, OWN_FILE);
         assert_eq!(resource::references(&made[0].1).unwrap(), vec![MIST_TEXTURE.to_string()]);
 
-        let without_mist = Archive::from_bytes(
-            PathBuf::from("pak01_dir.vpk"),
-            vpk::build(&[
-                PackFile { path: OWN_FILE, data: b"own" },
-                PackFile { path: outlines_path, data: &raw },
-            ])
-            .unwrap(),
-        )
-        .unwrap();
+        let without_mist = archive_of(&packed[..2]);
         let made_unpatched = files(&game, &without_mist, effect).unwrap();
         assert_eq!(made_unpatched[0].1, raw);
     }

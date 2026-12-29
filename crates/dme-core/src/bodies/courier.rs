@@ -85,10 +85,6 @@ pub(crate) fn keep_on_models(item: &[u8], placed: &[Placed], read: Read<'_>) -> 
         models.push((format!("{at}_c"), model));
     }
 
-    if models.is_empty() {
-        return Ok(None);
-    }
-
     let moved = |index: usize, pair: &Pair<'_>| {
         effects.iter().any(|effect| effect.pair == index)
             || pair.value.as_block().and_then(point_in).is_some_and(|(system, _, _)| made.iter().any(|(known, _)| *known == system))
@@ -147,7 +143,7 @@ fn held_by_its_model(file: &[u8], points: &[(i64, [f64; 3])]) -> Result<(Vec<u8>
     let text = |text: &str| Value::String(Some(text.to_string()));
     let member = |key: &str, value: Value| (key.to_string(), value);
     let compiled = Compiled::parse(file)?;
-    let mut data = kv3::decode_block(&kv3::from_the_first_version(compiled.data())?)?;
+    let mut data = kv3::decode_block(&kv3::earlier::from_the_first_version(compiled.data())?)?;
     if kv3::decode_block(&data.encode_uncompressed()?)?.value != data.value {
         return Err(Error::format("a courier's effect", "it does not come out as it went in"));
     }
@@ -214,13 +210,12 @@ fn with_particles(model: &[u8], effects: &[&Named]) -> Result<Vec<u8>> {
     let blocks = resource::block_table(model, WHAT)?;
     let find = |tag: &[u8; 4]| {
         let index = blocks.iter().rposition(|block| &block.name == tag).ok_or_else(|| Error::format(WHAT, "it lacks a block"))?;
-        let bytes = blocks[index].end().and_then(|end| model.get(blocks[index].start..end)).ok_or_else(|| Error::format(WHAT, "the file is cut short"))?;
-        Ok::<_, Error>((index, bytes))
+        Ok::<_, Error>((index, blocks[index].bytes(model, WHAT)?))
     };
     let (data_index, data) = find(b"DATA")?;
     let (refs_index, _) = find(b"RERL")?;
 
-    let mut data = kv3::decode_block(&kv3::from_the_first_version(data)?)?;
+    let mut data = kv3::decode_block(&kv3::earlier::from_the_first_version(data)?)?;
     let keys = data
         .value
         .get_mut("m_modelInfo")
@@ -260,16 +255,9 @@ fn with_particle_keys(text: &str, effects: &[&Named]) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::kv3::tests::{object, text};
 
     const AMBIENT: &str = "particles/c/ambient.vpcf";
-
-    fn text(text: &str) -> Value {
-        Value::String(Some(text.to_string()))
-    }
-
-    fn object(fields: &[(&str, Value)]) -> Value {
-        Value::Object(fields.iter().map(|(key, value)| (key.to_string(), value.clone())).collect())
-    }
 
     fn list(items: Vec<Value>) -> Value {
         Value::Typed(kind::SHORT_ARRAY, kind::OBJECT, items)
@@ -467,7 +455,7 @@ pub(crate) mod tests {
                     if effects.is_empty() && !skin { continue } else { return Err(format!("{at} is not there")) }
                 };
                 let files = resource::references(model).map_err(|e| e.to_string())?;
-                let data = kv3::from_the_first_version(resource::block(model, b"DATA").unwrap().unwrap()).and_then(|data| kv3::decode_block(&data)).map_err(|e| e.to_string())?;
+                let data = kv3::earlier::from_the_first_version(resource::block(model, b"DATA").unwrap().unwrap()).and_then(|data| kv3::decode_block(&data)).map_err(|e| e.to_string())?;
                 let keys = data.value.get("m_modelInfo").and_then(|info| info.get("m_keyValueText")).and_then(Value::as_str).unwrap_or("").to_string();
                 let named = kept.particles.iter().filter(|(path, _)| files.contains(&path[..path.len() - 2].to_string()) && keys.contains(&path[..path.len() - 2])).count();
                 if named != effects.len() {

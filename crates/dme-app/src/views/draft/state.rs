@@ -169,25 +169,6 @@ pub struct Draft {
     pub(super) refresh_requested: bool,
 }
 
-impl PartialEq for Draft {
-    fn eq(&self, other: &Self) -> bool {
-        self.team == other.team
-            && self.enemies == other.enemies
-            && self.team_roles == other.team_roles
-            && self.enemy_roles == other.enemy_roles
-            && self.seat == other.seat
-            && self.search == other.search
-            && self.banned == other.banned
-            && self.by_hand == other.by_hand
-            && self.we_pick_first == other.we_pick_first
-            && self.team_bans == other.team_bans
-            && self.enemy_bans == other.enemy_bans
-            && self.cm_step == other.cm_step
-    }
-}
-
-impl Eq for Draft {}
-
 impl Default for Draft {
     fn default() -> Draft {
         Draft {
@@ -331,6 +312,18 @@ impl Draft {
         }
     }
 
+    pub(super) fn leave_taken_place(&mut self, mode: Mode) {
+        let before = (self.seat, self.cm_step);
+        match mode {
+            Mode::AllPick if self.at(self.seat).is_some() => self.seat = self.next_free(self.seat),
+            Mode::CaptainsMode if self.cm_at(self.cm_step).is_some() => self.cm_step = self.cm_next_free(self.cm_step),
+            _ => {}
+        }
+        if (self.seat, self.cm_step) != before {
+            self.touch();
+        }
+    }
+
     pub(super) fn own_seat(&self, role: Option<Role>) -> Option<Seat> {
         let place = self.team_roles.iter().position(|had| Some(*had) == role)?;
         Some(Seat { enemy: false, place })
@@ -345,12 +338,6 @@ impl Draft {
 
     pub fn own_hero(&self, role: Option<Role>) -> Option<(&str, Role)> {
         Some((self.at(self.own_seat(role)?)?, role?))
-    }
-
-    #[cfg(test)]
-    pub fn against(&self, hero: &str) -> Vec<String> {
-        let of_the_enemy = self.enemies.iter().flatten().any(|picked| picked == hero);
-        self.heroes(!of_the_enemy).into_iter().map(str::to_string).collect()
     }
 
     pub fn matchup_context(&self, hero: &str, role: Role, hint_enemy: bool) -> (Vec<String>, Option<String>, Vec<(String, Role)>) {
@@ -383,10 +370,6 @@ impl Draft {
         (opposing, lane_partner, lane_opponents)
     }
 
-    pub fn drafted_heroes(&self) -> Vec<String> {
-        self.picked().into_iter().map(str::to_string).collect()
-    }
-
     pub(super) fn heroes(&self, enemy: bool) -> Vec<&str> {
         self.side(enemy).iter().flatten().map(String::as_str).collect()
     }
@@ -412,7 +395,6 @@ impl Draft {
         self.nothing_picked() && no_bans && self.team_roles == ROLES_BY_PLACE && self.enemy_roles == ROLES_BY_PLACE
     }
 
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.is_empty_in(Mode::AllPick) && self.is_empty_in(Mode::CaptainsMode)
     }
@@ -421,13 +403,6 @@ impl Draft {
         match mode {
             Mode::AllPick => self.banned.contains(hero),
             Mode::CaptainsMode => self.team_bans.iter().chain(&self.enemy_bans).flatten().any(|h| h == hero),
-        }
-    }
-
-    pub(super) fn all_banned(&self, mode: Mode) -> Vec<&str> {
-        match mode {
-            Mode::AllPick => self.banned.iter().map(String::as_str).collect(),
-            Mode::CaptainsMode => self.team_bans.iter().chain(&self.enemy_bans).flatten().map(String::as_str).collect(),
         }
     }
 
@@ -639,7 +614,7 @@ impl Draft {
         (partner, opponents)
     }
 
-    pub(super) fn picked(&self) -> Vec<&str> {
+    pub fn picked(&self) -> Vec<&str> {
         self.team.iter().chain(&self.enemies).flatten().map(String::as_str).collect()
     }
 
@@ -653,8 +628,7 @@ impl Draft {
     }
 
     pub(super) fn start_over(&mut self) {
-        if self.is_empty_in(Mode::AllPick)
-            && self.is_empty_in(Mode::CaptainsMode)
+        if self.is_empty()
             && self.seat == (Seat { enemy: true, place: 0 })
             && !self.by_hand
             && self.cm_step == 0
@@ -720,17 +694,9 @@ fn compute_lane_verdicts(draft: &Draft, numbers: &Numbers, rank: Rank) -> Vec<La
         side.iter().find(|&&(_, r)| r == role).map(|&(h, _)| h)
     }
     let mut verdicts = Vec::with_capacity(3);
-    let lanes: [(Role, &[Role], &[Role]); 3] = [
-        (Role::Carry, &[Role::Carry, Role::HardSupport], &[Role::Offlane, Role::SoftSupport]),
-        (Role::Mid, &[Role::Mid], &[Role::Mid]),
-        (Role::Offlane, &[Role::Offlane, Role::SoftSupport], &[Role::Carry, Role::HardSupport]),
-    ];
-    for (lane_role, our_roles, enemy_roles) in lanes {
-        let our_heroes: Vec<(&str, Role)> = our_roles.iter().filter_map(|&r| Some((find_role(&ours, r)?, r))).collect();
-        let enemy_heroes: Vec<(&str, Role)> = enemy_roles.iter().filter_map(|&r| Some((find_role(&theirs, r)?, r))).collect();
-        if our_heroes.is_empty() || enemy_heroes.is_empty() {
-            continue;
-        }
+    for lane_role in [Role::Carry, Role::Mid, Role::Offlane] {
+        let our_heroes: Vec<(&str, Role)> = std::iter::once(lane_role).chain(lane_role.lane_partner()).filter_map(|r| Some((find_role(&ours, r)?, r))).collect();
+        let enemy_heroes: Vec<(&str, Role)> = lane_role.lane_opponents().iter().filter_map(|&r| Some((find_role(&theirs, r)?, r))).collect();
         let mut sum = 0.0_f32;
         let mut count = 0usize;
         for &(hero, role) in &our_heroes {
@@ -757,11 +723,10 @@ fn compute_cache(draft: &Draft, catalog: &Catalog, numbers: &Numbers, choices: &
     let lane_verdicts = compute_lane_verdicts(draft, numbers, choices.rank);
 
     let active_cm = (choices.mode == Mode::CaptainsMode).then(|| draft.cm_active_step()).flatten();
-    let cm_ban_active = active_cm.is_some_and(|step| step.action == Action::Ban);
 
     let (cm_ban_rows, cm_enemy_ban) = if let Some(step) = active_cm.filter(|step| step.action == Action::Ban) {
         let enemy_ban = draft.cm_enemy(step);
-        let banned = draft.all_banned(Mode::CaptainsMode);
+        let banned: Vec<&str> = draft.team_bans.iter().chain(&draft.enemy_bans).flatten().map(String::as_str).collect();
         let (our_picks, enemy_picks) = (draft.heroes(false), draft.heroes(true));
         let mine: Vec<&str> = choices.mine.iter().map(String::as_str).collect();
         let suggestions = if enemy_ban {
@@ -792,15 +757,11 @@ fn compute_cache(draft: &Draft, catalog: &Catalog, numbers: &Numbers, choices: &
         (Vec::new(), false)
     };
 
-    let pick_seat = match choices.mode {
-        Mode::CaptainsMode => match active_cm {
-            Some(step) if step.action == Action::Pick => Seat { enemy: draft.cm_enemy(step), place: step.slot },
-            _ => draft.list_seat(choices.role),
-        },
-        Mode::AllPick => draft.list_seat(choices.role),
+    let pick_seat = match active_cm {
+        Some(step) if step.action == Action::Pick => Seat { enemy: draft.cm_enemy(step), place: step.slot },
+        _ => draft.list_seat(choices.role),
     };
-    let need_picks = !cm_ban_active
-        && !(choices.mode == Mode::CaptainsMode && draft.cm_is_full())
+    let need_picks = (choices.mode == Mode::AllPick || active_cm.is_some_and(|step| step.action == Action::Pick))
         && (choices.style == Style::Team || numbers.has_lanes());
 
     let (pick_rows, whose, popular) = if need_picks {
@@ -834,10 +795,9 @@ fn compute_cache(draft: &Draft, catalog: &Catalog, numbers: &Numbers, choices: &
     };
 
     let nominees = if choices.mode == Mode::AllPick && draft.nothing_picked() {
-        let own = match draft.own_seat(choices.role).map(|seat| (seat, draft.at(seat))) {
-            Some((_, Some(hero))) => vec![hero.to_string()],
-            Some((seat, None)) if seat == pick_seat && need_picks => pick_rows.iter().take(SUGGESTED).map(|row| row.suggestion.hero.clone()).collect(),
-            Some((seat, None)) => list_for(catalog, draft, numbers, choices, seat).0.into_iter().take(SUGGESTED).map(|(suggestion, _)| suggestion.hero).collect(),
+        let own = match draft.own_seat(choices.role) {
+            Some(seat) if seat == pick_seat && need_picks => pick_rows.iter().take(SUGGESTED).map(|row| row.suggestion.hero.clone()).collect(),
+            Some(seat) => list_for(catalog, draft, numbers, choices, seat).0.into_iter().take(SUGGESTED).map(|(suggestion, _)| suggestion.hero).collect(),
             None => Vec::new(),
         };
         nominate(catalog, draft, numbers, choices, &own)
@@ -897,9 +857,6 @@ fn list_for<'c>(catalog: &'c Catalog, draft: &Draft, numbers: &Numbers, choices:
 }
 
 fn nominate(catalog: &Catalog, draft: &Draft, numbers: &Numbers, choices: &Choices<'_>, own: &[String]) -> Vec<Suggestion> {
-    if !draft.nothing_picked() {
-        return Vec::new();
-    }
     let all: Vec<&str> = choices.mine.iter().map(String::as_str).collect();
     let in_role: Vec<&str> = match choices.role {
         Some(role) => all.iter().copied().filter(|hero| numbers.is_played_in(choices.rank, role, hero)).collect(),
@@ -1147,15 +1104,11 @@ mod tests {
         assert_eq!((draft.seat, draft.role(draft.seat)), (ENEMY(4), Role::Mid), "the last picks, the enemy's first");
         assert_eq!(list_title(TEAM(4), Role::Mid, true, false), "Heroes for you, in mid");
 
-        assert_eq!(draft.against("sven"), ["lion", "cm", "pa", "axe"]);
-        assert_eq!(draft.against("pa"), ["ogre", "jakiro", "sven", "mars"]);
-        assert_eq!(draft.against("zeus"), ["lion", "cm", "pa", "axe"]);
-
         draft.seat = TEAM(3);
         assert_eq!(draft.around(draft.seat).0, ["ogre", "jakiro", "sven"]);
 
         draft.start_over();
-        assert_eq!(draft, Draft::default());
+        assert_eq!(draft.snapshot(), Draft::default().snapshot());
     }
 
     #[test]
@@ -1263,7 +1216,7 @@ mod tests {
 
         draft.by_hand = true;
         draft.start_over();
-        assert_eq!(draft, Draft::default());
+        assert_eq!(draft.snapshot(), Draft::default().snapshot());
     }
 
     #[test]
@@ -1339,7 +1292,7 @@ mod tests {
         assert_eq!(draft.cm_active_step(), None, "a completed draft has no active step to overwrite");
         assert_eq!(draft.heroes(false).len(), 5);
         assert_eq!(draft.heroes(true).len(), 5);
-        assert_eq!(draft.all_banned(Mode::CaptainsMode).len(), 14);
+        assert_eq!(draft.team_bans.iter().chain(&draft.enemy_bans).flatten().count(), 14);
 
         draft.cm_clear(7);
         assert!(!draft.cm_is_full() && !draft.is_full());
@@ -1393,15 +1346,21 @@ mod tests {
         assert!(draft.is_picked("riki") && !draft.is_banned_in(Mode::AllPick, "riki"));
     }
 
+    fn small_numbers(patch: &str) -> Numbers {
+        let rank = r#"{"played":[[900,900,900],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],"won":[[500,400,480],[0,0,0],[0,0,0],[0,0,0],[0,0,0]]}"#;
+        let pair = r#"{"against":[[0,10,0],[-10,0,0],[0,0,0]],"with":[[0,5,0],[5,0,0],[0,0,0]]}"#;
+        let (ranks, pairs) = ([rank; 8].join(","), [pair; 4].join(","));
+        let json = format!(r#"{{"format":1,"made":1000,"source":"STRATZ","patch":"{patch}","heroes":["axe","lina","sven"],"ranks":[{ranks}],"pairs":[{pairs}]}}"#);
+        Numbers::parse(json.as_bytes()).unwrap()
+    }
+
     #[test]
     fn draft_cache_reuses_arc_and_invalidates_on_state_choice_catalog_or_lang_change() {
-        let rank = r#"{"played":[[90,90],[0,0],[0,0],[0,0],[0,0]],"won":[[50,40],[0,0],[0,0],[0,0],[0,0]]}"#;
-        let pair = r#"{"against":[[0,10],[-10,0]],"with":[[0,5],[5,0]]}"#;
-        let (ranks, pairs) = ([rank; 8].join(","), [pair; 4].join(","));
-        let json = format!(r#"{{"format":1,"made":1000,"source":"STRATZ","patch":"7.42","heroes":["axe","lina"],"ranks":[{ranks}],"pairs":[{pairs}]}}"#);
-        let numbers = Numbers::parse(json.as_bytes()).unwrap();
+        let numbers = small_numbers("7.42");
+        let hero = |id: &str| Hero { id: id.to_string(), name: id.to_string(), aliases: Vec::new(), attribute: None, picture: None, sets: Vec::new(), slots: Vec::new() };
         let catalog_a = Catalog::default();
-        let catalog_b = Catalog::default();
+        let mut catalog_b = Catalog { heroes: ["axe", "lina", "sven"].map(hero).into(), ..Catalog::default() };
+        catalog_b.rebuild_indexes();
         let mut draft = Draft::default();
         let choices = Choices { rank: Rank::Archon, role: Some(Role::Mid), style: Style::Team, mode: Mode::AllPick, mine: &[], all_heroes: false, now: 1060 };
 
@@ -1416,13 +1375,23 @@ mod tests {
         let reloaded = draft.cached_for_lang(&catalog_b, &numbers, &choices, "ru");
         assert!(!Arc::ptr_eq(&russian, &reloaded), "catalog reload invalidates DraftCache");
 
+        let cm_choices = Choices { mode: Mode::CaptainsMode, ..choices };
+        let said = |cache: &DraftCache| -> Vec<(String, bool, bool)> {
+            cache.cm_ban_rows.iter().map(|row| (row.suggestion.hero.clone(), row.has_role_rule, row.summary.contains("as a rule"))).collect()
+        };
+        let mut pre_draft = said(&draft.cached_for_lang(&catalog_b, &numbers, &cm_choices, "en"));
+        pre_draft.sort();
+        assert_eq!(pre_draft, ["axe", "lina", "sven"].map(|hero| (hero.to_string(), true, true)));
+
         draft.seat_hero("axe");
         let after_pick = draft.cached_for_lang(&catalog_b, &numbers, &choices, "en");
         assert!(after_pick.key.draft_rev > first.key.draft_rev, "seating a hero invalidates the cache");
 
-        let cm_choices = Choices { mode: Mode::CaptainsMode, ..choices };
         let cm_cache = draft.cached_for_lang(&catalog_b, &numbers, &cm_choices, "en");
-        assert!(cm_cache.cm_ban_rows.iter().all(|row| !row.summary.contains("as a rule")));
+        let mut mid_draft = said(&cm_cache);
+        mid_draft.sort();
+        assert_eq!(mid_draft, ["lina", "sven"].map(|hero| (hero.to_string(), false, false)));
+        assert!(cm_cache.cm_ban_rows.iter().any(|row| row.suggestion.reasons.is_empty()), "a row with no heroes to name is where the suffix would be");
         draft.refresh_requested = true;
         assert!(draft.take_refresh());
         assert!(!draft.take_refresh());
@@ -1433,14 +1402,7 @@ mod tests {
 
     #[test]
     fn draft_cache_defeats_in_place_pointer_reuse_on_numbers_and_catalog() {
-        let rank = r#"{"played":[[90,90],[0,0],[0,0],[0,0],[0,0]],"won":[[50,40],[0,0],[0,0],[0,0],[0,0]]}"#;
-        let pair = r#"{"against":[[0,10],[-10,0]],"with":[[0,5],[5,0]]}"#;
-        let (ranks, pairs) = ([rank; 8].join(","), [pair; 4].join(","));
-        let make_numbers = |patch: &str| {
-            let json = format!(r#"{{"format":1,"made":1000,"source":"STRATZ","patch":"{patch}","heroes":["axe","lina"],"ranks":[{ranks}],"pairs":[{pairs}]}}"#);
-            Numbers::parse(json.as_bytes()).unwrap()
-        };
-        let mut numbers = Box::new(make_numbers("7.41f"));
+        let mut numbers = Box::new(small_numbers("7.41f"));
         let mut catalog = Box::new(Catalog::default());
         let mut draft = Draft::default();
         let choices = Choices { rank: Rank::Archon, role: Some(Role::Mid), style: Style::Team, mode: Mode::AllPick, mine: &[], all_heroes: false, now: 1060 };
@@ -1449,7 +1411,7 @@ mod tests {
         let before_catalog_ptr = (&*catalog) as *const Catalog as usize;
         let first = draft.cached_for_lang(&catalog, &numbers, &choices, "en");
 
-        *numbers = make_numbers("7.42");
+        *numbers = small_numbers("7.42");
         assert_eq!((&*numbers) as *const Numbers as usize, before_numbers_ptr);
         let after_numbers = draft.cached_for_lang(&catalog, &numbers, &choices, "en");
         assert!(!Arc::ptr_eq(&first, &after_numbers), "in-place Numbers replacement invalidates DraftCache");
@@ -1522,11 +1484,11 @@ mod tests {
         assert!(!draft.can_undo() && !draft.undo());
 
         draft.seat_hero("axe");
-        let after_axe = draft.clone_for_test();
+        let after_axe = draft.snapshot();
         draft.seat_hero_at(TEAM(2), "sven");
         assert_eq!(draft.at(TEAM(2)), Some("sven"));
         assert!(draft.undo());
-        assert_eq!(draft, after_axe, "seat_hero_at undoes in a single step");
+        assert_eq!(draft.snapshot(), after_axe, "seat_hero_at undoes in a single step");
 
         draft.set_role(ENEMY(0), Role::Mid);
         assert_eq!(draft.role(ENEMY(0)), Role::Mid);
@@ -1552,19 +1514,19 @@ mod tests {
         assert!(draft.undo());
         assert_eq!(draft.at(ENEMY(0)), Some("axe"));
 
-        let before_reset = draft.clone_for_test();
+        let before_reset = draft.snapshot();
         draft.start_over();
-        assert_eq!(draft, Draft::default(), "PartialEq ignores undo history");
+        assert_eq!(draft.snapshot(), Draft::default().snapshot());
         assert!(draft.can_undo());
         assert!(draft.undo());
-        assert_eq!(draft, before_reset);
+        assert_eq!(draft.snapshot(), before_reset);
 
         draft.cm_put(0, "pudge");
-        let after_cm_ban = draft.clone_for_test();
+        let after_cm_ban = draft.snapshot();
         draft.cm_clear(0);
         assert_eq!(draft.cm_at(0), None);
         assert!(draft.undo());
-        assert_eq!(draft, after_cm_ban);
+        assert_eq!(draft.snapshot(), after_cm_ban);
 
         draft.set_first_pick(false);
         assert!(!draft.we_pick_first);
@@ -1624,30 +1586,5 @@ mod tests {
         assert_eq!(all_pick_ban_role(Some(Role::Mid), &with_pool), None);
         let said = ban_words(&nominee, all_pick_ban_role(Some(Role::Mid), &with_pool), &UpperNames);
         assert_eq!(said, "Wins 53.0% of its matches.");
-        assert!(!said.contains("as a rule"));
-    }
-
-    impl Draft {
-        fn clone_for_test(&self) -> Draft {
-            Draft {
-                team: self.team.clone(),
-                enemies: self.enemies.clone(),
-                team_roles: self.team_roles,
-                enemy_roles: self.enemy_roles,
-                seat: self.seat,
-                search: self.search.clone(),
-                banned: self.banned.clone(),
-                by_hand: self.by_hand,
-                we_pick_first: self.we_pick_first,
-                team_bans: self.team_bans.clone(),
-                enemy_bans: self.enemy_bans.clone(),
-                cm_step: self.cm_step,
-                history: Vec::new(),
-                draft_rev: self.draft_rev,
-                cache: None,
-                search_cache: HeroSearchCache::default(),
-                refresh_requested: self.refresh_requested,
-            }
-        }
     }
 }

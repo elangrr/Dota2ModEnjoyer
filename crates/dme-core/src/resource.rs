@@ -6,6 +6,7 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::error::{Error, Result};
 use crate::hash::{self, FxBuildHasher, FxHashMap, FxHashSet};
+use crate::kv3::{self, Value, kind};
 use crate::vpk::{Archive, Entry, OpenFiles};
 
 const CORE_ARCHIVE: [&str; 3] = ["..", "core", "pak01_dir.vpk"];
@@ -25,13 +26,14 @@ impl BlockInfo {
     pub fn end(self) -> Option<usize> {
         self.start.checked_add(self.len)
     }
+
+    pub fn bytes<'a>(self, file: &'a [u8], what: &str) -> Result<&'a [u8]> {
+        self.end().and_then(|end| file.get(self.start..end)).ok_or_else(|| Error::format(what, "the file is cut short"))
+    }
 }
 
 fn read_u32(file: &[u8], at: usize, what: &str) -> Result<usize> {
-    let end = at.checked_add(4).ok_or_else(|| Error::format(what, "the file is cut short"))?;
-    file.get(at..end)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-        .ok_or_else(|| Error::format(what, "the file is cut short"))
+    crate::kv3::u32_at_what(file, at, what).map(|number| number as usize)
 }
 
 const MAX_BLOCKS: usize = 4096;
@@ -66,22 +68,25 @@ pub(crate) fn find_block(file: &[u8], tag: &[u8; 4], what: &str) -> Result<Optio
 }
 
 pub fn block<'a>(file: &'a [u8], tag: &[u8; 4]) -> Result<Option<&'a [u8]>> {
-    let Some(info) = find_block(file, tag, WHAT)? else {
-        return Ok(None);
-    };
-    let end = info.end().ok_or_else(|| Error::format(WHAT, "the file is cut short"))?;
-    file.get(info.start..end)
-        .map(Some)
-        .ok_or_else(|| Error::format(WHAT, "the file is cut short"))
+    find_block(file, tag, WHAT)?.map(|info| info.bytes(file, WHAT)).transpose()
 }
 
 pub fn replace_block(file: &[u8], tag: &[u8; 4], new_block: &[u8]) -> Result<Vec<u8>> {
-    let cut_short = || Error::format(WHAT, "the file is cut short");
     let blocks = block_table(file, WHAT)?;
     let target_idx = blocks
         .iter()
         .rposition(|b| &b.name == tag)
         .ok_or_else(|| Error::format(WHAT, format!("it has no block {}", String::from_utf8_lossy(tag))))?;
+    replace_blocks_by_index(file, &blocks, &[(target_idx, new_block)], WHAT)
+}
+
+pub(crate) fn replace_blocks_by_index(
+    file: &[u8],
+    blocks: &[BlockInfo],
+    replacements: &[(usize, impl AsRef<[u8]>)],
+    what: &str,
+) -> Result<Vec<u8>> {
+    let cut_short = || Error::format(what, "the file is cut short");
     let table_end = blocks
         .iter()
         .try_fold(16usize, |acc, b| b.entry.checked_add(12).map(|e| acc.max(e)))
@@ -89,30 +94,32 @@ pub fn replace_block(file: &[u8], tag: &[u8; 4], new_block: &[u8]) -> Result<Vec
     if table_end > file.len() {
         return Err(cut_short());
     }
-    for (idx, b) in blocks.iter().enumerate() {
-        if b.len > 0 || idx == target_idx {
-            let end = b.end().ok_or_else(cut_short)?;
-            if end > file.len() || (b.len > 0 && b.start < table_end) {
-                return Err(cut_short());
-            }
+    let mut rep_map: FxHashMap<usize, &[u8]> = FxHashMap::with_capacity_and_hasher(replacements.len(), FxBuildHasher);
+    for (idx, payload) in replacements {
+        rep_map.insert(*idx, payload.as_ref());
+    }
+    for b in blocks {
+        let end = b.end().ok_or_else(cut_short)?;
+        if end > file.len() || (b.len > 0 && b.start < table_end) {
+            return Err(cut_short());
         }
     }
+
     let mut order: Vec<usize> = (0..blocks.len()).collect();
     order.sort_by_key(|&i| (blocks[i].start, i));
 
-    let est_len = file
-        .len()
-        .saturating_sub(blocks[target_idx].len)
-        .saturating_add(new_block.len())
-        .saturating_add(blocks.len() * 16);
+    let mut est_len = file.len().saturating_add(blocks.len() * 16);
+    for (idx, payload) in replacements {
+        est_len = est_len.saturating_sub(blocks[*idx].len).saturating_add(payload.as_ref().len());
+    }
     let mut out = Vec::with_capacity(est_len);
     out.extend_from_slice(&file[..table_end]);
 
     let mut written = vec![(0usize, 0usize); blocks.len()];
     for idx in order {
         let b = blocks[idx];
-        let payload = if idx == target_idx {
-            new_block
+        let payload = if let Some(&new_payload) = rep_map.get(&idx) {
+            new_payload
         } else if b.len == 0 && b.start < table_end {
             written[idx] = (b.entry + 4, 0);
             continue;
@@ -127,12 +134,12 @@ pub fn replace_block(file: &[u8], tag: &[u8; 4], new_block: &[u8]) -> Result<Vec
         written[idx] = (new_start, payload.len());
     }
 
-    let too_big = |_| Error::format(WHAT, "the file would be too big");
+    let too_big = |_| Error::format(what, "the file would be too big");
     for (idx, b) in blocks.iter().enumerate() {
         let (new_start, new_len) = written[idx];
         let rel = new_start
             .checked_sub(b.entry + 4)
-            .ok_or_else(|| Error::format(WHAT, "a block would start before its table entry"))?;
+            .ok_or_else(|| Error::format(what, "a block would start before its table entry"))?;
         let rel_u32 = u32::try_from(rel).map_err(too_big)?;
         let len_u32 = u32::try_from(new_len).map_err(too_big)?;
         out[b.entry + 4..b.entry + 8].copy_from_slice(&rel_u32.to_le_bytes());
@@ -143,7 +150,53 @@ pub fn replace_block(file: &[u8], tag: &[u8; 4], new_block: &[u8]) -> Result<Vec
     Ok(out)
 }
 
-fn references_in_block(rerl_bytes: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn build_file(version: &[u8], blocks: &[([u8; 4], Vec<u8>)], what: &str) -> Result<Vec<u8>> {
+    let too_big = |_| Error::format(what, "the file would be too big");
+    let count = u32::try_from(blocks.len()).map_err(too_big)?;
+    let mut out = vec![0u8; 16 + 12 * blocks.len()];
+    out[4..8].copy_from_slice(version);
+    out[8..12].copy_from_slice(&8u32.to_le_bytes());
+    out[12..16].copy_from_slice(&count.to_le_bytes());
+    for (index, (tag, payload)) in blocks.iter().enumerate() {
+        let aligned = out.len().div_ceil(16) * 16;
+        out.resize(aligned, 0);
+        let start = out.len();
+        out.extend_from_slice(payload);
+        let entry = 16 + index * 12;
+        let rel = u32::try_from(start - (entry + 4)).map_err(too_big)?;
+        let len = u32::try_from(payload.len()).map_err(too_big)?;
+        out[entry..entry + 4].copy_from_slice(tag);
+        out[entry + 4..entry + 8].copy_from_slice(&rel.to_le_bytes());
+        out[entry + 8..entry + 12].copy_from_slice(&len.to_le_bytes());
+    }
+    let total = u32::try_from(out.len()).map_err(too_big)?;
+    out[0..4].copy_from_slice(&total.to_le_bytes());
+    Ok(out)
+}
+
+pub(crate) fn build_rerl_block(entries_at: usize, paths: &[impl AsRef<str>], what: &str) -> Result<Vec<u8>> {
+    let too_big = |_| Error::format(what, "its list of files would be too big");
+    let count = u32::try_from(paths.len()).map_err(too_big)?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&(entries_at as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.resize(entries_at, 0);
+    let mut path_at = entries_at + 16 * paths.len();
+    for path in paths.iter().map(AsRef::as_ref) {
+        let rel = u32::try_from(path_at - (out.len() + 8)).map_err(too_big)?;
+        out.extend_from_slice(&murmur64b(path.as_bytes(), RESOURCE_ID_SEED).to_le_bytes());
+        out.extend_from_slice(&rel.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        path_at += path.len() + 1;
+    }
+    for path in paths {
+        out.extend_from_slice(path.as_ref().as_bytes());
+        out.push(0);
+    }
+    Ok(out)
+}
+
+pub(crate) fn references_in_block(rerl_bytes: &[u8]) -> Result<Vec<String>> {
     let cut_short = || Error::format(WHAT, "the file is cut short");
     let entries = read_u32(rerl_bytes, 0, WHAT)?;
     let count = read_u32(rerl_bytes, 4, WHAT)?;
@@ -173,33 +226,22 @@ const RESOURCE_ID_SEED: u32 = 0xEDAB_CDEF;
 pub fn murmur64b(data: &[u8], seed: u32) -> u64 {
     const M: u32 = 0x5BD1_E995;
     const R: u32 = 24;
+    let mixed = |at: usize| {
+        let k = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]).wrapping_mul(M);
+        (k ^ (k >> R)).wrapping_mul(M)
+    };
     let mut len = data.len();
     let mut h1 = seed ^ (len as u32);
     let mut h2: u32 = 0;
     let mut i = 0;
     while len >= 8 {
-        let mut k1 = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-        k1 = k1.wrapping_mul(M);
-        k1 ^= k1 >> R;
-        k1 = k1.wrapping_mul(M);
-        h1 = h1.wrapping_mul(M) ^ k1;
-        i += 4;
-        len -= 4;
-
-        let mut k2 = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-        k2 = k2.wrapping_mul(M);
-        k2 ^= k2 >> R;
-        k2 = k2.wrapping_mul(M);
-        h2 = h2.wrapping_mul(M) ^ k2;
-        i += 4;
-        len -= 4;
+        h1 = h1.wrapping_mul(M) ^ mixed(i);
+        h2 = h2.wrapping_mul(M) ^ mixed(i + 4);
+        i += 8;
+        len -= 8;
     }
     if len >= 4 {
-        let mut k1 = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-        k1 = k1.wrapping_mul(M);
-        k1 ^= k1 >> R;
-        k1 = k1.wrapping_mul(M);
-        h1 = h1.wrapping_mul(M) ^ k1;
+        h1 = h1.wrapping_mul(M) ^ mixed(i);
         i += 4;
         len -= 4;
     }
@@ -263,7 +305,7 @@ pub fn redirect_references(file: &[u8], map: &HashMap<String, String>) -> Result
 const CHECKED: [&str; 4] = [".vpcf", ".vtex", ".vmat", ".vmdl"];
 const NAMING: [&str; 3] = [".vpcf", ".vmat", ".vmdl"];
 
-const RERL_PREFIX_BYTES: usize = 4 * 1024;
+pub(crate) const RERL_PREFIX_BYTES: usize = 4 * 1024;
 
 const MAX_KV3_DATA_BYTES: usize = 16 * 1024 * 1024;
 
@@ -289,11 +331,6 @@ fn explicit_stand_in(archive: &Archive, compiled: &str) -> Option<(Entry, String
     None
 }
 
-#[inline]
-fn skin_for_path(path: &str, skin: Option<u32>) -> Option<u32> {
-    skin.filter(|_| path.ends_with(".vmdl"))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckKey {
     path: String,
@@ -302,567 +339,56 @@ struct CheckKey {
 
 impl CheckKey {
     fn new(path: String, skin: Option<u32>) -> Self {
-        let skin = skin_for_path(&path, skin);
+        let skin = skin.filter(|_| path.ends_with(".vmdl"));
         CheckKey { path, skin }
     }
 }
 
-mod skin_kv3 {
-    use crate::kv3::lz4;
-
-    const MAX_DEPTH: usize = 64;
-    const MAX_PREALLOC: usize = 4096;
-    const TRAILER: u32 = 0xFFEE_DD00;
-    const UNPACKED: u32 = 0;
-    const LZ4: u32 = 1;
-    const MARK: u8 = 0x80;
-
-    const V5_HEADER: usize = 20 + 25 * 4;
-
-    mod kind {
-        pub const NULL: u8 = 1;
-        pub const BOOL: u8 = 2;
-        pub const INT64: u8 = 3;
-        pub const UINT64: u8 = 4;
-        pub const DOUBLE: u8 = 5;
-        pub const STRING: u8 = 6;
-        pub const ARRAY: u8 = 8;
-        pub const OBJECT: u8 = 9;
-        pub const LONG_ARRAY: u8 = 10;
-        pub const INT32: u8 = 11;
-        pub const UINT32: u8 = 12;
-        pub const TRUE: u8 = 13;
-        pub const FALSE: u8 = 14;
-        pub const INT_ZERO: u8 = 15;
-        pub const INT_ONE: u8 = 16;
-        pub const DOUBLE_ZERO: u8 = 17;
-        pub const DOUBLE_ONE: u8 = 18;
-        pub const SHORT_ARRAY: u8 = 24;
-        pub const SIDE_ARRAY: u8 = 25;
+fn unmarked(value: &Value) -> &Value {
+    match value {
+        Value::Marked(_, inner) => inner,
+        value => value,
     }
+}
 
-    enum Val {
-        Int(i64),
-        Float(f64),
-        Str(String),
-        Array(Vec<Val>),
-        Object(Vec<(String, Val)>),
-        Other,
+fn member<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
+    unmarked(value).get(key).map(unmarked)
+}
+
+fn skin_number(value: &Value) -> Option<u32> {
+    match value {
+        Value::Plain(kind::DOUBLE_ZERO) => Some(0),
+        Value::Plain(kind::DOUBLE_ONE) => Some(1),
+        Value::Double(number) if number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(number) => Some(*number as u32),
+        Value::Object(_) if member(value, "m_nType")?.as_str() == Some("PF_TYPE_LITERAL") => {
+            skin_number(member(value, "m_nLiteralValue")?)
+        }
+        value => value.as_u64().and_then(|number| u32::try_from(number).ok()),
     }
+}
 
-    impl Val {
-        fn get(&self, key: &str) -> Option<&Val> {
-            match self {
-                Val::Object(members) => members.iter().find(|(name, _)| name == key).map(|(_, v)| v),
-                _ => None,
-            }
-        }
+fn vmdl_material_groups(data: &[u8]) -> Option<Vec<Vec<String>>> {
+    let root = kv3::decode_block(data).ok()?.value;
+    let groups = member(&root, "m_materialGroups")?.as_array().filter(|groups| !groups.is_empty())?;
+    let materials = |group: &Value| {
+        let named = member(group, "m_materials").and_then(Value::as_array).unwrap_or_default();
+        named.iter().filter_map(|material| unmarked(material).as_str()).map(normal).collect()
+    };
+    Some(groups.iter().map(materials).collect())
+}
 
-        fn as_str(&self) -> Option<&str> {
-            match self {
-                Val::Str(s) => Some(s.as_str()),
-                _ => None,
-            }
+fn vpcf_model_skins(data: &[u8]) -> Option<Vec<(String, Option<u32>)>> {
+    let root = kv3::decode_block(data).ok()?.value;
+    let mut out = Vec::new();
+    for renderer in member(&root, "m_Renderers")?.as_array()? {
+        if member(renderer, "_class").and_then(Value::as_str) != Some("C_OP_RenderModels") {
+            continue;
         }
-
-        fn as_array(&self) -> Option<&[Val]> {
-            match self {
-                Val::Array(items) => Some(items.as_slice()),
-                _ => None,
-            }
-        }
-
-        fn as_skin_u32(&self) -> Option<u32> {
-            match self {
-                Val::Int(n) => u32::try_from(*n).ok(),
-                Val::Float(f) if *f >= 0.0 && f.fract() == 0.0 && *f <= f64::from(u32::MAX) => Some(*f as u32),
-                Val::Object(_) => {
-                    if self.get("m_nType").and_then(Val::as_str) == Some("PF_TYPE_LITERAL") {
-                        self.get("m_nLiteralValue").and_then(Val::as_skin_u32)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        }
+        let skin = member(renderer, "m_nSkin").and_then(skin_number);
+        let models = member(renderer, "m_ModelList").and_then(Value::as_array).unwrap_or_default();
+        out.extend(models.iter().filter_map(|item| member(item, "m_model")?.as_str()).map(|model| (normal(model), skin)));
     }
-
-    #[inline]
-    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-        let end = at.checked_add(4)?;
-        let b = bytes.get(at..end)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    #[inline]
-    fn checked_align(at: usize, to: usize) -> Option<usize> {
-        at.div_ceil(to).checked_mul(to)
-    }
-
-    #[inline]
-    fn checked_slice(buf: &[u8], at: usize, len: usize) -> Option<&[u8]> {
-        let end = at.checked_add(len)?;
-        buf.get(at..end)
-    }
-
-    fn read_c_strings(blob: &[u8], count: usize) -> Option<(Vec<String>, &[u8])> {
-        let mut strings = Vec::with_capacity(count.min(blob.len()).min(MAX_PREALLOC));
-        let mut rest = blob;
-        for _ in 0..count {
-            let end = memchr::memchr(0, rest)?;
-            strings.push(String::from_utf8_lossy(&rest[..end]).into_owned());
-            rest = &rest[end + 1..];
-        }
-        Some((strings, rest))
-    }
-
-    fn decode(block: &[u8]) -> Option<Val> {
-        if block.len() < 4 || &block[1..4] != b"3VK" {
-            return None;
-        }
-        match block[0] {
-            5 => decode_v5(block),
-            2..=4 => decode_earlier(block),
-            _ => None,
-        }
-    }
-
-    struct V5Reader<'b> {
-        strings: Vec<String>,
-        counts: &'b [u8],
-        bytes: &'b [u8],
-        ints: &'b [u8],
-        eights: &'b [u8],
-        side_ints: &'b [u8],
-        side_eights: &'b [u8],
-        kinds: &'b [u8],
-        at: [usize; 7],
-        nodes_left: usize,
-    }
-
-    const V5_COUNTS: usize = 0;
-    const V5_BYTES: usize = 1;
-    const V5_INTS: usize = 2;
-    const V5_EIGHTS: usize = 3;
-    const V5_SIDE_INTS: usize = 4;
-    const V5_SIDE_EIGHTS: usize = 5;
-    const V5_KINDS: usize = 6;
-
-    impl<'b> V5Reader<'b> {
-        fn next(&mut self, stream: usize, len: usize) -> Option<&'b [u8]> {
-            let buf = [self.counts, self.bytes, self.ints, self.eights, self.side_ints, self.side_eights, self.kinds][stream];
-            let at = self.at[stream];
-            let slice = checked_slice(buf, at, len)?;
-            self.at[stream] = at + len;
-            Some(slice)
-        }
-
-        fn i32_from(&mut self, stream: usize) -> Option<i32> {
-            let b = self.next(stream, 4)?;
-            Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        }
-
-        fn u32_from(&mut self, stream: usize) -> Option<u32> {
-            let b = self.next(stream, 4)?;
-            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        }
-
-        fn eight_from(&mut self, stream: usize) -> Option<[u8; 8]> {
-            let b = self.next(stream, 8)?;
-            Some([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        }
-
-        fn string(&mut self, stream: usize) -> Option<Option<String>> {
-            let idx = self.i32_from(stream)?;
-            if idx == -1 {
-                return Some(None);
-            }
-            let idx = usize::try_from(idx).ok()?;
-            self.strings.get(idx).cloned().map(Some)
-        }
-
-        fn next_kind(&mut self) -> Option<u8> {
-            let raw = self.next(V5_KINDS, 1)?[0];
-            if raw & MARK != 0 {
-                let _mark = self.next(V5_KINDS, 1)?;
-                Some(raw & !MARK)
-            } else {
-                Some(raw)
-            }
-        }
-
-        fn value(&mut self, of: Option<u8>, side: bool, depth: usize) -> Option<Val> {
-            if depth >= MAX_DEPTH || self.nodes_left == 0 {
-                return None;
-            }
-            self.nodes_left -= 1;
-            let of = match of {
-                Some(of) => of,
-                None => self.next_kind()?,
-            };
-            let int_stream = if side { V5_SIDE_INTS } else { V5_INTS };
-            let eight_stream = if side { V5_SIDE_EIGHTS } else { V5_EIGHTS };
-            let val = match of {
-                kind::NULL | kind::TRUE | kind::FALSE => Val::Other,
-                kind::INT_ZERO => Val::Int(0),
-                kind::INT_ONE => Val::Int(1),
-                kind::DOUBLE_ZERO => Val::Float(0.0),
-                kind::DOUBLE_ONE => Val::Float(1.0),
-                kind::BOOL => {
-                    let _ = self.next(V5_BYTES, 1)?;
-                    Val::Other
-                }
-                kind::INT64 => Val::Int(i64::from_le_bytes(self.eight_from(eight_stream)?)),
-                kind::UINT64 => Val::Int(u64::from_le_bytes(self.eight_from(eight_stream)?) as i64),
-                kind::DOUBLE => Val::Float(f64::from_le_bytes(self.eight_from(eight_stream)?)),
-                kind::INT32 => Val::Int(i64::from(self.i32_from(int_stream)?)),
-                kind::UINT32 => Val::Int(i64::from(self.u32_from(int_stream)?)),
-                kind::STRING => match self.string(int_stream)? {
-                    Some(s) => Val::Str(s),
-                    None => Val::Other,
-                },
-                kind::ARRAY => {
-                    let len = usize::try_from(self.i32_from(V5_INTS)?).ok()?;
-                    let mut items = Vec::with_capacity(len.min(MAX_PREALLOC));
-                    for _ in 0..len {
-                        items.push(self.value(None, false, depth + 1)?);
-                    }
-                    Val::Array(items)
-                }
-                kind::OBJECT => {
-                    let len = self.u32_from(V5_COUNTS)? as usize;
-                    let mut members = Vec::with_capacity(len.min(MAX_PREALLOC));
-                    for _ in 0..len {
-                        let name = self.string(V5_INTS)??;
-                        members.push((name, self.value(None, false, depth + 1)?));
-                    }
-                    Val::Object(members)
-                }
-                kind::LONG_ARRAY | kind::SHORT_ARRAY | kind::SIDE_ARRAY => {
-                    let len = if of == kind::LONG_ARRAY {
-                        usize::try_from(self.i32_from(V5_INTS)?).ok()?
-                    } else {
-                        usize::from(self.next(V5_BYTES, 1)?[0])
-                    };
-                    let item_kind = self.next_kind()?;
-                    let item_side = of == kind::SIDE_ARRAY;
-                    let mut items = Vec::with_capacity(len.min(MAX_PREALLOC));
-                    for _ in 0..len {
-                        items.push(self.value(Some(item_kind), item_side, depth + 1)?);
-                    }
-                    Val::Array(items)
-                }
-                _ => return None,
-            };
-            Some(val)
-        }
-    }
-
-    fn decode_v5(block: &[u8]) -> Option<Val> {
-        if block.len() < V5_HEADER {
-            return None;
-        }
-        let mut nums = [0u32; 25];
-        for (i, n) in nums.iter_mut().enumerate() {
-            *n = u32_at(block, 20 + 4 * i)?;
-        }
-        let (first, second) = match nums[0] {
-            UNPACKED => {
-                if nums[14] != 0 || nums[16] != 0 {
-                    return None;
-                }
-                let first_end = V5_HEADER.checked_add(nums[13] as usize)?;
-                let second_end = first_end.checked_add(nums[15] as usize)?;
-                (block.get(V5_HEADER..first_end)?.to_vec(), block.get(first_end..second_end)?.to_vec())
-            }
-            LZ4 => {
-                let first_end = V5_HEADER.checked_add(nums[14] as usize)?;
-                let second_end = first_end.checked_add(nums[16] as usize)?;
-                let f = lz4::unpack(block.get(V5_HEADER..first_end)?, nums[13] as usize).ok()?;
-                let s = lz4::unpack(block.get(first_end..second_end)?, nums[15] as usize).ok()?;
-                (f, s)
-            }
-            _ => return None,
-        };
-
-        let string_bytes = nums[2] as usize;
-        let blob = checked_slice(&first, 0, string_bytes)?;
-        let ints_at = checked_align(string_bytes, 4)?;
-        let first_ints_cnt = nums[3] as usize;
-        if first_ints_cnt == 0 {
-            return None;
-        }
-        let string_count = u32_at(&first, ints_at)? as usize;
-        let (strings, _) = read_c_strings(blob, string_count)?;
-        let side_ints_len = first_ints_cnt.checked_sub(1)?.checked_mul(4)?;
-        let side_ints = checked_slice(&first, ints_at.checked_add(4)?, side_ints_len)?;
-        let after_ints = ints_at.checked_add(first_ints_cnt.checked_mul(4)?)?;
-        let side_eights_cnt = nums[4] as usize;
-        let side_eights_at = if side_eights_cnt > 0 { checked_align(after_ints, 8)? } else { after_ints };
-        let side_eights_len = side_eights_cnt.checked_mul(8)?;
-        let side_eights = checked_slice(&first, side_eights_at, side_eights_len)?;
-        if side_eights_at.checked_add(side_eights_len)? != first.len() {
-            return None;
-        }
-
-        let mut at = 0usize;
-        let counts_len = (nums[22] as usize).checked_mul(4)?;
-        let counts = checked_slice(&second, at, counts_len)?;
-        at = at.checked_add(counts_len)?;
-        let bytes_len = nums[17] as usize;
-        let bytes = checked_slice(&second, at, bytes_len)?;
-        at = at.checked_add(bytes_len)?;
-        let shorts_cnt = nums[18] as usize;
-        if shorts_cnt > 0 {
-            at = checked_align(at, 2)?.checked_add(shorts_cnt.checked_mul(2)?)?;
-        }
-        let ints_cnt = nums[19] as usize;
-        let ints = if ints_cnt > 0 {
-            at = checked_align(at, 4)?;
-            let len = ints_cnt.checked_mul(4)?;
-            let slice = checked_slice(&second, at, len)?;
-            at = at.checked_add(len)?;
-            slice
-        } else {
-            &[]
-        };
-        let eights_cnt = nums[20] as usize;
-        let eights = if eights_cnt > 0 {
-            at = checked_align(at, 8)?;
-            let len = eights_cnt.checked_mul(8)?;
-            let slice = checked_slice(&second, at, len)?;
-            at = at.checked_add(len)?;
-            slice
-        } else {
-            &[]
-        };
-        let kinds_len = nums[5] as usize;
-        let kinds = checked_slice(&second, at, kinds_len)?;
-        at = at.checked_add(kinds_len)?;
-        if u32_at(&second, at)? != TRAILER || at.checked_add(4)? != second.len() {
-            return None;
-        }
-
-        let nodes_left = first.len().saturating_add(second.len()).saturating_mul(16).max(65_536);
-        let mut reader = V5Reader { strings, counts, bytes, ints, eights, side_ints, side_eights, kinds, at: [0; 7], nodes_left };
-        reader.value(None, false, 0)
-    }
-
-    struct EarlierReader<'b> {
-        strings: Vec<String>,
-        bytes: &'b [u8],
-        ints: &'b [u8],
-        eights: &'b [u8],
-        kinds: &'b [u8],
-        at: [usize; 4],
-        nodes_left: usize,
-    }
-
-    const E_BYTES: usize = 0;
-    const E_INTS: usize = 1;
-    const E_EIGHTS: usize = 2;
-    const E_KINDS: usize = 3;
-
-    impl<'b> EarlierReader<'b> {
-        fn next(&mut self, stream: usize, len: usize) -> Option<&'b [u8]> {
-            let buf = [self.bytes, self.ints, self.eights, self.kinds][stream];
-            let at = self.at[stream];
-            let slice = checked_slice(buf, at, len)?;
-            self.at[stream] = at + len;
-            Some(slice)
-        }
-
-        fn i32(&mut self) -> Option<i32> {
-            let b = self.next(E_INTS, 4)?;
-            Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        }
-
-        fn eight(&mut self) -> Option<[u8; 8]> {
-            let b = self.next(E_EIGHTS, 8)?;
-            Some([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        }
-
-        fn string(&mut self) -> Option<Option<String>> {
-            let idx = self.i32()?;
-            if idx == -1 {
-                return Some(None);
-            }
-            let idx = usize::try_from(idx).ok()?;
-            self.strings.get(idx).cloned().map(Some)
-        }
-
-        fn next_kind(&mut self) -> Option<u8> {
-            let raw = self.next(E_KINDS, 1)?[0];
-            if raw & MARK != 0 {
-                let _mark = self.next(E_KINDS, 1)?;
-                Some(raw & !MARK)
-            } else {
-                Some(raw)
-            }
-        }
-
-        fn value(&mut self, of: Option<u8>, depth: usize) -> Option<Val> {
-            if depth >= MAX_DEPTH || self.nodes_left == 0 {
-                return None;
-            }
-            self.nodes_left -= 1;
-            let of = match of {
-                Some(of) => of,
-                None => self.next_kind()?,
-            };
-            let val = match of {
-                kind::NULL | kind::TRUE | kind::FALSE => Val::Other,
-                kind::INT_ZERO => Val::Int(0),
-                kind::INT_ONE => Val::Int(1),
-                kind::DOUBLE_ZERO => Val::Float(0.0),
-                kind::DOUBLE_ONE => Val::Float(1.0),
-                kind::BOOL => {
-                    let _ = self.next(E_BYTES, 1)?;
-                    Val::Other
-                }
-                kind::INT64 => Val::Int(i64::from_le_bytes(self.eight()?)),
-                kind::UINT64 => Val::Int(u64::from_le_bytes(self.eight()?) as i64),
-                kind::DOUBLE => Val::Float(f64::from_le_bytes(self.eight()?)),
-                kind::INT32 => Val::Int(i64::from(self.i32()?)),
-                kind::UINT32 => Val::Int(i64::from(self.i32()? as u32)),
-                kind::STRING => match self.string()? {
-                    Some(s) => Val::Str(s),
-                    None => Val::Other,
-                },
-                kind::ARRAY => {
-                    let len = usize::try_from(self.i32()?).ok()?;
-                    let mut items = Vec::with_capacity(len.min(MAX_PREALLOC));
-                    for _ in 0..len {
-                        items.push(self.value(None, depth + 1)?);
-                    }
-                    Val::Array(items)
-                }
-                kind::OBJECT => {
-                    let len = usize::try_from(self.i32()?).ok()?;
-                    let mut members = Vec::with_capacity(len.min(MAX_PREALLOC));
-                    for _ in 0..len {
-                        let name = self.string()??;
-                        members.push((name, self.value(None, depth + 1)?));
-                    }
-                    Val::Object(members)
-                }
-                kind::LONG_ARRAY | kind::SHORT_ARRAY => {
-                    let len = if of == kind::LONG_ARRAY {
-                        usize::try_from(self.i32()?).ok()?
-                    } else {
-                        usize::from(self.next(E_BYTES, 1)?[0])
-                    };
-                    let item_kind = self.next_kind()?;
-                    let mut items = Vec::with_capacity(len.min(MAX_PREALLOC));
-                    for _ in 0..len {
-                        items.push(self.value(Some(item_kind), depth + 1)?);
-                    }
-                    Val::Array(items)
-                }
-                _ => return None,
-            };
-            Some(val)
-        }
-    }
-
-    fn decode_earlier(block: &[u8]) -> Option<Val> {
-        let ver = block[0];
-        let header_len = if ver >= 4 { 72 } else { 64 };
-        if block.len() < header_len {
-            return None;
-        }
-        let compression = u32_at(block, 20)?;
-        let bytes_cnt = u32_at(block, 28)? as usize;
-        let ints_cnt = u32_at(block, 32)? as usize;
-        let eights_cnt = u32_at(block, 36)? as usize;
-        let sk_len = u32_at(block, 40)? as usize;
-        let size = u32_at(block, 48)? as usize;
-        let packed = u32_at(block, 52)? as usize;
-        let blocks_cnt = u32_at(block, 56)?;
-        if blocks_cnt != 0 {
-            return None;
-        }
-        let twos = if ver >= 4 { u32_at(block, 64)? as usize } else { 0 };
-        let payload = checked_slice(block, header_len, packed)?;
-        let buf = match compression {
-            UNPACKED => {
-                if payload.len() != size {
-                    return None;
-                }
-                payload.to_vec()
-            }
-            LZ4 => lz4::unpack(payload, size).ok()?,
-            _ => return None,
-        };
-
-        let bytes = checked_slice(&buf, 0, bytes_cnt)?;
-        let after_twos = if ver >= 4 && twos > 0 {
-            checked_align(bytes_cnt, 2)?.checked_add(twos.checked_mul(2)?)?
-        } else {
-            bytes_cnt
-        };
-        let ints_at = checked_align(after_twos, 4)?;
-        let ints = checked_slice(&buf, ints_at, ints_cnt.checked_mul(4)?)?;
-        let eights_at = checked_align(ints_at.checked_add(ints.len())?, 8)?;
-        let eights = checked_slice(&buf, eights_at, eights_cnt.checked_mul(8)?)?;
-        let rest_at = eights_at.checked_add(eights.len())?;
-        let rest = checked_slice(&buf, rest_at, sk_len)?;
-        if u32_at(&buf, rest_at.checked_add(rest.len())?)? != TRAILER || rest_at.checked_add(rest.len())?.checked_add(4)? != buf.len() {
-            return None;
-        }
-
-        let nodes_left = buf.len().saturating_mul(16).max(65_536);
-        let mut reader = EarlierReader { strings: Vec::new(), bytes, ints, eights, kinds: &[], at: [0; 4], nodes_left };
-        let str_count = usize::try_from(reader.i32()?).ok()?;
-        let (strings, kinds) = read_c_strings(rest, str_count)?;
-        reader.strings = strings;
-        reader.kinds = kinds;
-        reader.value(None, 0)
-    }
-
-    pub(super) fn vmdl_material_groups(data: &[u8]) -> Option<Vec<Vec<String>>> {
-        let root = decode(data)?;
-        let groups = root.get("m_materialGroups")?.as_array()?;
-        if groups.is_empty() {
-            return None;
-        }
-        let mut out = Vec::with_capacity(groups.len());
-        for group in groups {
-            let mats = group
-                .get("m_materials")
-                .and_then(Val::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Val::as_str)
-                        .map(super::normal)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            out.push(mats);
-        }
-        Some(out)
-    }
-
-    pub(super) fn vpcf_model_skins(data: &[u8]) -> Option<Vec<(String, Option<u32>)>> {
-        let root = decode(data)?;
-        let renderers = root.get("m_Renderers")?.as_array()?;
-        let mut out = Vec::new();
-        for renderer in renderers {
-            if renderer.get("_class").and_then(Val::as_str) != Some("C_OP_RenderModels") {
-                continue;
-            }
-            let skin = renderer.get("m_nSkin").and_then(Val::as_skin_u32);
-            let Some(models) = renderer.get("m_ModelList").and_then(Val::as_array) else { continue };
-            for item in models {
-                if let Some(model) = item.get("m_model").and_then(Val::as_str) {
-                    out.push((super::normal(model), skin));
-                }
-            }
-        }
-        Some(out)
-    }
+    Some(out)
 }
 
 fn read_block_bytes<'p>(
@@ -872,15 +398,15 @@ fn read_block_bytes<'p>(
     prefix: &'p [u8],
     full_size: usize,
     block: BlockInfo,
-) -> Option<Cow<'p, [u8]>> {
-    let end = block.end()?;
+) -> Result<Option<Cow<'p, [u8]>>> {
+    let Some(end) = block.end() else { return Ok(None) };
     if end <= prefix.len() {
-        return Some(Cow::Borrowed(&prefix[block.start..end]));
+        return Ok(Some(Cow::Borrowed(&prefix[block.start..end])));
     }
     if end <= full_size && block.len <= MAX_KV3_DATA_BYTES {
-        return archive.read_entry_range_keeping_open(entry, open, block.start..end).ok().map(Cow::Owned);
+        return archive.read_entry_range_keeping_open(entry, open, block.start..end).map(|data| Some(Cow::Owned(data)));
     }
-    None
+    Ok(None)
 }
 
 fn read_entry_deps(
@@ -889,79 +415,58 @@ fn read_entry_deps(
     open: &OpenFiles,
     path: &str,
     skin: Option<u32>,
-) -> Option<Vec<CheckKey>> {
-    let prefix = archive.read_entry_prefix_keeping_open(entry, open, RERL_PREFIX_BYTES).ok()?;
+) -> Result<Vec<CheckKey>> {
+    let mut prefix = archive.read_entry_prefix_keeping_open(entry, open, RERL_PREFIX_BYTES)?;
     let full_size = entry.size();
-    let (parts, data_bytes): (Vec<String>, Option<Vec<u8>>) = match block_table(&prefix, WHAT) {
-        Ok(blocks) => {
-            let rerl = blocks.iter().rfind(|b| &b.name == b"RERL").copied();
-            let parts = match rerl {
-                None => Vec::new(),
-                Some(rerl) => {
-                    let from_block = rerl.end().and_then(|rerl_end| {
-                        if rerl_end <= prefix.len() {
-                            references_in_block(&prefix[rerl.start..rerl_end]).ok()
-                        } else if rerl_end <= full_size {
-                            let rerl_bytes = archive.read_entry_range_keeping_open(entry, open, rerl.start..rerl_end).ok()?;
-                            references_in_block(&rerl_bytes).ok()
-                        } else {
-                            None
-                        }
-                    });
-                    match from_block {
-                        Some(refs) => refs,
-                        None if prefix.len() == full_size => references(&prefix).unwrap_or_default(),
-                        None => archive
-                            .read_entry_range_keeping_open(entry, open, 0..full_size)
-                            .ok()
-                            .map(|file| references(&file).unwrap_or_default())?,
-                    }
+    let mut blocks = block_table(&prefix, WHAT);
+    if blocks.is_err() && prefix.len() != full_size {
+        prefix = archive.read_entry_range_keeping_open(entry, open, 0..full_size)?;
+        blocks = block_table(&prefix, WHAT);
+    }
+    let Ok(blocks) = blocks else { return Ok(Vec::new()) };
+    let parts = match blocks.iter().rfind(|b| &b.name == b"RERL") {
+        None => Vec::new(),
+        Some(rerl) => {
+            let from_block = rerl.end().and_then(|rerl_end| {
+                if rerl_end <= prefix.len() {
+                    references_in_block(&prefix[rerl.start..rerl_end]).ok()
+                } else if rerl_end <= full_size {
+                    let rerl_bytes = archive.read_entry_range_keeping_open(entry, open, rerl.start..rerl_end).ok()?;
+                    references_in_block(&rerl_bytes).ok()
+                } else {
+                    None
                 }
-            };
-            let need_data = (path.ends_with(".vmdl") && skin.is_some())
-                || (path.ends_with(".vpcf")
-                    && parts.iter().any(|r| r.len() >= 5 && r.as_bytes()[r.len() - 5..].eq_ignore_ascii_case(b".vmdl")));
-            let data_bytes = if need_data {
-                blocks
-                    .iter()
-                    .rfind(|b| &b.name == b"DATA")
-                    .copied()
-                    .and_then(|block| read_block_bytes(archive, entry, open, &prefix, full_size, block))
-                    .map(Cow::into_owned)
-            } else {
-                None
-            };
-            (parts, data_bytes)
-        }
-        Err(_) => {
-            if prefix.len() == full_size {
-                return Some(Vec::new());
+            });
+            match from_block {
+                Some(refs) => refs,
+                None if prefix.len() == full_size => references(&prefix).unwrap_or_default(),
+                None => references(&archive.read_entry_range_keeping_open(entry, open, 0..full_size)?).unwrap_or_default(),
             }
-            let file = archive.read_entry_range_keeping_open(entry, open, 0..full_size).ok()?;
-            let parts = references(&file).unwrap_or_default();
-            let need_data = (path.ends_with(".vmdl") && skin.is_some())
-                || (path.ends_with(".vpcf")
-                    && parts.iter().any(|r| r.len() >= 5 && r.as_bytes()[r.len() - 5..].eq_ignore_ascii_case(b".vmdl")));
-            let data_bytes = if need_data {
-                find_block(&file, b"DATA", WHAT)
-                    .ok()
-                    .flatten()
-                    .and_then(|block| block.end().and_then(|end| file.get(block.start..end)).map(<[u8]>::to_vec))
-            } else {
-                None
-            };
-            (parts, data_bytes)
         }
     };
+    let need_data = (path.ends_with(".vmdl") && skin.is_some())
+        || (path.ends_with(".vpcf")
+            && parts.iter().any(|r| r.len() >= 5 && r.as_bytes()[r.len() - 5..].eq_ignore_ascii_case(b".vmdl")));
+    let data_bytes = match blocks.iter().rfind(|b| need_data && &b.name == b"DATA") {
+        Some(&block) => read_block_bytes(archive, entry, open, &prefix, full_size, block)?,
+        None => None,
+    };
 
-    Some(resolve_deps(path, skin, parts, data_bytes.as_deref()))
+    Ok(resolve_deps(path, skin, parts, data_bytes.as_deref()))
+}
+
+fn checked_part<'n>(path: &str, named: &'n str) -> Option<Cow<'n, str>> {
+    if named.eq_ignore_ascii_case(path) {
+        return None;
+    }
+    Some(normal_cow(named)).filter(|dep| CHECKED.iter().any(|ending| dep.ends_with(ending)))
 }
 
 fn resolve_deps(path: &str, skin: Option<u32>, parts: Vec<String>, data: Option<&[u8]>) -> Vec<CheckKey> {
     if path.ends_with(".vmdl")
         && let Some(skin_idx) = skin
         && let Some(data) = data
-        && let Some(groups) = skin_kv3::vmdl_material_groups(data)
+        && let Some(groups) = vmdl_material_groups(data)
         && let Some(selected) = groups.get(skin_idx as usize)
         && !selected.is_empty()
     {
@@ -974,14 +479,7 @@ fn resolve_deps(path: &str, skin: Option<u32>, parts: Vec<String>, data: Option<
         let selected_mats: FxHashSet<&str> = selected.iter().map(String::as_str).collect();
         let mut deps = Vec::with_capacity(parts.len());
         let mut seen: FxHashSet<String> = FxHashSet::default();
-        for named in &parts {
-            if named.eq_ignore_ascii_case(path) {
-                continue;
-            }
-            let dep = normal_cow(named);
-            if !CHECKED.iter().any(|ending| dep.ends_with(ending)) {
-                continue;
-            }
+        for dep in parts.iter().filter_map(|named| checked_part(path, named)) {
             if all_group_mats.contains(dep.as_ref()) && !selected_mats.contains(dep.as_ref()) {
                 continue;
             }
@@ -1002,20 +500,13 @@ fn resolve_deps(path: &str, skin: Option<u32>, parts: Vec<String>, data: Option<
     }
 
     let model_skins: Option<Vec<(String, Option<u32>)>> = if path.ends_with(".vpcf") {
-        data.and_then(skin_kv3::vpcf_model_skins).filter(|list| !list.is_empty())
+        data.and_then(vpcf_model_skins).filter(|list| !list.is_empty())
     } else {
         None
     };
 
     let mut deps = Vec::with_capacity(parts.len());
-    for named in parts {
-        if named.eq_ignore_ascii_case(path) {
-            continue;
-        }
-        let dep = normal_cow(&named);
-        if !CHECKED.iter().any(|ending| dep.ends_with(ending)) {
-            continue;
-        }
+    for dep in parts.iter().filter_map(|named| checked_part(path, named)) {
         let owned = dep.into_owned();
         if owned.ends_with(".vmdl")
             && let Some(render_models) = &model_skins
@@ -1084,18 +575,14 @@ fn one_folder_apart(dir: &[u8], wanted: &[&[u8]]) -> bool {
     count == wanted.len() && diffs == 1
 }
 
-fn stand_in_linear(archive: &Archive, compiled: &str) -> Option<(Entry, String)> {
+fn stand_in_among<'e>(archive: &Archive, entries: impl IntoIterator<Item = &'e Entry>, compiled: &str) -> Option<(Entry, String)> {
     let (folders, file) = compiled.rsplit_once('/')?;
     let (name, ext) = file.rsplit_once('.')?;
     let wanted: Vec<&[u8]> = folders.split('/').map(str::as_bytes).collect();
-    let (name_b, ext_b) = (name.as_bytes(), ext.as_bytes());
     let mut found: Option<Entry> = None;
-    for entry in archive.entries() {
+    for entry in entries {
         let (dir, n, e) = archive.entry_parts(entry);
-        if e.len() != ext_b.len() || n.len() != name_b.len() {
-            continue;
-        }
-        if n.eq_ignore_ascii_case(name_b) && e.eq_ignore_ascii_case(ext_b) && one_folder_apart(dir, &wanted) {
+        if n.eq_ignore_ascii_case(name.as_bytes()) && e.eq_ignore_ascii_case(ext.as_bytes()) && one_folder_apart(dir, &wanted) {
             if found.is_some() {
                 return None;
             }
@@ -1106,33 +593,11 @@ fn stand_in_linear(archive: &Archive, compiled: &str) -> Option<(Entry, String)>
 }
 
 fn stand_in_indexed(archive: &Archive, index: &[(u64, u32)], compiled: &str) -> Option<(Entry, String)> {
-    let (folders, file) = compiled.rsplit_once('/')?;
-    let (name, ext) = file.rsplit_once('.')?;
-    let wanted: Vec<&[u8]> = folders.split('/').map(str::as_bytes).collect();
-    let (name_b, ext_b) = (name.as_bytes(), ext.as_bytes());
-    let key = name_ext_hash(name_b, ext_b);
-    let entries = archive.entries();
+    let (name, ext) = compiled.rsplit_once('/')?.1.rsplit_once('.')?;
+    let key = name_ext_hash(name.as_bytes(), ext.as_bytes());
     let start = index.partition_point(|&(h, _)| h < key);
-    let mut found: Option<Entry> = None;
-    for &(h, idx) in &index[start..] {
-        if h != key {
-            break;
-        }
-        let entry = &entries[idx as usize];
-        let (dir, n, e) = archive.entry_parts(entry);
-        if e.len() == ext_b.len()
-            && n.len() == name_b.len()
-            && n.eq_ignore_ascii_case(name_b)
-            && e.eq_ignore_ascii_case(ext_b)
-            && one_folder_apart(dir, &wanted)
-        {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(*entry);
-        }
-    }
-    found.map(|entry| (entry, archive.path_of(&entry)))
+    let same = index[start..].iter().take_while(|&&(h, _)| h == key);
+    stand_in_among(archive, same.map(|&(_, idx)| &archive.entries()[idx as usize]), compiled)
 }
 
 fn find_entry_in<'a>(archive: &'a Archive, core: Option<&'a Archive>, compiled: &str) -> Option<(&'a Archive, Entry)> {
@@ -1153,19 +618,8 @@ fn find_entry_in<'a>(archive: &'a Archive, core: Option<&'a Archive>, compiled: 
 }
 
 #[inline]
-fn with_compiled<R>(path: &str, f: impl FnOnce(&str) -> R) -> R {
-    const STACK_LEN: usize = 320;
-    let total = path.len() + 2;
-    if total <= STACK_LEN {
-        let mut buf = [0u8; STACK_LEN];
-        buf[..path.len()].copy_from_slice(path.as_bytes());
-        buf[path.len()..total].copy_from_slice(b"_c");
-        let text = std::str::from_utf8(&buf[..total]).expect("valid UTF-8 plus ASCII _c");
-        f(text)
-    } else {
-        let owned = format!("{path}_c");
-        f(&owned)
-    }
+pub(crate) fn with_compiled<R>(path: &str, f: impl FnOnce(&str) -> R) -> R {
+    with_prefix(path, "_c", f)
 }
 
 #[inline]
@@ -1191,6 +645,7 @@ pub struct Wholeness<'a> {
     waiting: RefCell<Vec<CheckKey>>,
     waiting_at: RefCell<FxHashMap<CheckKey, usize>>,
     gone: RefCell<BTreeSet<String>>,
+    unread: RefCell<Option<Error>>,
     stand_ins: RefCell<BTreeMap<String, String>>,
     stand_in_misses: Cell<usize>,
     by_name: RefCell<Option<Vec<(u64, u32)>>>,
@@ -1199,6 +654,7 @@ pub struct Wholeness<'a> {
 
 enum Discovered {
     Missing,
+    Unread(Error),
     Leaf,
     Interior(Vec<CheckKey>),
 }
@@ -1206,7 +662,10 @@ enum Discovered {
 impl<'a> Wholeness<'a> {
     pub fn new(archive: &'a Archive) -> Wholeness<'a> {
         let core = archive.dir_path().parent().map(|folder| CORE_ARCHIVE.iter().fold(folder.to_path_buf(), |path, part| path.join(part)));
-        let core = core.filter(|path| path.is_file()).and_then(|path| Archive::open(&path).ok());
+        let (core, unread) = match core.filter(|path| path.is_file()).map(|path| Archive::open(&path)).transpose() {
+            Ok(core) => (core, None),
+            Err(error) => (None, Some(error)),
+        };
         Wholeness {
             archive,
             core,
@@ -1214,6 +673,7 @@ impl<'a> Wholeness<'a> {
             waiting: RefCell::new(Vec::new()),
             waiting_at: RefCell::new(FxHashMap::default()),
             gone: RefCell::new(BTreeSet::new()),
+            unread: RefCell::new(unread),
             stand_ins: RefCell::new(BTreeMap::new()),
             stand_in_misses: Cell::new(0),
             by_name: RefCell::new(None),
@@ -1228,7 +688,7 @@ impl<'a> Wholeness<'a> {
         let misses = self.stand_in_misses.get() + 1;
         self.stand_in_misses.set(misses);
         if misses <= STAND_IN_INDEX_THRESHOLD && self.by_name.borrow().is_none() {
-            return stand_in_linear(self.archive, compiled);
+            return stand_in_among(self.archive, self.archive.entries(), compiled);
         }
         let mut by_name = self.by_name.borrow_mut();
         let index = by_name.get_or_insert_with(|| build_stand_in_index(self.archive));
@@ -1239,12 +699,12 @@ impl<'a> Wholeness<'a> {
         self.stand_ins.borrow().iter().map(|(named, there)| (named.clone(), there.clone())).collect()
     }
 
-    fn find_entry(&self, compiled: &str) -> Option<(&Archive, Entry)> {
-        find_entry_in(self.archive, self.core.as_ref(), compiled)
-    }
-
     pub fn gone(&self) -> Vec<String> {
         self.gone.borrow().iter().cloned().collect()
+    }
+
+    pub(crate) fn take_unread(&self) -> Option<Error> {
+        self.unread.borrow_mut().take()
     }
 
     pub fn is_whole(&self, path: &str) -> bool {
@@ -1252,9 +712,7 @@ impl<'a> Wholeness<'a> {
     }
 
     pub fn check_with_skin(&self, path: &str, skin: Option<u32>) -> bool {
-        let norm = normal_cow(path);
-        let skin = skin_for_path(norm.as_ref(), skin);
-        self.look(norm.as_ref(), skin).0
+        self.look(normal_cow(path).as_ref(), skin).0
     }
 
     pub fn check_batch<S: AsRef<str>>(&self, paths: &[S]) -> Vec<bool> {
@@ -1331,10 +789,7 @@ impl<'a> Wholeness<'a> {
             known_before: &known_before,
         };
 
-        let workers = std::thread::available_parallelism()
-            .map_or(6, |n| n.get())
-            .clamp(2, 8)
-            .min(roots.len());
+        let workers = std::thread::available_parallelism().map_or(6, |n| n.get()).clamp(2, 8);
 
         struct WorkerBatch {
             nodes: Vec<(CheckKey, Discovered)>,
@@ -1396,7 +851,7 @@ impl<'a> Wholeness<'a> {
                                     let found = explicit_stand_in(main_archive, compiled).or_else(|| {
                                         let misses = shared_ref.stand_in_misses.fetch_add(1, Ordering::Relaxed) + 1;
                                         if misses <= STAND_IN_INDEX_THRESHOLD && shared_ref.stand_in_index.get().is_none() {
-                                            stand_in_linear(main_archive, compiled)
+                                            stand_in_among(main_archive, main_archive.entries(), compiled)
                                         } else {
                                             let idx = shared_ref.stand_in_index.get_or_init(|| build_stand_in_index(main_archive));
                                             stand_in_indexed(main_archive, idx, compiled)
@@ -1412,11 +867,11 @@ impl<'a> Wholeness<'a> {
                                 None => Discovered::Missing,
                                 Some(_) if !NAMING.iter().any(|ending| key.path.ends_with(ending)) => Discovered::Leaf,
                                 Some((archive, entry)) => match read_entry_deps(archive, &entry, &open, &key.path, key.skin) {
-                                    Some(deps) => {
+                                    Ok(deps) => {
                                         new_deps.extend(deps.iter().cloned());
                                         Discovered::Interior(deps)
                                     }
-                                    None => Discovered::Missing,
+                                    Err(error) => Discovered::Unread(error),
                                 },
                             };
                             local_nodes.push((key, node));
@@ -1438,7 +893,8 @@ impl<'a> Wholeness<'a> {
                     }
                 }));
             }
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            let stopped = |_| self.note_unread(Error::format("the game's compiled files", "looking through them stopped unexpectedly"));
+            handles.into_iter().filter_map(|h| h.join().map_err(stopped).ok()).collect()
         });
 
         let total_misses = shared.stand_in_misses.load(Ordering::Relaxed);
@@ -1465,6 +921,10 @@ impl<'a> Wholeness<'a> {
                             gone.insert(key.path.clone());
                             known.insert(key, false);
                         }
+                        Discovered::Unread(error) => {
+                            self.note_unread(error);
+                            known.insert(key, true);
+                        }
                         Discovered::Leaf => {
                             known.insert(key, true);
                         }
@@ -1479,6 +939,10 @@ impl<'a> Wholeness<'a> {
         for root in &roots {
             self.resolve_in_graph(root, &graph);
         }
+    }
+
+    fn note_unread(&self, error: Error) {
+        self.unread.borrow_mut().get_or_insert(error);
     }
 
     fn resolve_in_graph(&self, key: &CheckKey, graph: &FxHashMap<CheckKey, Vec<CheckKey>>) -> (bool, Option<usize>) {
@@ -1497,7 +961,7 @@ impl<'a> Wholeness<'a> {
                 let (part, on) = self.resolve_in_graph(dep, graph);
                 (whole && part, first.into_iter().chain(on).min())
             }),
-            None => (false, None),
+            None => (true, None),
         };
 
         if leans_on.is_some_and(|on| on < place) {
@@ -1527,7 +991,7 @@ impl<'a> Wholeness<'a> {
         self.waiting.borrow_mut().push(key.clone());
         self.waiting_at.borrow_mut().insert(key.clone(), place);
         let found = with_compiled(&key.path, |compiled| {
-            self.find_entry(compiled).or_else(|| {
+            find_entry_in(self.archive, self.core.as_ref(), compiled).or_else(|| {
                 let (entry, there) = self.stand_in(compiled)?;
                 self.stand_ins.borrow_mut().insert(compiled.to_string(), there);
                 Some((self.archive, entry))
@@ -1540,11 +1004,14 @@ impl<'a> Wholeness<'a> {
             }
             Some(_) if !NAMING.iter().any(|ending| key.path.ends_with(ending)) => (true, None),
             Some((archive, entry)) => match read_entry_deps(archive, &entry, &self.open, &key.path, key.skin) {
-                Some(deps) => deps
+                Ok(deps) => deps
                     .into_iter()
                     .map(|dep| self.look(&dep.path, dep.skin))
                     .fold((true, None), |(whole, first), (part, on)| (whole && part, first.into_iter().chain(on).min())),
-                None => (false, None),
+                Err(error) => {
+                    self.note_unread(error);
+                    (true, None)
+                }
             },
         };
         if leans_on.is_some_and(|on| on < place) {
@@ -1604,44 +1071,30 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::trees::tests::archive_of;
     use crate::vpk::{self, PackFile};
 
     pub(crate) fn compiled_file(named: &[&str]) -> Vec<u8> {
-        let mut file = Vec::new();
-        let push = |file: &mut Vec<u8>, number: u32| file.extend_from_slice(&number.to_le_bytes());
-        push(&mut file, 0);
-        file.extend_from_slice(&[12, 0, 1, 0]);
-        push(&mut file, 8);
-        push(&mut file, 2);
-        let mut paths = Vec::new();
-        for path in named {
-            paths.extend_from_slice(path.as_bytes());
-            paths.push(0);
+        compiled_file_with_data(named, &[])
+    }
+
+    pub(crate) fn archive_with_unreadable(files: &[PackFile<'_>], unreadable: &[&str]) -> Vec<u8> {
+        let mut bytes = vpk::build(files).unwrap();
+        for path in unreadable {
+            let data = files.iter().find(|file| file.path == *path).expect("one of the files").data;
+            let name = path.rsplit_once('/').unwrap().1.rsplit_once('.').unwrap().0;
+            let listed = [name.as_bytes(), b"\0", &hash::crc32(data).to_le_bytes()].concat();
+            let at = bytes.windows(listed.len()).position(|part| part == listed).unwrap() + listed.len() + 2;
+            bytes[at..at + 2].copy_from_slice(&7u16.to_le_bytes());
         }
-        file.extend_from_slice(b"RERL");
-        push(&mut file, 40 - 20);
-        push(&mut file, (8 + 16 * named.len() + paths.len()) as u32);
-        file.extend_from_slice(b"DATA");
-        push(&mut file, 0);
-        push(&mut file, 0);
-        push(&mut file, 8);
-        push(&mut file, named.len() as u32);
-        let paths_at = 48 + 16 * named.len();
-        let mut path_off = 0usize;
-        for (index, path) in named.iter().enumerate() {
-            let entry = 48 + 16 * index;
-            file.extend_from_slice(&(index as u64 + 1).to_le_bytes());
-            push(&mut file, (paths_at + path_off - (entry + 8)) as u32);
-            push(&mut file, 0);
-            path_off += path.len() + 1;
-        }
-        file.extend_from_slice(&paths);
-        file
+        bytes
     }
 
     #[test]
     fn a_compiled_file_says_which_files_it_names() {
-        let file = compiled_file(&["particles/a/child.vpcf", "materials/a/smoke.vtex"]);
+        let mut file = compiled_file(&["particles/a/child.vpcf", "materials/a/smoke.vtex"]);
+        assert_eq!(references(&file).unwrap(), ["particles/a/child.vpcf", "materials/a/smoke.vtex"]);
+        file[32..40].fill(0);
         assert_eq!(references(&file).unwrap(), ["particles/a/child.vpcf", "materials/a/smoke.vtex"]);
         assert!(references(&compiled_file(&[])).unwrap().is_empty());
         assert!(references(&file[..30]).is_err(), "cut short");
@@ -1658,8 +1111,7 @@ pub(crate) mod tests {
             ("particles/a/screen.vpcf_c".into(), compiled_file(&["loadingscreens/a/loadingscreen.vtex"])),
             ("panorama/images/loadingscreens/a/loadingscreen.vtex_c".into(), b"texture".to_vec()),
         ];
-        let packed: Vec<PackFile<'_>> = files.iter().map(|(path, data)| PackFile { path, data }).collect();
-        let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
+        let archive = archive_of(&files);
         let whole = Wholeness::new(&archive);
         assert!(whole.is_whole("particles/a/whole.vpcf"), "it, its child and its picture; a shader is not looked for");
         assert!(whole.is_whole("Particles\\A\\Whole.vpcf"), "however it is spelled");
@@ -1683,8 +1135,7 @@ pub(crate) mod tests {
             ("particles/econ/items/lina/twice.vpcf_c".into(), compiled_file(&[])),
             ("models/items/qop/lvl2/refit.vmdl_c".into(), compiled_file(&["materials/qop/gone.vmat"])),
         ];
-        let packed: Vec<PackFile<'_>> = files.iter().map(|(path, data)| PackFile { path, data }).collect();
-        let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
+        let archive = archive_of(&files);
         let whole = Wholeness::new(&archive);
 
         assert!(whole.is_whole("particles/econ/items/nyx/hit.vpcf"), "the one file of that name, one folder away");
@@ -1708,8 +1159,7 @@ pub(crate) mod tests {
             ("particles/a/debut.vpcf_c".into(), compiled_file(&["models/a/arcana.vmdl", "materials/a/gone.vtex"])),
             ("models/a/arcana.vmdl_c".into(), compiled_file(&["particles/a/debut.vpcf"])),
         ];
-        let packed: Vec<PackFile<'_>> = files.iter().map(|(path, data)| PackFile { path, data }).collect();
-        let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
+        let archive = archive_of(&files);
         for first in ["particles/a/debut.vpcf", "models/a/arcana.vmdl"] {
             let whole = Wholeness::new(&archive);
             assert!(!whole.is_whole(first), "{first} first");
@@ -1753,8 +1203,7 @@ pub(crate) mod tests {
         roots.push("sounds/unchecked.vsnd".into());
         roots.push("particles/missing/nope.vpcf".into());
 
-        let packed: Vec<PackFile<'_>> = files.iter().map(|(path, data)| PackFile { path, data }).collect();
-        let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
+        let archive = archive_of(&files);
 
         let seq = Wholeness::new(&archive);
         let seq_results: Vec<bool> = roots.iter().map(|r| seq.is_whole(r)).collect();
@@ -1768,6 +1217,59 @@ pub(crate) mod tests {
         assert!(par.is_whole("models/big/large_rerl.vmdl"));
         assert!(!par.is_whole("particles/c/a.vpcf"));
         assert!(!par.is_whole("models/c/b.vmdl"));
+    }
+
+    #[test]
+    fn a_file_that_is_there_and_cannot_be_read_is_told_and_is_neither_gone_nor_said_to_lack_parts() {
+        let lone = compiled_file(&[]);
+        let mut files: Vec<(String, Vec<u8>)> = (0..20).map(|i| (format!("particles/ok/fx_{i:02}.vpcf_c"), lone.clone())).collect();
+        files.push(("particles/a/held.vpcf_c".into(), lone));
+        files.push(("particles/a/parent.vpcf_c".into(), compiled_file(&["particles/a/held.vpcf"])));
+        files.push(("particles/a/lost_child.vpcf_c".into(), compiled_file(&["materials/a/gone.vtex"])));
+        files.push(("particles/a/both.vpcf_c".into(), compiled_file(&["particles/a/held.vpcf", "particles/a/lost_child.vpcf"])));
+        let roots: Vec<&str> = files.iter().map(|(path, _)| path.strip_suffix("_c").unwrap()).collect();
+        let packed: Vec<PackFile<'_>> = files.iter().map(|(path, data)| PackFile { path, data }).collect();
+        let open = |unreadable: &[&str]| Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), archive_with_unreadable(&packed, unreadable)).unwrap();
+
+        let archive = open(&["particles/a/held.vpcf_c"]);
+        let (one_by_one, at_once) = (Wholeness::new(&archive), Wholeness::new(&archive));
+        let whole: Vec<bool> = roots.iter().map(|root| one_by_one.is_whole(root)).collect();
+        assert_eq!(whole, [vec![true; 22], vec![false; 2]].concat(), "what has lost a part is said to have, all the same");
+        assert_eq!(at_once.check_batch(&roots), whole);
+        for looked in [&one_by_one, &at_once] {
+            assert_eq!(looked.gone(), ["materials/a/gone.vtex"], "only what the archive does not have");
+            assert!(matches!(looked.take_unread(), Some(Error::Io { .. })));
+        }
+
+        let archive = open(&[]);
+        let healthy = Wholeness::new(&archive);
+        healthy.check_batch(&roots);
+        assert_eq!(healthy.gone(), ["materials/a/gone.vtex"]);
+        assert!(healthy.take_unread().is_none());
+    }
+
+    #[test]
+    fn a_model_whose_skins_cannot_be_read_and_a_damaged_archive_of_the_core_are_failures_to_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dota/pak01_dir.vpk");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let model = compiled_file_with_data(&[], &[7; 3 * RERL_PREFIX_BYTES]);
+        vpk::write_package(&path, &[PackFile { path: "models/a/skins.vmdl_c", data: &model }]).unwrap();
+        let archive = Archive::open(&path).unwrap();
+        let looked = Wholeness::new(&archive);
+        assert!(looked.check_with_skin("models/a/skins.vmdl", Some(1)));
+        assert!(looked.take_unread().is_none(), "no archive of the core is no failure");
+
+        let data = std::fs::OpenOptions::new().write(true).open(dir.path().join("dota/pak01_000.vpk")).unwrap();
+        data.set_len(RERL_PREFIX_BYTES as u64 + 1).unwrap();
+        let looked = Wholeness::new(&archive);
+        assert!(looked.is_whole("models/a/skins.vmdl") && looked.take_unread().is_none(), "its skins are not asked for");
+        assert!(looked.check_with_skin("models/a/skins.vmdl", Some(1)));
+        assert!(looked.gone().is_empty() && looked.take_unread().is_some());
+
+        std::fs::create_dir_all(dir.path().join("core")).unwrap();
+        std::fs::write(dir.path().join("core/pak01_dir.vpk"), b"half an archive").unwrap();
+        assert!(Wholeness::new(&archive).take_unread().is_some());
     }
 
     #[test]
@@ -1815,14 +1317,6 @@ pub(crate) mod tests {
         file
     }
 
-    fn kv3_v5_like() -> Vec<u8> {
-        let mut block = b"\x053VK".to_vec();
-        block.extend_from_slice(&[7; 16]);
-        block.extend_from_slice(&0u32.to_le_bytes());
-        block.resize(120, 0);
-        block
-    }
-
     pub(crate) fn vmdl_with_skins(version: u8, groups: &[&[&str]], extra_refs: &[&str]) -> Vec<u8> {
         use crate::kv3::{self, Value, earlier, tests::{object, text}};
 
@@ -1852,7 +1346,7 @@ pub(crate) mod tests {
             .collect();
         let root = object(&[("m_materialGroups", Value::Array(group_vals))]);
         let data = if version == 5 {
-            kv3::write(&root, &kv3_v5_like()).unwrap()
+            kv3::encode_block_uncompressed([7; 16], &root).unwrap()
         } else {
             earlier::Document::made(version, 1, root).write().unwrap()
         };
@@ -1894,8 +1388,7 @@ pub(crate) mod tests {
                 files.push((format!("{p}_c"), compiled_file(&[])));
                 batch.push((p, None));
             }
-            let packed: Vec<PackFile<'_>> = files.iter().map(|(path, data)| PackFile { path, data }).collect();
-            let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
+            let archive = archive_of(&files);
 
             let clean = Wholeness::new(&archive);
             assert!(clean.check_with_skin("models/rosh/babyroshan_alt.vmdl", Some(1)), "v{version} skin 1");
@@ -1912,16 +1405,37 @@ pub(crate) mod tests {
             assert_eq!(&res[..5], &[true, true, false, false, false], "v{version} parallel results");
             assert_eq!(par.gone(), ["materials/rosh/missing_ti2023.vmat"]);
 
-            let no_morph: Vec<PackFile<'_>> = files
-                .iter()
-                .filter(|(p, _)| p != "models/rosh/morph.vtex_c")
-                .map(|(path, data)| PackFile { path, data })
-                .collect();
-            let archive_no_morph = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&no_morph).unwrap()).unwrap();
+            let archive_no_morph = archive_of(files.iter().filter(|(p, _)| p != "models/rosh/morph.vtex_c"));
             let broken_morph = Wholeness::new(&archive_no_morph);
             assert!(!broken_morph.check_with_skin("models/rosh/babyroshan_alt.vmdl", Some(1)));
             assert_eq!(broken_morph.gone(), ["models/rosh/morph.vtex"]);
         }
+    }
+
+    #[test]
+    fn a_model_whose_list_of_blocks_is_longer_than_the_first_read_is_read_all_the_same() {
+        let small = vmdl_with_skins(5, &[&["materials/a/gone.vmat"], &["materials/a/there.vmat"]], &["materials/a/morph.vtex"]);
+        let of_small = |tag| block(&small, tag).unwrap().unwrap();
+        let mut blocks: Vec<(&[u8; 4], usize, &[u8])> = vec![(b"MBUF", 16, b"mesh"); 400];
+        blocks.extend([(b"RERL", 4, of_small(b"RERL")), (b"DATA", 16, of_small(b"DATA"))]);
+        let large = build_multi_block_file(&blocks);
+        assert!(block_table(&large[..RERL_PREFIX_BYTES], WHAT).is_err(), "the list goes on after what is read first");
+        let mut damaged = large.clone();
+        damaged[12..16].copy_from_slice(&(MAX_BLOCKS as u32 + 1).to_le_bytes());
+
+        let part = compiled_file(&[]);
+        let archive = archive_of(&[
+            ("models/a/large.vmdl_c", &large),
+            ("models/a/damaged.vmdl_c", &damaged),
+            ("materials/a/there.vmat_c", &part),
+            ("materials/a/morph.vtex_c", &part),
+        ]);
+        let looked = Wholeness::new(&archive);
+        assert!(looked.check_with_skin("models/a/large.vmdl", Some(1)), "its skins are read, and this one is there");
+        assert!(looked.is_whole("models/a/damaged.vmdl"), "it names nothing");
+        assert!(looked.gone().is_empty() && looked.take_unread().is_none());
+        assert!(!looked.is_whole("models/a/large.vmdl"), "the files it names are read, and one is gone");
+        assert_eq!(looked.gone(), ["materials/a/gone.vmat"]);
     }
 
     #[test]
@@ -1974,8 +1488,7 @@ pub(crate) mod tests {
             files.push((format!("{p}_c"), compiled_file(&[])));
             batch.push(p);
         }
-        let packed: Vec<PackFile<'_>> = files.iter().map(|(path, data)| PackFile { path, data }).collect();
-        let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
+        let archive = archive_of(&files);
 
         for default_first in [false, true] {
             let w = Wholeness::new(&archive);
@@ -1996,6 +1509,158 @@ pub(crate) mod tests {
         let results = par.check_batch(&batch);
         assert_eq!(&results[..3], &[true, true, false]);
         assert_eq!(par.gone(), ["materials/medusa/missing_green.vtex"]);
+    }
+
+    fn data_block(version: u8, root: &Value) -> Vec<u8> {
+        match version {
+            5 => kv3::encode_block_uncompressed([7; 16], root).unwrap(),
+            _ => kv3::earlier::Document::made(version, 1, root.clone()).write().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_64_bit_zero_or_one_does_not_hide_the_skins() {
+        use crate::kv3::tests::{object, text};
+
+        for version in 2..=5u8 {
+            let block = |root: &Value| data_block(version, root);
+            let group = |material: &str| object(&[("m_materials", Value::Array(vec![text(material)]))]);
+            let model = block(&object(&[
+                ("m_nDefaultMeshGroupMask", Value::Plain(kind::UINT64_ONE)),
+                ("m_nNone", Value::Plain(kind::UINT64_ZERO)),
+                ("m_masks", Value::Typed(kind::LONG_ARRAY, kind::UINT64_ONE, vec![Value::Plain(kind::UINT64_ONE); 2])),
+                ("m_materialGroups", Value::Array(vec![group("materials/a/gone.vmat"), group("materials/a/there.vmat")])),
+            ]));
+            assert_eq!(vmdl_material_groups(&model).unwrap(), [["materials/a/gone.vmat"], ["materials/a/there.vmat"]], "v{version}");
+
+            for (number, skin) in [(kind::UINT64_ZERO, 0), (kind::UINT64_ONE, 1)] {
+                let particle = block(&object(&[(
+                    "m_Renderers",
+                    Value::Array(vec![object(&[
+                        ("_class", text("C_OP_RenderModels")),
+                        ("m_nSkin", Value::Plain(number)),
+                        ("m_ModelList", Value::Array(vec![object(&[("m_model", text("models/a/b.vmdl"))])])),
+                    ])]),
+                )]));
+                assert_eq!(vpcf_model_skins(&particle).unwrap(), [("models/a/b.vmdl".to_string(), Some(skin))], "v{version}");
+            }
+
+            let model = compiled_file_with_data(&["materials/a/gone.vmat", "materials/a/there.vmat"], &model);
+            let there = compiled_file(&[]);
+            let archive = archive_of(&[("models/a/b.vmdl_c", &model), ("materials/a/there.vmat_c", &there)]);
+            let looked = Wholeness::new(&archive);
+            assert!(looked.check_with_skin("models/a/b.vmdl", Some(1)), "v{version}");
+            assert!(looked.gone().is_empty(), "v{version}");
+            assert!(!looked.check_with_skin("models/a/b.vmdl", Some(0)), "v{version}");
+        }
+    }
+
+    fn two_skins(materials: impl Fn(Value) -> Value) -> Value {
+        use crate::kv3::tests::{object, text};
+
+        let group = |material: &str| object(&[("m_materials", materials(text(material)))]);
+        object(&[("m_materialGroups", Value::Typed(kind::LONG_ARRAY, kind::OBJECT, vec![group("materials/a/gone.vmat"), group("materials/a/there.vmat")]))])
+    }
+
+    fn showing(skin: Value) -> Value {
+        use crate::kv3::tests::{object, text};
+
+        let models = Value::Array(vec![object(&[("m_model", Value::Marked(1, Box::new(text("models/a/b.vmdl"))))])]);
+        object(&[("m_Renderers", Value::Array(vec![object(&[("_class", text("C_OP_RenderModels")), ("m_nSkin", skin), ("m_ModelList", models)])]))])
+    }
+
+    #[test]
+    fn marked_materials_and_every_way_to_say_a_skin_are_read() {
+        use crate::kv3::tests::{object, text};
+
+        let marked = |value: Value| Value::Marked(1, Box::new(value));
+        let of_type = |what: &str, number: Value| object(&[("m_nType", text(what)), ("m_nLiteralValue", number)]);
+        let numbers = [
+            (Value::Plain(kind::INT_ZERO), Some(0)),
+            (Value::Plain(kind::INT_ONE), Some(1)),
+            (Value::Plain(kind::DOUBLE_ZERO), Some(0)),
+            (Value::Plain(kind::DOUBLE_ONE), Some(1)),
+            (Value::Plain(kind::UINT64_ZERO), Some(0)),
+            (Value::Plain(kind::UINT64_ONE), Some(1)),
+            (Value::Double(2.0), Some(2)),
+            (Value::Int(kind::INT32, 3), Some(3)),
+            (Value::Int(kind::UINT32, 4), Some(4)),
+            (Value::Int(kind::INT64, 5), Some(5)),
+            (Value::Int(kind::UINT64, 6), Some(6)),
+            (Value::Double(0.5), None),
+            (Value::Double(-1.0), None),
+            (Value::Double(f64::NAN), None),
+            (Value::Double(8_589_934_592.0), None),
+            (Value::Int(kind::INT32, -1), None),
+            (Value::Int(kind::INT64, 1 << 33), None),
+            (Value::Int(kind::UINT64, -1), None),
+            (Value::Plain(kind::NULL), None),
+            (Value::Plain(kind::TRUE), None),
+            (text("1"), None),
+        ];
+        for version in 2..=5u8 {
+            let ways: [&dyn Fn(Value) -> Value; 4] = [
+                &|material| Value::TypedMarked(kind::LONG_ARRAY, kind::STRING, 1, vec![material]),
+                &|material| Value::TypedMarked(kind::SHORT_ARRAY, kind::STRING, 1, vec![material]),
+                &|material| Value::Array(vec![marked(material)]),
+                &|material| marked(Value::Array(vec![material])),
+            ];
+            for materials in ways {
+                let model = data_block(version, &two_skins(materials));
+                assert_eq!(vmdl_material_groups(&model).unwrap(), [["materials/a/gone.vmat"], ["materials/a/there.vmat"]], "v{version}");
+            }
+            let said = |skin: Value| vpcf_model_skins(&data_block(version, &showing(skin))).unwrap();
+            for (number, skin) in &numbers {
+                let literal = of_type("PF_TYPE_LITERAL", number.clone());
+                for way in [number.clone(), marked(number.clone()), literal.clone(), marked(literal)] {
+                    assert_eq!(said(way.clone()), [("models/a/b.vmdl".to_string(), *skin)], "v{version} {way:?}");
+                }
+            }
+            let changing = of_type("PF_TYPE_CONTROL_POINT_COMPONENT", Value::Plain(kind::INT_ONE));
+            assert_eq!(said(changing), [("models/a/b.vmdl".to_string(), None)], "v{version}");
+        }
+    }
+
+    #[test]
+    fn values_that_cannot_be_read_have_every_material_looked_for() {
+        use crate::kv3::tests::text;
+
+        type Damage = fn(&mut Vec<u8>);
+
+        let whole = |model: &[u8], particle: &[u8]| {
+            let model = compiled_file_with_data(&["materials/a/gone.vmat", "materials/a/there.vmat"], model);
+            let particle = compiled_file_with_data(&["models/a/b.vmdl"], particle);
+            let there = compiled_file(&[]);
+            let archive = archive_of(&[("models/a/b.vmdl_c", &model), ("materials/a/there.vmat_c", &there), ("particles/a.vpcf_c", &particle)]);
+            (Wholeness::new(&archive).check_with_skin("models/a/b.vmdl", Some(1)), Wholeness::new(&archive).is_whole("particles/a.vpcf"))
+        };
+        for version in 2..=5u8 {
+            let model = data_block(version, &two_skins(|material| Value::Array(vec![material])));
+            let Value::Object(mut members) = showing(Value::Plain(kind::INT_ONE)) else { unreachable!() };
+            members.push(("m_note".into(), text("nobody asks")));
+            let mut particle = kv3::decode_block(&data_block(version, &Value::Object(members))).unwrap().encode_uncompressed().unwrap();
+            assert_eq!(whole(&model, &particle), (true, true), "v{version}");
+
+            let damages: [(&str, Damage); 7] = [
+                ("the first version", |data| data[0] = 1),
+                ("a later version", |data| data[0] = 6),
+                ("compressed another way", |data| data[20] = 2),
+                ("said to have blocks of bytes after the values", |data| data[56] = 1),
+                ("cut short", |data| data.truncate(data.len() - 1)),
+                ("only its first bytes", |data| data.truncate(10)),
+                ("nothing", |data| data.clear()),
+            ];
+            for (what, damage) in damages {
+                let (mut damaged_model, mut damaged_particle) = (model.clone(), particle.clone());
+                damage(&mut damaged_model);
+                damage(&mut damaged_particle);
+                assert_eq!(whole(&damaged_model, &particle), (false, false), "v{version} model: {what}");
+                assert_eq!(whole(&model, &damaged_particle), (true, false), "v{version} particle: {what}");
+            }
+            let at = particle.windows(11).position(|bytes| bytes == b"nobody asks").unwrap();
+            particle[at] = 0xFF;
+            assert_eq!(whole(&model, &particle), (true, false), "v{version}: a string that is not UTF-8, though none that is asked for");
+        }
     }
 
     #[test]
@@ -2024,8 +1689,7 @@ pub(crate) mod tests {
             files.push((format!("{p}_c"), compiled_file(&[])));
             batch.push(p);
         }
-        let packed: Vec<PackFile<'_>> = files.iter().map(|(path, data)| PackFile { path, data }).collect();
-        let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
+        let archive = archive_of(&files);
 
         let expected_stand_ins = [
             (
@@ -2050,12 +1714,7 @@ pub(crate) mod tests {
         assert!(par.gone().is_empty());
         assert_eq!(par.stand_ins(), expected_stand_ins);
 
-        let without_targets: Vec<PackFile<'_>> = files
-            .iter()
-            .filter(|(p, _)| !p.starts_with("materials/models/heroes/mars/"))
-            .map(|(path, data)| PackFile { path, data })
-            .collect();
-        let missing_archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&without_targets).unwrap()).unwrap();
+        let missing_archive = archive_of(files.iter().filter(|(p, _)| !p.starts_with("materials/models/heroes/mars/")));
         let missing = Wholeness::new(&missing_archive);
         assert!(!missing.is_whole("materials/oracle/blob.vmat"));
         assert!(!missing.is_whole("materials/ward/glass.vmat"));
@@ -2069,7 +1728,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn build_multi_block_file(specs: &[(&[u8; 4], usize, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_multi_block_file(specs: &[(&[u8; 4], usize, &[u8])]) -> Vec<u8> {
         let table_end = 16 + 12 * specs.len();
         let mut out = vec![0u8; table_end];
         out[4..6].copy_from_slice(&12u16.to_le_bytes());
@@ -2089,6 +1748,40 @@ pub(crate) mod tests {
         let total = out.len() as u32;
         out[0..4].copy_from_slice(&total.to_le_bytes());
         out
+    }
+
+    pub(crate) fn file_with_empty_blocks(past: u32) -> Vec<u8> {
+        let mut file = build_multi_block_file(&[(b"CTRL", 4, b""), (b"ASEQ", 16, b"old"), (b"DATA", 16, b"values"), (b"INSG", 4, b"")]);
+        file[16 + 4..16 + 8].fill(0);
+        let insg = 16 + 12 * 3 + 4;
+        let end = (file.len() - insg) as u32;
+        file[insg..insg + 4].copy_from_slice(&(end + past).to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn a_block_is_replaced_beside_empty_ones_and_an_empty_one_past_the_end_is_refused() {
+        let replaced = replace_block(&file_with_empty_blocks(0), b"ASEQ", b"a longer block").unwrap();
+        for (tag, data) in [(b"CTRL", b"".as_slice()), (b"ASEQ", b"a longer block"), (b"DATA", b"values"), (b"INSG", b"")] {
+            assert_eq!(block(&replaced, tag).unwrap(), Some(data));
+        }
+        for past in [1, 4096] {
+            assert!(replace_block(&file_with_empty_blocks(past), b"ASEQ", b"a longer block").is_err());
+        }
+    }
+
+    #[test]
+    fn a_block_that_started_on_16_bytes_stays_on_16_and_any_other_on_4() {
+        let with = |aseq: &[u8]| {
+            build_multi_block_file(&[(b"CTRL", 16, b"12345"), (b"RERL", 4, b"list"), (b"ASEQ", 16, aseq), (b"MBUF", 4, b"mesh"), (b"DATA", 16, b"values")])
+        };
+        let file = with(b"old");
+        let starts: Vec<usize> = block_table(&file, WHAT).unwrap().iter().map(|b| b.start % 16).collect();
+        assert_eq!(starts, [0, 8, 0, 4, 0]);
+        for len in 0..=33 {
+            let new = vec![7; len];
+            assert_eq!(replace_block(&file, b"ASEQ", &new).unwrap(), with(&new), "{len} bytes");
+        }
     }
 
     #[test]
@@ -2151,13 +1844,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_list_of_named_files_starts_at_8_or_at_16_and_is_the_same_from_there() {
+        let id = |path: &str| murmur64b(path.as_bytes(), 0xEDAB_CDEF).to_le_bytes();
+        let entries = [&id("a.vtex")[..], &[24, 0, 0, 0, 0, 0, 0, 0], &id("bc.vmat"), &[15, 0, 0, 0, 0, 0, 0, 0], b"a.vtex\0bc.vmat\0"].concat();
+        for (at, start) in [(8, &[8, 0, 0, 0, 2, 0, 0, 0][..]), (16, &[16, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])] {
+            assert_eq!(build_rerl_block(at, &["a.vtex", "bc.vmat"], WHAT).unwrap(), [start, &entries].concat());
+        }
+        assert_eq!(build_rerl_block(8, &[""; 0], WHAT).unwrap(), [8, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
     fn replace_block_keeps_redirect_references_working_after_middle_block_edit() {
         use crate::kv3::{self, Value, tests::{object, text}};
         let target = "models/heroes/tiny/tiny_01/tiny_01.vmdl";
         let alias = "models/dme_hr/tiny/tiny_01/tiny_01.vmdl";
         assert_eq!(target.len(), alias.len());
 
-        let data_kv3 = kv3::write(&object(&[("m_refAnimIncludeModels", Value::Array(vec![text(target)]))]), &kv3_v5_like()).unwrap();
+        let data_kv3 = kv3::encode_block_uncompressed([7; 16], &object(&[("m_refAnimIncludeModels", Value::Array(vec![text(target)]))])).unwrap();
         let mut rerl = Vec::new();
         rerl.extend_from_slice(&8u32.to_le_bytes());
         rerl.extend_from_slice(&1u32.to_le_bytes());

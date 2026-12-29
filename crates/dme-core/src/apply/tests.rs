@@ -2,7 +2,21 @@ use super::*;
 use crate::effects::tests::{PACKS, emblems};
 use crate::items::tests::{SAMPLE, effects_sample, gems_sample};
 
+fn patch<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick]) -> Result<Patched> {
+    patch_for(game, vanilla, picks, &|_, _| true, &EffectsFor::Every)
+}
+
+fn patch_items_game(vanilla: &[u8], picks: &[Pick]) -> Result<Patched> {
+    patch(&ItemsGame::parse(vanilla)?, vanilla, picks)
+}
+
 const AXE: &str = "npc_dota_hero_axe";
+const TROLL: &str = "npc_dota_hero_troll_warlord";
+const TIDE: &str = "npc_dota_hero_tidehunter";
+const ES: &str = "npc_dota_hero_earthshaker";
+const RUBICK: &str = "npc_dota_hero_rubick";
+
+const VANGUARD_EFFECT: &str = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
 
 fn game() -> ItemsGame<'static> {
     ItemsGame::parse(SAMPLE.as_bytes()).unwrap()
@@ -60,6 +74,53 @@ fn supplementary_visuals_share_existing_defaults_and_validate_their_owners() {
     assert!(patch_items_game(src, &[dance.clone(), dance]).is_err());
     assert!(patch_items_game(src, &[ghost.styled(1)]).is_err());
     assert!(patch_items_game(src, &[Pick::world("tormentor", "4")]).is_err());
+}
+
+#[test]
+fn picks_that_ride_on_one_default_item_are_each_said_to_name_their_own_files() {
+    let src = br#""items_game" {
+        "player_loadout_slots" { "0" "courier" "1" "courier_effect" "2" "tormentor" "3" "ancient" "4" "roshan" }
+        "prefabs" { "roshan" { "item_slot" "roshan" } }
+        "items" {
+            "1" { "name" "Axe" "prefab" "default_item" "item_slot" "weapon" "used_by_heroes" { "npc_dota_hero_axe" "1" }
+                "visuals" { "asset_modifier" { "type" "particle_create" "modifier" "particles/axe_own.vpcf" } } }
+            "2" { "name" "Dance" "prefab" "taunt" "item_slot" "taunt" "used_by_heroes" { "npc_dota_hero_axe" "1" }
+                "visuals" { "asset_modifier" { "type" "activity" "asset" "ACT_DOTA_TAUNT" "modifier" "dance" } } }
+            "3" { "name" "Default Courier" "baseitem" "1" "item_slot" "courier" }
+            "4" { "name" "Ghost" "item_slot" "courier_effect" "visuals" {
+                "asset_modifier" { "type" "diretide_effect" "asset" "courier_particles" "modifier" "particles/ghost.vpcf" } } }
+            "5" { "name" "Roshan" "prefab" "roshan" "baseitem" "1" "item_slot" "weapon"
+                "visuals" { "asset_modifier" { "type" "particle_create" "modifier" "particles/roshan_own.vpcf" } } }
+            "6" { "name" "Eye" "item_slot" "tormentor" "visuals" {
+                "asset_modifier" { "type" "particle_create" "modifier" "particles/eye.vpcf" } } }
+            "7" { "name" "Tree" "item_slot" "ancient" "visuals" {
+                "asset_modifier" { "type" "particle_create" "modifier" "particles/tree.vpcf" } } }
+            "8" { "name" "Bird" "item_slot" "courier" "visuals" {
+                "asset_modifier" { "type" "particle_create" "modifier" "particles/bird.vpcf" } } }
+        }
+    }"#;
+    let before = ItemsGame::parse(src).unwrap();
+    let picks = [
+        Pick::hero(AXE, "taunt", "2"),
+        Pick::world("courier_effect", "4"),
+        Pick::world("tormentor", "6"),
+        Pick::world("ancient", "7"),
+        Pick::world("courier", "8"),
+    ];
+    let mut prepared = prepare_for(&before, src, &picks, &|_, _| true, &EffectsFor::Every).unwrap();
+    prepared.place_models_and_bodies(&before, &|_| None, &|_| None, &|_| true).unwrap();
+    let files: Vec<(&str, &str, Vec<&str>)> =
+        prepared.changes.iter().map(|c| (c.item_id.as_str(), c.default_id.as_str(), c.files.iter().map(String::as_str).collect())).collect();
+    assert_eq!(
+        files,
+        [
+            ("2", "1", vec![]),
+            ("4", "3", vec!["particles/ghost.vpcf"]),
+            ("6", "5", vec!["particles/eye.vpcf"]),
+            ("7", "5", vec!["particles/tree.vpcf"]),
+            ("8", "3", vec!["particles/bird.vpcf", "particles/ghost.vpcf"]),
+        ]
+    );
 }
 
 #[test]
@@ -291,6 +352,37 @@ fn world_slots_work_like_hero_slots() {
 }
 
 #[test]
+fn a_picked_courier_goes_where_the_games_own_are_on_the_ground_and_in_flight() {
+    let ground = "\"modifier\"\t\t\"models/courier/drodo/drodo.vmdl\"\r\n\t\t\t\t\t\"asset\"\t\t\"radiant\"\r\n\t\t\t\t}\r\n";
+    let others = [("courier", "dire", "drodo_dire"), ("courier_flying", "radiant", "drodo_fly"), ("courier_flying", "dire", "drodo_fly_dire")]
+        .map(|(kind, side, model)| format!("\"asset_modifier\" {{ \"type\" \"{kind}\" \"asset\" \"{side}\" \"modifier\" \"models/courier/drodo/{model}.vmdl\" }}\r\n"));
+    let text = SAMPLE.replacen(ground, &format!("{ground}{}", others.concat()), 1);
+    let before = ItemsGame::parse(text.as_bytes()).unwrap();
+    let mut prepared = prepare_for(&before, text.as_bytes(), &[Pick::world("courier", "10003")], &|_, _| true, &EffectsFor::Every).unwrap();
+    let bodies = prepared.place_models_and_bodies(&before, &|_| None, &|_| None, &|_| true).unwrap();
+    assert_eq!(
+        bodies,
+        [
+            placed_pair("models/props_gameplay/donkey.vmdl", "models/courier/drodo/drodo.vmdl"),
+            placed_pair("models/props_gameplay/donkey_dire.vmdl", "models/courier/drodo/drodo_dire.vmdl"),
+            placed_pair("models/props_gameplay/donkey_wings.vmdl", "models/courier/drodo/drodo_fly.vmdl"),
+            placed_pair("models/props_gameplay/donkey_dire_wings.vmdl", "models/courier/drodo/drodo_fly_dire.vmdl"),
+        ]
+    );
+    let (patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
+    assert_eq!(
+        blocks(&ItemsGame::parse(&patched.bytes).unwrap(), "595"),
+        [
+            "courier radiant -> models/props_gameplay/donkey.vmdl",
+            "courier dire -> models/props_gameplay/donkey_dire.vmdl",
+            "courier_flying radiant -> models/props_gameplay/donkey_wings.vmdl",
+            "courier_flying dire -> models/props_gameplay/donkey_dire_wings.vmdl",
+            "create particles/econ/courier/courier_drodo/ambient.vpcf",
+        ]
+    );
+}
+
+#[test]
 fn a_default_that_names_another_slot_is_made_to_name_its_own() {
     let result = patched(&[Pick::world("Cursor_Pack", "203")]);
     assert_eq!(result.changes[0].slot, "cursor_pack");
@@ -334,11 +426,6 @@ fn no_picks_means_no_changes() {
 }
 
 #[test]
-fn the_same_picks_always_give_the_same_bytes() {
-    assert_eq!(patched(&vanguard()).bytes, patched(&vanguard()).bytes);
-}
-
-#[test]
 fn wrong_picks_are_refused() {
     let run = |picks: &[Pick]| patch_items_game(SAMPLE.as_bytes(), picks);
     let not_found = |pick: Pick| matches!(run(&[pick]), Err(Error::NotFound(_)));
@@ -360,7 +447,6 @@ fn wrong_picks_are_refused() {
 
 #[test]
 fn a_default_item_that_heroes_share_takes_one_pick() {
-    const SVEN: &str = "npc_dota_hero_sven";
     let text = r##"
 "items_game"
 {
@@ -388,7 +474,6 @@ fn a_default_item_that_heroes_share_takes_one_pick() {
 
 #[test]
 fn an_item_that_switches_styles_by_itself_is_copied_with_its_rules() {
-    const RUBICK: &str = "npc_dota_hero_rubick";
     let text = r##"
 "items_game"
 {
@@ -686,7 +771,6 @@ fn states_of(game: &ItemsGame<'_>, id: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn ability_effects_of_an_item_that_switches_its_styles_come_from_all_its_states() {
-    const TROLL: &str = "npc_dota_hero_troll_warlord";
     let game = ItemsGame::parse(SWITCHING.as_bytes()).unwrap();
     for (id, number) in [("11", 1), ("12", 2), ("13", 3)] {
         assert!(game.item(id).unwrap().effects_styles(number).is_empty(), "the states of {id} are no styles to choose");
@@ -1048,7 +1132,6 @@ fn an_events_effect_takes_the_place_of_ability_effects_that_replace_the_same_thi
 
 #[test]
 fn a_default_item_that_heroes_share_carries_an_events_effects_only_if_all_of_them_are_to_have_them() {
-    const SVEN: &str = "npc_dota_hero_sven";
     let text = r##"
 "items_game"
 {
@@ -1262,7 +1345,7 @@ fn an_emblem_rides_on_the_item_a_hero_is_surest_to_wear() {
 
     let no_ambient = |hero: &str, slot: &str| !(hero == AXE && slot == "ambient_effects");
     assert_eq!(told(&[], &no_ambient)[0], carrier("axe", "head", "2", 0));
-    let result = patch_with(&game, text.as_bytes(), std::slice::from_ref(&emblem), &no_ambient).unwrap();
+    let result = patch_for(&game, text.as_bytes(), std::slice::from_ref(&emblem), &no_ambient, &EffectsFor::Every).unwrap();
     let after = ItemsGame::parse(&result.bytes).unwrap();
     assert_eq!(blocks(&after, "2"), std::slice::from_ref(&glow));
     assert_eq!(blocks(&after, "3"), ["create particles/axe/ambient.vpcf"]);
@@ -1622,10 +1705,20 @@ fn places_read_naturally() {
     assert_eq!(Pick::world("courier", "10003").place(), "the courier slot");
 }
 
+fn play(text: &str, picks: &[Pick], exists: &dyn Fn(&str) -> bool) -> Patched {
+    let before = ItemsGame::parse(text.as_bytes()).unwrap();
+    let mut prepared = prepare_for(&before, text.as_bytes(), picks, &|_, _| true, &EffectsFor::Every).unwrap();
+    prepared.place_models_and_bodies(&before, &|_| None, &|_| None, exists).unwrap();
+    prepared.finish(&before, text.as_bytes(), false).unwrap().0
+}
+
 fn placed(picks: &[Pick]) -> Patched {
-    let mut patched = patched(picks);
-    place_models(&game(), &mut patched, &|_| true).unwrap();
-    patched
+    play(SAMPLE, picks, &|_| true)
+}
+
+fn with_items(text: &str, items: &[(&str, String)]) -> String {
+    let before = ItemsGame::parse(text.as_bytes()).unwrap();
+    items.iter().fold(text.to_string(), |made, (id, written)| made.replacen(&format!("{{{}}}", text_of(text.as_bytes(), &before, id)), written, 1))
 }
 
 fn placed_pair(at: &str, model: &str) -> Placed {
@@ -1662,8 +1755,7 @@ fn a_styles_own_model_is_the_one_put_in_place() {
 
 #[test]
 fn a_model_the_game_lacks_stays_named_as_it_was() {
-    let mut result = patched(&vanguard());
-    place_models(&game(), &mut result, &|model| !model.contains("vanguard_weapon")).unwrap();
+    let result = play(SAMPLE, &vanguard(), &|model| !model.contains("vanguard_weapon"));
     assert_eq!(result.placed.len(), 1);
     let game = ItemsGame::parse(&result.bytes).unwrap();
     assert_eq!(game.item("2").unwrap().model, Some("models/items/axe/vanguard_weapon/vanguard_weapon.vmdl"));
@@ -1672,9 +1764,7 @@ fn a_model_the_game_lacks_stays_named_as_it_was() {
 #[test]
 fn a_model_that_two_default_items_name_is_left_alone() {
     let text = SAMPLE.replace("models/heroes/bane/bane_head.vmdl", "models/heroes/axe/axe_ponytail.vmdl");
-    let game = ItemsGame::parse(text.as_bytes()).unwrap();
-    let mut result = patch(&game, text.as_bytes(), &vanguard()).unwrap();
-    place_models(&game, &mut result, &|_| true).unwrap();
+    let result = play(&text, &vanguard(), &|_| true);
     assert_eq!(result.placed, [placed_pair("models/heroes/axe/axe_weapon.vmdl", "models/items/axe/vanguard_weapon/vanguard_weapon.vmdl")]);
     let after = ItemsGame::parse(&result.bytes).unwrap();
     assert_eq!(after.item("4").unwrap().model, Some("models/items/axe/vanguard_head/vanguard_head.vmdl"));
@@ -1684,9 +1774,7 @@ fn a_model_that_two_default_items_name_is_left_alone() {
 fn a_model_swap_for_the_default_does_not_block_a_picked_model_and_is_stripped() {
     let swap = "\"visuals\"\r\n\t\t\t{\r\n\t\t\t\t\"asset_modifier\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"model\"\r\n\t\t\t\t\t\"asset\"\t\t\"models/heroes/axe/axe_weapon.vmdl\"\r\n\t\t\t\t\t\"modifier\"\t\t\"models/items/axe/helm_weapon.vmdl\"\r\n\t\t\t\t}\r\n\t\t\t}\r\n\t\t\t\"price_info\"";
     let text = SAMPLE.replacen("\"price_info\"", swap, 1);
-    let game = ItemsGame::parse(text.as_bytes()).unwrap();
-    let mut result = patch(&game, text.as_bytes(), &vanguard()).unwrap();
-    place_models(&game, &mut result, &|_| true).unwrap();
+    let result = play(&text, &vanguard(), &|_| true);
     assert_eq!(
         result.placed,
         [
@@ -1703,9 +1791,7 @@ fn a_model_swap_for_the_default_does_not_block_a_picked_model_and_is_stripped() 
 fn a_picked_model_that_another_pick_refits_places_the_refit_model_at_the_default_path() {
     let swap = "\"visuals\"\r\n\t\t\t{\r\n\t\t\t\t\"asset_modifier\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"model\"\r\n\t\t\t\t\t\"asset\"\t\t\"models/items/axe/vanguard_weapon/vanguard_weapon.vmdl\"\r\n\t\t\t\t\t\"modifier\"\t\t\"models/items/axe/vanguard_weapon/refit.vmdl\"\r\n\t\t\t\t}\r\n\t\t\t}\r\n\t\t\t\"price_info\"";
     let text = SAMPLE.replacen("\"price_info\"", swap, 1);
-    let game = ItemsGame::parse(text.as_bytes()).unwrap();
-    let mut result = patch(&game, text.as_bytes(), &vanguard()).unwrap();
-    place_models(&game, &mut result, &|_| true).unwrap();
+    let result = play(&text, &vanguard(), &|_| true);
     assert_eq!(
         result.placed,
         [
@@ -1733,9 +1819,7 @@ fn additional_wearable_is_placed_when_default_has_one_and_stripped_otherwise() {
             "\"model_player\"\t\t\"models/items/axe/vanguard_head/vanguard_head.vmdl\"",
             "\"model_player\"\t\t\"models/items/axe/vanguard_head/vanguard_head.vmdl\"\r\n\t\t\t\"visuals\" { \"asset_modifier0\" { \"type\" \"additional_wearable\" \"asset\" \"models/items/axe/vanguard_head/extra_error.vmdl\" } }",
         );
-    let game = ItemsGame::parse(text.as_bytes()).unwrap();
-    let mut result = patch(&game, text.as_bytes(), &[Pick::hero(AXE, "weapon", "9040"), Pick::hero(AXE, "head", "8910")]).unwrap();
-    place_models(&game, &mut result, &|_| true).unwrap();
+    let result = play(&text, &[Pick::hero(AXE, "weapon", "9040"), Pick::hero(AXE, "head", "8910")], &|_| true);
     assert!(result.placed.contains(&placed_pair("models/heroes/axe/axe_weapon_fx.vmdl", "models/items/axe/vanguard_weapon/vanguard_fx.vmdl")));
     let after = ItemsGame::parse(&result.bytes).unwrap();
     let weapon_aw = after.item("2").unwrap().visuals_of_type("additional_wearable", true);
@@ -1746,15 +1830,17 @@ fn additional_wearable_is_placed_when_default_has_one_and_stripped_otherwise() {
 
 #[test]
 fn persona_auto_activates_from_persona_piece_and_hides_unused_hero_slots_with_empty_model() {
-    let text = crate::items::tests::laid_out(PERSONA_TEXT, "\n");
-    let game = ItemsGame::parse(text.as_bytes()).unwrap();
-    let mut result = patch(&game, text.as_bytes(), &[Pick::hero(PUDGE, "head_persona_1", "21")]).unwrap();
-    place_models(&game, &mut result, &|_| true).unwrap();
-    assert!(
-        result.placed.iter().any(|p| p.at == "models/pudge/belt.vmdl" && p.model == EMPTY_MODEL),
-        "unused hero default slot must be hidden with EMPTY_MODEL: {:?}",
-        result.placed
-    );
+    let belt = r#""model_player"  "models/pudge/belt.vmdl""#;
+    let text = crate::items::tests::laid_out(&PERSONA_TEXT.replace(belt, &format!("{belt}\n        \"model_player1\"  \"models/pudge/belt_big.vmdl\"")), "\n");
+    let result = play(&text, &[Pick::hero(PUDGE, "head_persona_1", "21")], &|_| true);
+    for at in ["models/pudge/belt.vmdl", "models/pudge/belt_big.vmdl"] {
+        assert!(result.placed.contains(&placed_pair(at, EMPTY_MODEL)), "unused hero default slot must be hidden with EMPTY_MODEL: {:?}", result.placed);
+    }
+    let after = ItemsGame::parse(&result.bytes).unwrap();
+    for item in after.items() {
+        let mark = item.block.block("visuals").and_then(|visuals| visuals.str("skip_model_combine"));
+        assert_eq!(mark, Some(b"1".as_slice()), "item {}", item.id);
+    }
     assert!(
         result.placed.iter().any(|p| p.at == "models/pudge/hair.vmdl" && p.model == "models/cute/fancy_hair.vmdl"),
         "persona piece must be placed at hero default path: {:?}",
@@ -1765,10 +1851,8 @@ fn persona_auto_activates_from_persona_piece_and_hides_unused_hero_slots_with_em
 #[test]
 fn a_first_style_with_a_model_of_its_own_is_worked_in_and_put_in_place() {
     let text = SAMPLE.replace("\"name\"\t\t\"#Style_Plain\"", "\"name\"\t\t\"#Style_Plain\"\r\n\t\t\t\t\t\t\"model_player\"\t\t\"models/items/axe/crested/crested_plain.vmdl\"");
-    let game = ItemsGame::parse(text.as_bytes()).unwrap();
-    let mut result = patch(&game, text.as_bytes(), &[Pick::hero(AXE, "head", "9500")]).unwrap();
+    let result = play(&text, &[Pick::hero(AXE, "head", "9500")], &|_| true);
     assert_eq!(result.changes[0].model.as_deref(), Some("models/items/axe/crested/crested_plain.vmdl"));
-    place_models(&game, &mut result, &|_| true).unwrap();
     assert_eq!(result.placed, [placed_pair("models/heroes/axe/axe_ponytail.vmdl", "models/items/axe/crested/crested_plain.vmdl")]);
     let after = ItemsGame::parse(&result.bytes).unwrap();
     let head = after.item("4").unwrap();
@@ -1791,9 +1875,7 @@ fn non_persona_variant_models_do_not_place_empty_model_and_styles_filter_additio
             "\"model_player\"\t\t\"models/items/axe/vanguard_head/vanguard_head.vmdl\"",
             "\"model_player\"\t\t\"models/items/axe/vanguard_head/vanguard_head.vmdl\"\r\n\t\t\t\"visuals\" { \"asset_modifier0\" { \"type\" \"additional_wearable\" \"asset\" \"models/items/axe/vanguard_head/style1_fx.vmdl\" \"style\" \"1\" } \"asset_modifier1\" { \"type\" \"additional_wearable\" \"asset\" \"models/items/axe/vanguard_head/style0_fx.vmdl\" \"style\" \"0\" } }",
         );
-    let game = ItemsGame::parse(text.as_bytes()).unwrap();
-    let mut result = patch(&game, text.as_bytes(), &[Pick::hero(AXE, "weapon", "9040"), Pick::hero(AXE, "head", "8910")]).unwrap();
-    place_models(&game, &mut result, &|_| true).unwrap();
+    let result = play(&text, &[Pick::hero(AXE, "weapon", "9040"), Pick::hero(AXE, "head", "8910")], &|_| true);
     assert!(
         !result.placed.iter().any(|p| p.at == "models/heroes/axe/axe_weapon_big.vmdl" && p.model == EMPTY_MODEL),
         "must not place EMPTY_MODEL on non-persona variant keys: {:?}",
@@ -1808,6 +1890,15 @@ fn non_persona_variant_models_do_not_place_empty_model_and_styles_filter_additio
     let aw = after.item("4").unwrap().visuals_of_type("additional_wearable", true);
     assert_eq!(aw.len(), 1);
     assert_eq!(aw[0].str("asset").unwrap(), b"models/heroes/axe/axe_head_fx.vmdl");
+
+    let without = play(&text, &[Pick::hero(AXE, "head", "9500")], &|_| true);
+    assert_eq!(
+        without.placed,
+        [
+            placed_pair("models/heroes/axe/axe_ponytail.vmdl", "models/items/axe/crested/crested.vmdl"),
+            placed_pair("models/heroes/axe/axe_head_fx.vmdl", EMPTY_MODEL),
+        ]
+    );
 }
 
 #[test]
@@ -1832,8 +1923,7 @@ fn baseless_persona_mirroring_only_copies_valid_asset_modifiers() {
 
 #[test]
 fn without_picks_nothing_is_put_in_place() {
-    let mut result = patched(&[]);
-    place_models(&game(), &mut result, &|_| true).unwrap();
+    let result = placed(&[]);
     assert!(result.placed.is_empty());
     assert_eq!(result.bytes, SAMPLE.as_bytes());
 }
@@ -1842,10 +1932,11 @@ fn without_picks_nothing_is_put_in_place() {
 fn mixed_case_persona_slot_auto_activates_persona() {
     let text = crate::items::tests::laid_out(PERSONA_TEXT, "\n");
     let game = ItemsGame::parse(text.as_bytes()).unwrap();
-    let result = patch(&game, text.as_bytes(), &[Pick::hero(PUDGE, "HEAD_PERSONA_1", "21")]).unwrap();
+    let prepared = prepare_for(&game, text.as_bytes(), &[Pick::hero(PUDGE, "HEAD_PERSONA_1", "21")], &|_, _| true, &EffectsFor::Every).unwrap();
+    assert!(prepared.bare.contains("9"), "unused hero slot is cleared when persona auto-activates");
+    let (result, _) = prepared.finish(&game, text.as_bytes(), false).unwrap();
     let after = ItemsGame::parse(&result.bytes).unwrap();
     assert_eq!(after.item("3").unwrap().model, Some("models/cute/fancy_hair.vmdl"));
-    assert!(result.bare.contains("9"), "unused hero slot is cleared when persona auto-activates");
 }
 
 #[test]
@@ -1857,66 +1948,114 @@ fn duplicate_persona_slot_pick_is_refused() {
 }
 
 #[test]
-fn mismatched_persona_slot_is_refused_and_does_not_leak() {
-    let raw = PERSONA_TEXT.replace(
-        "\"21\"\n        {",
-        "\"14\"\n        {\n            \"name\"  \"Default Persona 2 Weapon\"\n            \"prefab\"  \"default_item\"\n            \"item_slot\"  \"weapon_persona_2\"\n            \"used_by_heroes\"  { \"npc_dota_hero_pudge\" \"1\" }\n        }\n        \"22\"\n        {\n            \"name\"  \"Persona 2 Hook\"\n            \"prefab\"  \"wearable\"\n            \"item_slot\"  \"weapon_persona_2\"\n            \"model_player\"  \"models/p2/hook.vmdl\"\n            \"used_by_heroes\"  { \"npc_dota_hero_pudge\" \"1\" }\n        }\n        \"21\"\n        {",
-    );
-    let text = crate::items::tests::laid_out(&raw, "\n");
+fn mismatched_persona_slot_is_refused() {
+    let text = crate::items::tests::laid_out(PERSONA_TEXT, "\n");
     let game = ItemsGame::parse(text.as_bytes()).unwrap();
     let err = patch(&game, text.as_bytes(), &[Pick::hero(PUDGE, "persona_selector", "20"), Pick::hero(PUDGE, "weapon_persona_2", "22")]).unwrap_err();
     assert!(matches!(err, Error::Refused(ref msg) if msg.contains("another persona")), "{err:?}");
 }
 
 #[test]
-fn prepared_pipeline_matches_full_patch_place_models_bodies_and_sounds() {
+fn what_play_writes_with_models_a_body_and_a_sound_is_this_to_the_byte() {
     let sound_and_body = "\t\t\t\t\"asset_modifier1\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"sound\"\r\n\t\t\t\t\t\"asset\"\t\t\"Hero_Axe.Attack\"\r\n\t\t\t\t\t\"modifier\"\t\t\"Hero_Axe.Attack.Vanguard\"\r\n\t\t\t\t}\r\n\t\t\t\t\"asset_modifier2\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"entity_model\"\r\n\t\t\t\t\t\"asset\"\t\t\"npc_dota_hero_axe\"\r\n\t\t\t\t\t\"modifier\"\t\t\"models/items/axe/bare/axe_bare.vmdl\"\r\n\t\t\t\t}\r\n";
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let text = SAMPLE.replacen(marker, &format!("{marker}{sound_and_body}"), 1);
+    let text = SAMPLE.replacen(VANGUARD_EFFECT, &format!("{VANGUARD_EFFECT}{sound_and_body}"), 1);
     let before = ItemsGame::parse(text.as_bytes()).unwrap();
-    let picks = set_picks(&before, AXE, "armor_of_the_vanguard", 0).unwrap().picks;
     let hero_model = |hero: &str| (hero == AXE).then(|| "models/heroes/axe/axe.vmdl".to_string());
 
-    let mut ref_patched = patch(&before, text.as_bytes(), &picks).unwrap();
-    place_models(&before, &mut ref_patched, &|_| true).unwrap();
-    let ref_bodies = crate::bodies::place_all(&before, &mut ref_patched, &hero_model, &|_| None, &|_| true).unwrap();
-    let swapped: FxHashSet<String> = [AXE.to_string()].into_iter().collect();
-    placement::ensure_skip_combine_for_heroes(&before, &mut ref_patched, &swapped).unwrap();
-    let ref_after = ItemsGame::parse(&ref_patched.bytes).unwrap();
-    let ref_swaps = crate::sounds::swaps(&before, &ref_after);
+    let weapon = r##"
+        {
+            "name"  "Axe's Axe"
+            "prefab"  "default_item"
+            "used_by_heroes"
+            {
+                "npc_dota_hero_axe"  "1"
+            }
+            "image_inventory"  "econ/items/axe/vanguard_weapon"
+            "item_name"  "#DOTA_Item_Axe_of_the_Vanguard"
+            "model_player"  "models/heroes/axe/axe_weapon.vmdl"
+            "portraits"
+            {
+                "icon"
+                {
+                    "PortraitFOV"  "50"
+                }
+            }
+            "visuals"
+            {
+                "skip_model_combine"  "1"
+                "asset_modifier0"
+                {
+                    "type"  "particle_create"
+                    "modifier"  "particles/econ/items/axe/vanguard/weapon.vpcf"
+                }
+                "asset_modifier1"
+                {
+                    "type"  "sound"
+                    "asset"  "Hero_Axe.Attack"
+                    "modifier"  "Hero_Axe.Attack.Vanguard"
+                }
+                "asset_modifier2"
+                {
+                    "type"  "entity_model"
+                    "asset"  "npc_dota_hero_axe"
+                    "modifier"  "models/heroes/axe/axe.vmdl"
+                }
+            }
+        }"##;
+    let head = r#"
+        {
+            "name"  "Axe's Hair"
+            "prefab"  "default_item"
+            "item_slot"  "head"
+            "used_by_heroes"
+            {
+                "npc_dota_hero_axe"  "1"
+            }
+            "model_player"  "models/heroes/axe/axe_ponytail.vmdl"
+            "visuals"
+            {
+                "skip_model_combine"  "1"
+            }
+        }"#;
+    let written = |item: &str| crate::items::tests::laid_out(item, "\r\n").trim_end().to_string();
+    const SKIP: &str = "\t\t\t\t\"skip_model_combine\"\t\t\"1\"\r\n";
+    const VISUALS: &str = "\t\t\t\"visuals\"\r\n\t\t\t{\r\n";
+    let mut items = vec![("2", written(weapon)), ("4", written(head))];
+    for id in ["8653", "9040", "8910", "8907", "8999", "9500"] {
+        let own = text_of(text.as_bytes(), &before, id);
+        items.push((id, match own.contains(VISUALS) {
+            true => format!("{{{}}}", own.replacen(VISUALS, &format!("{VISUALS}{SKIP}"), 1)),
+            false => format!("{{{}\r\n{VISUALS}{SKIP}\t\t\t}}\r\n\t\t}}", own.trim_end()),
+        }));
+    }
 
-    let mut prepared = prepare_for(&before, text.as_bytes(), &picks, &|_, _| true, &EffectsFor::Every).unwrap();
-    let fast_bodies = prepared.place_models_and_bodies(&before, &hero_model, &|_| None, &|_| true).unwrap();
-    assert_eq!(
-        prepared.preload_particles,
-        vec![(
-            AXE.to_string(),
-            "particles/dme_preload/axe.vpcf".to_string(),
-            vec!["models/items/axe/vanguard_misc/vanguard_misc.vmdl".to_string()],
-        )]
-    );
-    assert!(!prepared.referenced_files().iter().any(|f| f.starts_with(PRELOAD_PARTICLE_PREFIX)));
-    let (fast_patched, fast_swaps) = prepared.finish(&before, text.as_bytes(), true).unwrap();
-    assert_eq!(fast_patched.placed, ref_patched.placed);
-    assert_eq!(fast_bodies, ref_bodies);
-    assert_eq!(fast_swaps, ref_swaps);
-    assert_eq!(fast_swaps.len(), 1);
-    assert_eq!(fast_swaps[0].to, "Hero_Axe.Attack.Vanguard");
-    let fast_after = ItemsGame::parse(&fast_patched.bytes).unwrap();
-    assert!(blocks(&fast_after, "2").contains(&"create particles/dme_preload/axe.vpcf".to_string()));
+    let run = |picks: &[Pick]| {
+        let mut prepared = prepare_for(&before, text.as_bytes(), picks, &|_, _| true, &EffectsFor::Every).unwrap();
+        let bodies = prepared.place_models_and_bodies(&before, &hero_model, &|_| None, &|_| true).unwrap();
+        assert_eq!(bodies, [placed_pair("models/heroes/axe/axe.vmdl", "models/items/axe/bare/axe_bare.vmdl")]);
+        assert!(!prepared.referenced_files().iter().any(|f| f.starts_with(PRELOAD_PARTICLE_PREFIX)));
+        let preload = prepared.preload_particles.clone();
+        let (patched, swaps) = prepared.finish(&before, text.as_bytes(), true).unwrap();
+        assert_eq!(
+            patched.placed,
+            [
+                placed_pair("models/heroes/axe/axe_weapon.vmdl", "models/items/axe/vanguard_weapon/vanguard_weapon.vmdl"),
+                placed_pair("models/heroes/axe/axe_ponytail.vmdl", "models/items/axe/vanguard_head/vanguard_head.vmdl"),
+            ]
+        );
+        assert_eq!(swaps, [crate::sounds::Swap { from: "Hero_Axe.Attack".to_string(), to: "Hero_Axe.Attack.Vanguard".to_string() }]);
+        assert_eq!(swaps, crate::sounds::swaps(&before, &ItemsGame::parse(&patched.bytes).unwrap()), "the whole file says the same");
+        (String::from_utf8(patched.bytes).unwrap(), preload)
+    };
+    assert_eq!(run(&[Pick::hero(AXE, "weapon", "9040"), Pick::hero(AXE, "head", "8910")]), (with_items(&text, &items), Vec::new()));
 
-    let mp_picks = [Pick::hero(AXE, "weapon", "9040"), Pick::hero(AXE, "head", "8910")];
-    let mut ref_mp = patch(&before, text.as_bytes(), &mp_picks).unwrap();
-    place_models(&before, &mut ref_mp, &|_| true).unwrap();
-    let ref_mp_bodies = crate::bodies::place_all(&before, &mut ref_mp, &hero_model, &|_| None, &|_| true).unwrap();
-    placement::ensure_skip_combine_for_heroes(&before, &mut ref_mp, &swapped).unwrap();
-    let mut prep_mp = prepare_for(&before, text.as_bytes(), &mp_picks, &|_, _| true, &EffectsFor::Every).unwrap();
-    let fast_mp_bodies = prep_mp.place_models_and_bodies(&before, &hero_model, &|_| None, &|_| true).unwrap();
-    assert!(prep_mp.preload_particles.is_empty());
-    let (fast_mp, _) = prep_mp.finish(&before, text.as_bytes(), true).unwrap();
-    assert_eq!(fast_mp.bytes, ref_mp.bytes);
-    assert_eq!(fast_mp.placed, ref_mp.placed);
-    assert_eq!(fast_mp_bodies, ref_mp_bodies);
+    let effect = "\t\t\t\t\"asset_modifier\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"particle_create\"\r\n\t\t\t\t\t\"modifier\"\t\t\"particles/dme_preload/axe.vpcf\"\r\n\t\t\t\t}\r\n";
+    let end = "\t\t\t}\r\n\t\t}";
+    items[0].1 = format!("{}{effect}{end}", items[0].1.strip_suffix(end).unwrap());
+    let misc = "models/items/axe/vanguard_misc/vanguard_misc.vmdl";
+    items[2].1 = items[2].1.replacen(VISUALS, &format!("\t\t\t\"model_player\"\t\t\"{misc}\"\r\n{VISUALS}"), 1);
+    let preload = vec![(AXE.to_string(), "particles/dme_preload/axe.vpcf".to_string(), vec![misc.to_string()])];
+    assert_eq!(run(&set_picks(&before, AXE, "armor_of_the_vanguard", 0).unwrap().picks), (with_items(&text, &items), preload));
 }
 
 #[test]
@@ -1926,8 +2065,7 @@ fn skip_model_combine_is_injected_on_rewritten_defaults_bare_slots_and_all_items
         "\t\t\t\t\"asset_modifier1\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"entity_model\"\r\n",
         "\t\t\t\t\t\"asset\"\t\t\"npc_dota_hero_axe\"\r\n\t\t\t\t\t\"modifier\"\t\t\"models/items/axe/bare/axe_bare.vmdl\"\r\n\t\t\t\t}\r\n",
     );
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let text = SAMPLE.replacen(marker, &format!("{marker}{body_swap}"), 1);
+    let text = SAMPLE.replacen(VANGUARD_EFFECT, &format!("{VANGUARD_EFFECT}{body_swap}"), 1);
     let before = ItemsGame::parse(text.as_bytes()).unwrap();
     let hero_model = |hero: &str| (hero == AXE).then(|| "models/heroes/axe/axe.vmdl".to_string());
 
@@ -1946,7 +2084,7 @@ fn skip_model_combine_is_injected_on_rewritten_defaults_bare_slots_and_all_items
     assert_eq!(text_of(&patched.bytes, &after, "30"), text_of(text.as_bytes(), &before, "30"), "unswapped hero Bane stays untouched");
     assert_eq!(text_of(&patched.bytes, &after, "595"), text_of(text.as_bytes(), &before, "595"), "world courier stays untouched");
 
-    let already_one = SAMPLE.replacen(marker, &format!("{marker}\t\t\t\t\"skip_model_combine\"\t\t\"1\"\r\n"), 1);
+    let already_one = SAMPLE.replacen(VANGUARD_EFFECT, &format!("{VANGUARD_EFFECT}\t\t\t\t\"skip_model_combine\"\t\t\"1\"\r\n"), 1);
     let once = patch_items_game(already_one.as_bytes(), &[Pick::hero(AXE, "weapon", "9040")]).unwrap();
     let after_once = ItemsGame::parse(&once.bytes).unwrap();
     let skips = after_once.item("2").unwrap().block.block("visuals").unwrap().pairs().filter(|p| is(p.key, "skip_model_combine")).count();
@@ -2068,7 +2206,6 @@ fn buff_modifier_is_preserved_while_other_nine_stripped_types_are_removed() {
 
 #[test]
 fn activity_modifiers_on_all_preserve_distinct_modifiers_and_deduplicate_exact_matches() {
-    const PUDGE: &str = "npc_dota_hero_pudge";
     let text = r##"
 "items_game"
 {
@@ -2155,7 +2292,6 @@ fn activity_modifiers_on_all_preserve_distinct_modifiers_and_deduplicate_exact_m
 
 #[test]
 fn auto_style_rule_unplaced_style_models_are_stripped_during_placement() {
-    const TROLL: &str = "npc_dota_hero_troll_warlord";
     let before = ItemsGame::parse(SWITCHING.as_bytes()).unwrap();
     let mut prepared = prepare_for(&before, SWITCHING.as_bytes(), &[Pick::hero(TROLL, "head", "12")], &|_, _| true, &EffectsFor::Every).unwrap();
     prepared.place_models_and_bodies(&before, &|_| None, &|_| None, &|_| true).unwrap();
@@ -2198,11 +2334,13 @@ fn persona_preserves_ambient_effects_and_emblem_carrier_avoids_bare_slots() {
     let text = crate::items::tests::laid_out(&with_ambient, "\n");
     let before = ItemsGame::parse(text.as_bytes()).unwrap();
     let picks = [Pick::hero(PUDGE, "persona_selector", "20"), Pick::world("emblem", "500")];
-    let patched = patch(&before, text.as_bytes(), &picks).unwrap();
+    let prepared = prepare_for(&before, text.as_bytes(), &picks, &|_, _| true, &EffectsFor::Every).unwrap();
+    let bare = prepared.bare.clone();
+    let (patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
     let after = ItemsGame::parse(&patched.bytes).unwrap();
-    assert!(!patched.bare.contains("10"), "ambient_effects must never be marked Plan::bare");
+    assert!(!bare.contains("10"), "ambient_effects must never be marked Plan::bare");
     assert_eq!(blocks(&after, "10"), ["create particles/pudge/ambient.vpcf", "create particles/emblem.vpcf"]);
-    assert!(patched.bare.contains("9"));
+    assert!(bare.contains("9"));
     assert!(blocks(&after, "9").is_empty());
 
     let no_ambient = with_ambient.replace("\"item_slot\"  \"ambient_effects\"", "\"item_slot\"  \"taunt\"");
@@ -2219,7 +2357,6 @@ fn persona_preserves_ambient_effects_and_emblem_carrier_avoids_bare_slots() {
 
 #[test]
 fn prepared_rewrites_out_of_order_bodygroup_visibility_and_idle_expression_with_skip_combine() {
-    const TIDE: &str = "npc_dota_hero_tidehunter";
     const DK: &str = "npc_dota_hero_dragon_knight";
     let tide_vanilla = "models/heroes/tidehunter/tidehunter.vmdl";
     let tide_arcana = "models/items/tidehunter/tidehunter_arcana/tidehunter_arcana.vmdl";
@@ -2371,11 +2508,12 @@ fn prepared_rewrites_out_of_order_bodygroup_visibility_and_idle_expression_with_
     let hero_model = |hero: &str| (hero == TIDE).then(|| tide_vanilla.to_string());
 
     let mut prepared = prepare_for(&before, text.as_bytes(), &picks, &|_, _| true, &EffectsFor::Every).unwrap();
-    let fast_bodies = prepared.place_models_and_bodies(&before, &hero_model, &|_| None, &|_| true).unwrap();
-    let (fast_patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
-    assert_eq!(fast_bodies.len(), 2);
+    let bodies = prepared.place_models_and_bodies(&before, &hero_model, &|_| None, &|_| true).unwrap();
+    let (patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
+    assert_eq!(bodies, [placed_pair(tide_vanilla, tide_arcana), placed_pair(dk_vanilla, dk_persona)]);
+    assert_eq!(patched.placed, [placed_pair("models/heroes/tidehunter/tidehunter_back.vmdl", "models/items/tidehunter/arcana_back.vmdl")]);
 
-    let after = ItemsGame::parse(&fast_patched.bytes).unwrap();
+    let after = ItemsGame::parse(&patched.bytes).unwrap();
     for id in ["34", "35", "583"] {
         let item = after.item(id).unwrap();
         let bgv = item.visuals_of_type("bodygroup_visibility", true);
@@ -2396,21 +2534,99 @@ fn prepared_rewrites_out_of_order_bodygroup_visibility_and_idle_expression_with_
     assert_eq!(other_bgv.len(), 1);
     assert_eq!(other_bgv[0].str("asset").unwrap(), tide_vanilla.as_bytes());
 
-    let mut ref_patched = patch(&before, text.as_bytes(), &picks).unwrap();
-    place_models(&before, &mut ref_patched, &|_| true).unwrap();
-    let ref_bodies = crate::bodies::place_all(&before, &mut ref_patched, &hero_model, &|_| None, &|_| true).unwrap();
-    let swapped: FxHashSet<String> = [TIDE.to_string(), DK.to_string()].into_iter().collect();
-    placement::ensure_skip_combine_for_heroes(&before, &mut ref_patched, &swapped).unwrap();
-
-    let mut fast_sorted = fast_bodies;
-    let mut ref_sorted = ref_bodies;
-    fast_sorted.sort_by(|a, b| a.at.cmp(&b.at));
-    ref_sorted.sort_by(|a, b| a.at.cmp(&b.at));
-    assert_eq!(fast_sorted, ref_sorted);
-    let ref_after = ItemsGame::parse(&ref_patched.bytes).unwrap();
-    for id in ["34", "35", "583", "748", "904"] {
-        assert_eq!(text_of(&fast_patched.bytes, &after, id), text_of(&ref_patched.bytes, &ref_after, id), "default item {id}");
-    }
+    let skip = "            \"skip_model_combine\"\t\t\"1\"\n";
+    let visuals = "        \"visuals\"\n        {\n";
+    let marked = |id: &str| format!("{{{}}}", text_of(text.as_bytes(), &before, id).replacen(visuals, &format!("{visuals}{skip}"), 1));
+    let arcana = format!("\"asset\"     \"{tide_arcana}\"");
+    let vanilla = format!("\"asset\"\t\t\"{tide_vanilla}\"");
+    let expected = with_items(
+        &text,
+        &[
+            ("34", marked("34").replace(&arcana, &vanilla)),
+            ("35", format!("{{{}}}", text_of(text.as_bytes(), &before, "35")).replace(&arcana, &vanilla)),
+            (
+                "583",
+                format!(
+                    r##"{{
+        "name"      "Tidehunter's Back"
+        "prefab"    "default_item"
+        "item_slot" "back"
+        "used_by_heroes" {{ "{TIDE}" "1" }}
+        "model_player"		"models/heroes/tidehunter/tidehunter_back.vmdl"
+        "visuals"
+        {{
+            "skip_model_combine"		"1"
+            "asset_modifier0"
+            {{
+                "type"      "bodygroup_visibility"
+                "asset"		"{tide_vanilla}"
+                "modifier"  "back"
+                "value"     "1"
+            }}
+        }}
+    }}"##
+                ),
+            ),
+            (
+                "748",
+                format!(
+                    r##"{{
+        "name"      "DK Default Dragon"
+        "prefab"    "default_item"
+        "item_slot" "shapeshift"
+        "used_by_heroes" {{ "{DK}" "1" }}
+        "visuals"
+        {{
+            "skip_model_combine"		"1"
+            "asset_modifier0"
+            {{
+                "type"      "default_idle_expression"
+                "asset"		"{dk_vanilla}"
+                "modifier"  "scenes/dragon_knight/dragon_knight_exp_idle_slyrak_01.vcd"
+            }}
+            "asset_modifier1"
+            {{
+                "type"      "default_idle_expression"
+                "asset"     "scenes/dragon_knight/dragon_knight_exp_idle_01.vcd"
+                "modifier"  "scenes/dragon_knight/dragon_knight_davion_exp_idle_01.vcd"
+            }}
+            "asset_modifier2"
+            {{
+                "type"      "hero_model_change"
+                "asset"     "{dk_vanilla}"
+                "modifier"		"{dk_vanilla}"
+            }}
+        }}
+    }}"##
+                ),
+            ),
+            (
+                "904",
+                format!(
+                    r##"{{
+        "name"      "Tidehunter's Base"
+        "prefab"    "default_item"
+        "item_slot" "hero_base"
+        "used_by_heroes" {{ "{TIDE}" "1" }}
+        "visuals"
+        {{
+            "skip_model_combine"		"1"
+            "asset_modifier0"
+            {{
+                "type"      "entity_model"
+                "asset"     "{TIDE}"
+                "modifier"		"{tide_vanilla}"
+            }}
+        }}
+    }}"##
+                ),
+            ),
+            ("2001", marked("2001").replace(&arcana, &vanilla)),
+            ("2002", marked("2002")),
+            ("2003", marked("2003").replace(&format!("\"asset\"     \"{dk_persona}\""), &format!("\"asset\"\t\t\"{dk_vanilla}\""))),
+        ],
+    );
+    assert_eq!(String::from_utf8(patched.bytes).unwrap(), expected);
 }
 
 #[test]
@@ -2491,16 +2707,80 @@ fn rewritten_default_omitting_model_player_hides_vanilla_model_while_keeping_var
     prepared.place_models_and_bodies(&before, &|_| None, &|_| None, &|_| true).unwrap();
     let (patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
 
-    assert!(patched.placed.contains(&Placed {
-        at: "models/heroes/faceless_void/faceless_void_head.vmdl".to_string(),
-        model: EMPTY_MODEL.to_string(),
-    }));
+    assert!(patched.placed.contains(&placed_pair("models/heroes/faceless_void/faceless_void_head.vmdl", EMPTY_MODEL)));
     assert!(!patched.placed.iter().any(|p| p.at.contains("faceless_void_weapon")));
-    assert!(patched.placed.contains(&Placed {
-        at: "models/heroes/tiny/tiny_01/tiny_01_head.vmdl".to_string(),
-        model: "models/items/tiny/custom_head.vmdl".to_string(),
-    }));
+    assert!(patched.placed.contains(&placed_pair("models/heroes/tiny/tiny_01/tiny_01_head.vmdl", "models/items/tiny/custom_head.vmdl")));
     assert!(!patched.placed.iter().any(|p| p.at.contains("tiny_02_head")));
+}
+
+#[test]
+fn each_model_key_of_a_piece_goes_to_the_defaults_own_and_is_checked_there() {
+    const TINY: &str = "npc_dota_hero_tiny";
+    const KEYS: [&str; 4] = ["model_player", "model_player1", "model_player2", "model_player3"];
+    let keys = |of: &str| -> String { KEYS.iter().enumerate().map(|(i, key)| format!("\"{key}\" \"models/{of}{i}.vmdl\" ")).collect() };
+    let text = format!(
+        r##""items_game"
+{{
+"prefabs" {{ "default_item" {{ "item_class" "dota_item_wearable" "baseitem" "1" }} "wearable" {{ "item_class" "dota_item_wearable" }} }}
+"items"
+{{
+    "400" {{ "name" "Tiny Head" "prefab" "default_item" "item_slot" "head" {} "used_by_heroes" {{ "{TINY}" "1" }} }}
+    "401" {{ "name" "Head" "prefab" "wearable" "item_slot" "head" {} "used_by_heroes" {{ "{TINY}" "1" }}
+        "visuals" {{ "asset_modifier" {{ "type" "model" "asset" "models/arms.vmdl" "modifier" "models/refit.vmdl" }} }} }}
+    "402" {{ "name" "Tiny Arms" "prefab" "default_item" "item_slot" "arms" "model_player" "models/arms.vmdl" "used_by_heroes" {{ "{TINY}" "1" }} }}
+}}
+}}"##,
+        keys("own"),
+        keys("picked")
+    );
+    let before = ItemsGame::parse(text.as_bytes()).unwrap();
+    let ready = || {
+        let mut prepared = prepare_for(&before, text.as_bytes(), &[Pick::hero(TINY, "head", "401")], &|_, _| true, &EffectsFor::Every).unwrap();
+        prepared.place_models_and_bodies(&before, &|_| None, &|_| None, &|_| true).unwrap();
+        prepared
+    };
+    let prepared = ready();
+    let mut wanted: Vec<Placed> = (0..4).map(|i| placed_pair(&format!("models/own{i}.vmdl"), &format!("models/picked{i}.vmdl"))).collect();
+    wanted.push(placed_pair("models/arms.vmdl", "models/refit.vmdl"));
+    assert_eq!(prepared.placed, wanted);
+    assert_eq!(prepared.places, KEYS.map(|key| ("400".to_string(), key)));
+    let (patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
+    let after = ItemsGame::parse(&patched.bytes).unwrap();
+    for (i, key) in KEYS.iter().enumerate() {
+        assert_eq!(after.item("400").unwrap().block.str(key), Some(format!("models/own{i}.vmdl").as_bytes()));
+        if i > 0 {
+            let mut wrong = ready();
+            let edit = wrong.edits.iter_mut().find(|edit| edit.id == "400").unwrap();
+            edit.content = String::from_utf8(edit.content.clone()).unwrap().replace(&format!("own{i}"), &format!("picked{i}")).into_bytes();
+            let error = wrong.finish(&before, text.as_bytes(), false).err().unwrap().to_string();
+            assert!(error.contains("item 400 does not name its default model"), "{key}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_piece_that_is_put_where_the_heros_body_is_keeps_the_place() {
+    let body = "Models/Heroes/Axe/Axe.vmdl";
+    let text = format!(
+        r##""items_game"
+{{
+"prefabs" {{ "default_item" {{ "item_class" "dota_item_wearable" "baseitem" "1" }} "wearable" {{ "item_class" "dota_item_wearable" }} }}
+"items"
+{{
+    "1" {{ "name" "Own" "prefab" "default_item" "item_slot" "weapon" "model_player" "{body}" "used_by_heroes" {{ "{AXE}" "1" }} }}
+    "2" {{ "name" "Piece" "prefab" "wearable" "item_slot" "weapon" "model_player" "models/items/axe/piece.vmdl" "used_by_heroes" {{ "{AXE}" "1" }}
+        "visuals" {{ "asset_modifier" {{ "type" "entity_model" "asset" "{AXE}" "modifier" "models/items/axe/bare.vmdl" }} }} }}
+}}
+}}"##
+    );
+    let before = ItemsGame::parse(text.as_bytes()).unwrap();
+    let mut prepared = prepare_for(&before, text.as_bytes(), &[Pick::hero(AXE, "weapon", "2")], &|_, _| true, &EffectsFor::Every).unwrap();
+    let hero_model = |_: &str| Some(body.to_ascii_lowercase());
+    assert_eq!(prepared.place_models_and_bodies(&before, &hero_model, &|_| None, &|_| true).unwrap(), []);
+    let (patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
+    assert_eq!(patched.placed, [placed_pair(body, "models/items/axe/piece.vmdl")]);
+    let after = ItemsGame::parse(&patched.bytes).unwrap();
+    assert!(!text_of(&patched.bytes, &after, "1").contains("bare.vmdl"), "the body that is not there is not asked for");
 }
 
 #[test]
@@ -2568,7 +2848,6 @@ fn persona_preserves_non_effects_ability_slot_like_pugna_nether_ward() {
 #[test]
 fn top_level_styles_are_not_copied_malformed_visual_styles_are_sanitized_and_bake_preserves_body_groups_and_scale() {
     const DK: &str = "npc_dota_hero_dragon_knight";
-    const ES: &str = "npc_dota_hero_earthshaker";
     let text = format!(
         r##""items_game"
 {{
@@ -2703,8 +2982,7 @@ fn place_models_and_bodies_refreshes_change_files_and_only_queries_touched_heroe
         "\t\t\t\t\t\"asset\"\t\t\"models/items/axe/stale_refit_src.vmdl\"\r\n",
         "\t\t\t\t\t\"modifier\"\t\t\"models/items/axe/stale_refit_dst.vmdl\"\r\n\t\t\t\t}\r\n",
     );
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let text = SAMPLE.replacen(marker, &format!("{marker}{refit}"), 1);
+    let text = SAMPLE.replacen(VANGUARD_EFFECT, &format!("{VANGUARD_EFFECT}{refit}"), 1);
     let before = ItemsGame::parse(text.as_bytes()).unwrap();
 
     let queried: RefCell<Vec<String>> = RefCell::new(Vec::new());
@@ -2734,7 +3012,6 @@ fn place_models_and_bodies_refreshes_change_files_and_only_queries_touched_heroe
 
 #[test]
 fn required_arcana_level_and_arcana_auto_style_body_groups_resolve_at_build_time() {
-    const ES: &str = "npc_dota_hero_earthshaker";
     const FV: &str = "npc_dota_hero_faceless_void";
     let text = format!(
         r##""items_game"
@@ -2879,6 +3156,9 @@ fn required_arcana_level_and_arcana_auto_style_body_groups_resolve_at_build_time
     let g_fv1 = ItemsGame::parse(&p_fv1.bytes).unwrap();
     assert_eq!(blocks(&g_fv1, "4"), ["create particles/fv_core.vpcf", "create particles/fv_s0_lvl1.vpcf"]);
 
+    let p_fv_mixed = patch(&before, text.as_bytes(), &[Pick::hero(FV, "head", "18033").styled(0), Pick::hero(FV, "shoulder", "8268").styled(1)]).unwrap();
+    assert_eq!(blocks(&ItemsGame::parse(&p_fv_mixed.bytes).unwrap(), "4"), ["create particles/fv_core.vpcf", "create particles/fv_s1_lvl0.vpcf"]);
+
     let p_fv2 = patch(&before, text.as_bytes(), &[Pick::hero(FV, "head", "18033").styled(1), Pick::hero(FV, "shoulder", "8268").styled(1)]).unwrap();
     let g_fv2 = ItemsGame::parse(&p_fv2.bytes).unwrap();
     assert_eq!(blocks(&g_fv2, "4"), ["create particles/fv_core.vpcf", "create particles/fv_s1_lvl2.vpcf"]);
@@ -2902,7 +3182,7 @@ fn dead_reftononexistentsystem_and_missing_particle_modifiers_are_stripped() {
     );
     let before = ItemsGame::parse(text.as_bytes()).unwrap();
 
-    let mut patched = patch(&before, text.as_bytes(), &[Pick::hero(AXE, "back", "5086")]).unwrap();
+    let patched = patch(&before, text.as_bytes(), &[Pick::hero(AXE, "back", "5086")]).unwrap();
     let after_patch = ItemsGame::parse(&patched.bytes).unwrap();
     assert_eq!(
         blocks(&after_patch, "1"),
@@ -2912,12 +3192,11 @@ fn dead_reftononexistentsystem_and_missing_particle_modifiers_are_stripped() {
         ]
     );
 
-    place_models(&before, &mut patched, &|path| !path.contains("missing_tyrian")).unwrap();
-    let after_place = ItemsGame::parse(&patched.bytes).unwrap();
+    let placed = play(text, &[Pick::hero(AXE, "back", "5086")], &|path| !path.contains("missing_tyrian"));
+    let after_place = ItemsGame::parse(&placed.bytes).unwrap();
     assert_eq!(blocks(&after_place, "1"), ["particle particles/real_void.vpcf -> particles/real_void_mod.vpcf"]);
 
-    let mut eff = patch(&before, text.as_bytes(), &[Pick::hero(AXE, "ability_effects_1", "5086")]).unwrap();
-    place_models(&before, &mut eff, &|path| path.contains("real_void_mod")).unwrap();
+    let eff = play(text, &[Pick::hero(AXE, "ability_effects_1", "5086")], &|path| path.contains("real_void_mod"));
     let after_eff = ItemsGame::parse(&eff.bytes).unwrap();
     assert_eq!(
         blocks(&after_eff, "1"),
@@ -3039,15 +3318,15 @@ fn hero_effect_picks_binary_aware_carrier_respects_personas_and_deduplicates() {
     assert_eq!(res.changes[0].default_id, "10");
     assert_eq!(blocks(&after, "10"), ["create particles/econ/seasonal/frostbloom.vpcf"]);
 
-    let pudge = "npc_dota_hero_pudge";
-    let res = patch(&game, text.as_bytes(), &[Pick::hero(pudge, PERSONA_SELECTOR, "35"), Pick::hero(pudge, HERO_EFFECT_SLOT, "826")]).unwrap();
+    let prepared = prepare_for(&game, text.as_bytes(), &[Pick::hero(PUDGE, PERSONA_SELECTOR, "35"), Pick::hero(PUDGE, HERO_EFFECT_SLOT, "826")], &|_, _| true, &EffectsFor::Every).unwrap();
+    assert!(prepared.bare.contains("31"));
+    let (res, _) = prepared.finish(&game, text.as_bytes(), false).unwrap();
     let after = ItemsGame::parse(&res.bytes).unwrap();
-    assert!(res.bare.contains("31"));
     assert_eq!(res.changes[1].default_id, "30");
     assert_eq!(blocks(&after, "30"), ["create particles/econ/seasonal/frostbloom.vpcf"]);
     assert!(blocks(&after, "31").is_empty());
 
-    let res = patch(&game, text.as_bytes(), &[Pick::hero(pudge, PERSONA_SELECTOR, "35"), Pick::hero(pudge, HERO_EFFECT_SLOT, "15")]).unwrap();
+    let res = patch(&game, text.as_bytes(), &[Pick::hero(PUDGE, PERSONA_SELECTOR, "35"), Pick::hero(PUDGE, HERO_EFFECT_SLOT, "15")]).unwrap();
     let after = ItemsGame::parse(&res.bytes).unwrap();
     assert_eq!(res.changes[1].default_id, "32");
     assert!(blocks(&after, "32").iter().any(|b| b == "create particles/dme_fx/effect_15.vpcf"));
@@ -3065,7 +3344,6 @@ fn hero_effect_picks_binary_aware_carrier_respects_personas_and_deduplicates() {
 
 #[test]
 fn troll_warlord_dead_slots_do_not_block_shared_model_placement() {
-    const TROLL: &str = "npc_dota_hero_troll_warlord";
     let text = format!(
         r##""items_game"
 {{
@@ -3112,27 +3390,40 @@ fn troll_warlord_dead_slots_do_not_block_shared_model_placement() {
             "models/items/troll_warlord/bitter_lineage/bitter_lineage.vmdl",
         )]
     );
-    assert!(prepared.preload_models.is_empty());
     assert!(prepared.preload_particles.is_empty());
     assert!(prepared.hero_skins.is_empty(), "auto_style_rule style 1 model_skin must not fire unconditionally");
     let (patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
     let after = ItemsGame::parse(&patched.bytes).unwrap();
     assert_eq!(after.item("373").unwrap().model, Some("models/heroes/troll_warlord/troll_warlord_weapons.vmdl"));
 
-    let mut standalone = patch_with(&before, text.as_bytes(), &[Pick::hero(TROLL, "weapon", "7818")], &live).unwrap();
-    place_models_with(&before, &mut standalone, &live, &|_| true).unwrap();
-    assert_eq!(standalone.placed, patched.placed);
-
-    let mut all_live = patch(&before, text.as_bytes(), &[Pick::hero(TROLL, "weapon", "7818")]).unwrap();
-    place_models(&before, &mut all_live, &|_| true).unwrap();
+    let all_live = play(&text, &[Pick::hero(TROLL, "weapon", "7818")], &|_| true);
     assert!(all_live.placed.is_empty());
+}
+
+#[test]
+fn parts_of_a_persona_with_a_model_choose_first_and_ambient_effects_is_the_last_to_go() {
+    let items: String = [
+        ("1", "default_item", "weapon", "\"model_player\" \"models/axe.vmdl\""),
+        ("2", "default_item", "head", "\"model_player\" \"models/hair.vmdl\""),
+        ("3", "default_item", "ambient_effects", ""),
+        ("4", "default_item", "persona_selector", ""),
+        ("5", "default_item", "misc_persona_1", ""),
+        ("6", "default_item", "back_persona_1", "\"model_player\" \"models/cute/back.vmdl\""),
+        ("7", "wearable", "persona_selector", "\"visuals\" { \"asset_modifier\" { \"type\" \"persona\" \"persona\" \"1\" } }"),
+    ]
+    .iter()
+    .map(|(id, prefab, slot, more)| format!("\"{id}\" {{ \"name\" \"{id}\" \"prefab\" \"{prefab}\" \"item_slot\" \"{slot}\" {more} \"used_by_heroes\" {{ \"{AXE}\" \"1\" }} }}\n"))
+    .collect();
+    let text = format!("\"items_game\" {{ \"items\" {{\n{items}}} }}");
+    let game = ItemsGame::parse(text.as_bytes()).unwrap();
+    let found = personas(&game, &[Pick::hero(AXE, "persona_selector", "7")], &|_, _| true).unwrap();
+    let places: Vec<(&str, Option<&str>)> = found[0].parts.iter().map(|part| (part.slot, part.worn.as_ref().map(|worn| worn.slot))).collect();
+    assert_eq!(places, [("weapon", Some("back_persona_1")), ("head", Some("misc_persona_1")), ("ambient_effects", None)]);
 }
 
 #[test]
 fn automaton_personas_route_model_bearing_parts_onto_mp_true_defaults_first() {
     const LS: &str = "npc_dota_hero_life_stealer";
-    const TIDE: &str = "npc_dota_hero_tidehunter";
-    const SVEN: &str = "npc_dota_hero_sven";
     let text = format!(
         r##""items_game"
 {{
@@ -3251,7 +3542,7 @@ fn automaton_personas_route_model_bearing_parts_onto_mp_true_defaults_first() {
     let mut prepared = prepare_for(&before, text.as_bytes(), &picks, &|_, _| true, &EffectsFor::Every).unwrap();
     prepared.place_models_and_bodies(&before, &hero_model, &|_| None, &|_| true).unwrap();
 
-    assert!(prepared.preload_models.is_empty(), "every Automaton persona model must land on mp=True: {:?}", prepared.preload_models);
+    assert!(prepared.preload_particles.is_empty(), "every Automaton persona model must land on mp=True: {:?}", prepared.preload_particles);
     assert!(prepared.placed.contains(&placed_pair(
         "models/heroes/life_stealer/life_stealer_loincloth.vmdl",
         "models/items/lifestealer/ls_carnival/ls_carnival_gears_alt.vmdl",
@@ -3276,17 +3567,15 @@ fn automaton_personas_route_model_bearing_parts_onto_mp_true_defaults_first() {
         prepared.bodygroups,
         vec![(LS.to_string(), vec![("hand_r".to_string(), 0), ("hand_l".to_string(), 2)])]
     );
-    let (patched, _) = prepared.finish(&before, text.as_bytes(), false).unwrap();
-    assert!(!patched.bare.contains("530"), "LS ambient_effects stays non-bare");
-    assert!(patched.bare.contains("8659"), "LS mp=False back is bare");
-    assert!(patched.bare.contains("34") && patched.bare.contains("37"), "unused Tide mp=True slots are bare");
-    assert!(patched.bare.contains("581"), "Sven mp=False back is bare");
+    assert!(!prepared.bare.contains("530"), "LS ambient_effects stays non-bare");
+    assert!(prepared.bare.contains("8659"), "LS mp=False back is bare");
+    assert!(prepared.bare.contains("34") && prepared.bare.contains("37"), "unused Tide mp=True slots are bare");
+    assert!(prepared.bare.contains("581"), "Sven mp=False back is bare");
+    prepared.finish(&before, text.as_bytes(), false).unwrap();
 }
 
 #[test]
 fn mp_false_refits_empty_hides_and_preload_particles_work_cleanly() {
-    const ES: &str = "npc_dota_hero_earthshaker";
-    const TIDE: &str = "npc_dota_hero_tidehunter";
     const NS: &str = "npc_dota_hero_night_stalker";
     let text = format!(
         r##""items_game"
@@ -3337,8 +3626,9 @@ fn mp_false_refits_empty_hides_and_preload_particles_work_cleanly() {
         "name" "NS Day Night Helm"
         "prefab" "wearable"
         "item_slot" "head"
-        "model_player" "models/items/nightstalker/helm_day.vmdl"
+        "model_player" "Models\\Items\\NightStalker/Helm_Day.vmdl"
         "model_player1" "models/items/nightstalker/helm_night.vmdl"
+        "model_player2" "models/items/nightstalker/helm_day.vmdl"
         "used_by_heroes" {{ "{NS}" "1" }}
     }}
 }}
@@ -3373,19 +3663,6 @@ fn mp_false_refits_empty_hides_and_preload_particles_work_cleanly() {
             ),
         ]
     );
-    assert_eq!(
-        prepared.preload_models,
-        vec![
-            (ES.to_string(), vec!["models/items/earthshaker/head_planetfall_refit.vmdl".to_string()]),
-            (
-                NS.to_string(),
-                vec![
-                    "models/items/nightstalker/helm_day.vmdl".to_string(),
-                    "models/items/nightstalker/helm_night.vmdl".to_string(),
-                ],
-            ),
-        ]
-    );
     assert!(!prepared.referenced_files().iter().any(|f| f.starts_with(PRELOAD_PARTICLE_PREFIX)));
     assert!(prepared.changes.iter().all(|c| !c.files.iter().any(|f| f.starts_with(PRELOAD_PARTICLE_PREFIX))));
 
@@ -3400,9 +3677,6 @@ fn mp_false_refits_empty_hides_and_preload_particles_work_cleanly() {
 #[test]
 fn bodygroups_hero_skins_and_non_default_swapped_asset_refs_are_collected_and_rewritten() {
     const TECHIES: &str = "npc_dota_hero_techies";
-    const TIDE: &str = "npc_dota_hero_tidehunter";
-    const PUDGE: &str = "npc_dota_hero_pudge";
-    const LINA: &str = "npc_dota_hero_lina";
     let text = format!(
         r##""items_game"
 {{
@@ -3563,7 +3837,6 @@ fn bodygroups_hero_skins_and_non_default_swapped_asset_refs_are_collected_and_re
 fn hero_base_priority_am_kirin_override_and_rubick_cross_hero_strip() {
     const WR: &str = "npc_dota_hero_windrunner";
     const AM: &str = "npc_dota_hero_antimage";
-    const RUBICK: &str = "npc_dota_hero_rubick";
     const PHOENIX: &str = "npc_dota_hero_phoenix";
     let text = format!(
         r##""items_game"
@@ -3675,7 +3948,7 @@ fn hero_base_priority_am_kirin_override_and_rubick_cross_hero_strip() {
     let bodies = prepared.place_models_and_bodies(&before, &hero_model, &unit_model, &|_| true).unwrap();
 
     let wr_body = bodies.iter().find(|p| p.at == "models/heroes/windrunner/windrunner.vmdl").unwrap();
-    assert_ne!(wr_body.model, "models/items/windrunner/mh_windrunner_zinogre/mh_windrunner_zinogre.vmdl");
+    assert_eq!(wr_body.model, "models/items/windrunner/windrunner_arcana/wr_arcana_zinogre_mail.vmdl");
 
     let am_body = bodies.iter().find(|p| p.at == "models/heroes/antimage/antimage.vmdl").unwrap();
     assert_eq!(am_body.model, "models/items/antimage_female/mh_antimage_kirin/antimage_female_kirin.vmdl");
@@ -3692,27 +3965,12 @@ fn hero_base_priority_am_kirin_override_and_rubick_cross_hero_strip() {
 }
 
 #[test]
-fn trail_blocks_emits_aliased_particle_create_and_control_points_and_replaces_terrorblade_original() {
+fn trail_blocks_replace_terrorblades_original_with_the_aliased_effect_and_its_control_points() {
     const TB_FEET: &str = "particles/units/heroes/hero_terrorblade/terrorblade_feet_effects.vpcf";
     const TB_ALIAS: &str = "particles/dme_trails/tb_footprints.vpcf";
     let item_empty = b"\n\t\t\t\"name\"\t\t\"Default\"\n\t\t";
     let empty_block = Block::document(item_empty);
     let layout = rewrite::Layout::of(item_empty, empty_block);
-    let mut visuals = rewrite::Visuals::of(&[]).unwrap();
-    for block in rewrite::trail_blocks(&layout, &mut visuals, TB_ALIAS, TB_FEET, Some([255, 60, 40])) {
-        visuals.add(block);
-    }
-    assert_eq!(visuals.shown.len(), 3);
-    let mut parts = Vec::new();
-    visuals.put_back(item_empty, empty_block, &mut parts);
-    let rendered = String::from_utf8(parts[0].1.to_vec()).unwrap();
-    assert!(rendered.contains("\"type\"\t\t\"particle_create\""));
-    assert!(rendered.contains(TB_ALIAS));
-    assert!(rendered.contains("\"type\"\t\t\"particle_control_point\""));
-    assert!(rendered.contains("\"control_point_number\"\t\t\"15\""));
-    assert!(rendered.contains("\"cp_position\"\t\t\"255 60 40\""));
-    assert!(rendered.contains("\"control_point_number\"\t\t\"16\""));
-    assert!(rendered.contains("\"cp_position\"\t\t\"1 0 0\""));
 
     let existing_vis = concat!(
         "\"visuals\"\n\t\t\t{\n",
@@ -3968,13 +4226,10 @@ fn emblem_carriers_prefer_model_bearing_defaults_on_ties_without_ambient_effects
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires a local Dota 2 installation"]
 fn live_dota_verifies_apply_error_fixes() {
-    let vpk_path = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\dota 2 beta\game\dota\pak01_dir.vpk");
-    if !vpk_path.exists() {
-        return;
-    }
-    let archive = crate::vpk::Archive::open(vpk_path).unwrap();
+    let dota = crate::dota::DotaInstall::find().expect("Dota 2 install found");
+    let archive = crate::vpk::Archive::open(&dota.game_archive()).expect("open pak01_dir.vpk");
     let vanilla = archive.read(crate::engine::ITEMS_GAME).unwrap().unwrap();
     let game = ItemsGame::parse_fast(&vanilla).unwrap();
     let heroes = crate::heroes::HeroFiles::read(&archive);
@@ -3988,50 +4243,46 @@ fn live_dota_verifies_apply_error_fixes() {
         let mut prepared = prepare_for(&game, &vanilla, picks, &live, &EffectsFor::Every).unwrap();
         let bodies = prepared.place_models_and_bodies(&game, &hero_model, &unit_model, &exists).unwrap();
         assert!(!prepared.referenced_files().iter().any(|f| f.starts_with(PRELOAD_PARTICLE_PREFIX)));
-        let preload_models = prepared.preload_models.clone();
         let preload_particles = prepared.preload_particles.clone();
         let bodygroups = prepared.bodygroups.clone();
         let hero_skins = prepared.hero_skins.clone();
         let (patched, _) = prepared.finish(&game, &vanilla, false).unwrap();
-        (patched, bodies, preload_models, preload_particles, bodygroups, hero_skins)
+        (patched, bodies, preload_particles, bodygroups, hero_skins)
     };
 
-    const TROLL: &str = "npc_dota_hero_troll_warlord";
     for weapon in ["7818", "7873", "9597", "12561", "18492", "24174", "31062"] {
-        let (patched, _, preload_models, _, _, hero_skins) = run(&[Pick::hero(TROLL, "weapon", weapon)]);
+        let (patched, _, preload, _, hero_skins) = run(&[Pick::hero(TROLL, "weapon", weapon)]);
         assert!(
             patched.placed.iter().any(|p| p.at.eq_ignore_ascii_case("models/heroes/troll_warlord/troll_warlord_weapons.vmdl")),
             "Troll weapon {weapon} must place: {:?}",
             patched.placed
         );
-        assert!(preload_models.is_empty(), "Troll weapon {weapon} must have 0 unplaced models: {preload_models:?}");
+        assert!(preload.is_empty(), "Troll weapon {weapon} must have 0 unplaced models: {preload:?}");
         if weapon == "7818" {
             assert!(hero_skins.is_empty(), "auto_style_rule 7818 style 1 skin must not fire unconditionally");
         }
     }
 
     const LS: &str = "npc_dota_hero_life_stealer";
-    let (ls0, _, ls0_pre, _, ls0_bg, _) = run(&[Pick::hero(LS, PERSONA_SELECTOR, "31136")]);
+    let (ls0, _, ls0_pre, ls0_bg, _) = run(&[Pick::hero(LS, PERSONA_SELECTOR, "31136")]);
     assert!(ls0_pre.is_empty(), "LS 31136 Style 0 unplaced: {ls0_pre:?}");
     assert!(ls0.placed.iter().any(|p| p.model.contains("ls_carnival_gears.vmdl")));
     assert_eq!(ls0_bg, vec![(LS.to_string(), vec![("hand_r".to_string(), 0), ("hand_l".to_string(), 1)])]);
 
-    let (ls1, _, ls1_pre, _, ls1_bg, _) = run(&[Pick::hero(LS, PERSONA_SELECTOR, "31136").styled(1)]);
+    let (ls1, _, ls1_pre, ls1_bg, _) = run(&[Pick::hero(LS, PERSONA_SELECTOR, "31136").styled(1)]);
     assert!(ls1_pre.is_empty(), "LS 31136 Style 1 unplaced: {ls1_pre:?}");
     assert!(ls1.placed.iter().any(|p| p.model.contains("ls_carnival_gears_alt.vmdl")));
     assert_eq!(ls1_bg, vec![(LS.to_string(), vec![("hand_r".to_string(), 0), ("hand_l".to_string(), 1)])]);
 
-    const TIDE: &str = "npc_dota_hero_tidehunter";
-    let (tide_p, _, tide_pre, _, _, _) = run(&[Pick::hero(TIDE, PERSONA_SELECTOR, "31356")]);
+    let (tide_p, _, tide_pre, _, _) = run(&[Pick::hero(TIDE, PERSONA_SELECTOR, "31356")]);
     assert!(tide_pre.is_empty(), "Tide 31356 unplaced: {tide_pre:?}");
     assert!(tide_p.placed.iter().any(|p| p.model.contains("tidehunter_carnival_back.vmdl")));
 
-    const SVEN: &str = "npc_dota_hero_sven";
-    let (sven_p, _, sven_pre, _, _, _) = run(&[Pick::hero(SVEN, PERSONA_SELECTOR, "36258")]);
+    let (sven_p, _, sven_pre, _, _) = run(&[Pick::hero(SVEN, PERSONA_SELECTOR, "36258")]);
     assert!(sven_pre.is_empty(), "Sven 36258 unplaced: {sven_pre:?}");
     assert!(sven_p.placed.iter().any(|p| p.model.contains("dark_carnival_sven_back_gears.vmdl")));
 
-    let (t0, _, _, t0_pp, t0_bg, t0_sk) = run(&[Pick::hero(TIDE, "hero_base", "37143"), Pick::hero(TIDE, "head", "4129")]);
+    let (t0, _, t0_pp, t0_bg, t0_sk) = run(&[Pick::hero(TIDE, "hero_base", "37143"), Pick::hero(TIDE, "head", "4129")]);
     assert_eq!(t0_bg, vec![(TIDE.to_string(), vec![("arm_l".to_string(), 1)])]);
     assert!(t0_sk.is_empty());
     assert_eq!(t0_pp.len(), 1);
@@ -4040,15 +4291,14 @@ fn live_dota_verifies_apply_error_fixes() {
     let bg_4092 = t0_after.item("4092").unwrap().visuals_of_type("bodygroup_visibility", true);
     assert!(bg_4092.iter().any(|b| b.str("asset").unwrap().eq_ignore_ascii_case(b"models/heroes/tidehunter/tidehunter.vmdl")));
 
-    let (t1, _, t1_pm, _, _, _) = run(&[Pick::hero(TIDE, "hero_base", "37143").styled(1), Pick::hero(TIDE, "head", "4129")]);
+    let (t1, _, t1_pp, _, _) = run(&[Pick::hero(TIDE, "hero_base", "37143").styled(1), Pick::hero(TIDE, "head", "4129")]);
     let t1_after = ItemsGame::parse_fast(&t1.bytes).unwrap();
     assert_eq!(t1_after.item("582").unwrap().model, Some(EMPTY_MODEL));
-    assert!(t1_pm.is_empty(), "prop_null hide must not be in preload_models: {t1_pm:?}");
+    assert!(t1_pp.is_empty(), "prop_null hide must not be preloaded: {t1_pp:?}");
 
-    let (_, _, _, _, _, t2_sk) = run(&[Pick::hero(TIDE, "hero_base", "37143").styled(2)]);
+    let (_, _, _, _, t2_sk) = run(&[Pick::hero(TIDE, "hero_base", "37143").styled(2)]);
     assert_eq!(t2_sk, vec![(TIDE.to_string(), 1)]);
 
-    const ES: &str = "npc_dota_hero_earthshaker";
     let es_head_id = game
         .items()
         .iter()
@@ -4067,11 +4317,11 @@ fn live_dota_verifies_apply_error_fixes() {
         .unwrap()
         .id;
     let pf_slot = game.slot(game.item("12692").unwrap()).unwrap();
-    let (es_p, _, es_pm, es_pp, _, _) = run(&[Pick::hero(ES, &pf_slot, "12692"), Pick::hero(ES, "head", es_head_id)]);
+    let (es_p, _, es_pp, _, _) = run(&[Pick::hero(ES, &pf_slot, "12692"), Pick::hero(ES, "head", es_head_id)]);
     let es_head_def = game.default_item(Some(ES), "head").unwrap().id;
     let es_after = ItemsGame::parse_fast(&es_p.bytes).unwrap();
     assert_ne!(es_after.item(es_head_def).unwrap().model, game.item(es_head_id).unwrap().model, "ES mp=False head must be refitted");
-    assert!(!es_pm.is_empty() && es_pp[0].1 == "particles/dme_preload/earthshaker.vpcf");
+    assert!(!es_pp[0].2.is_empty() && es_pp[0].1 == "particles/dme_preload/earthshaker.vpcf");
 
     const NS: &str = "npc_dota_hero_night_stalker";
     let ns_head_id = game
@@ -4086,44 +4336,41 @@ fn live_dota_verifies_apply_error_fixes() {
         })
         .unwrap()
         .id;
-    let (_, _, ns_pm, ns_pp, _, _) = run(&[Pick::hero(NS, "head", ns_head_id)]);
+    let (_, _, ns_pp, _, _) = run(&[Pick::hero(NS, "head", ns_head_id)]);
     assert_eq!(ns_pp[0].1, "particles/dme_preload/night_stalker.vpcf");
-    assert!(ns_pm[0].1.len() >= 2, "NS head must preload both model_player and model_player1: {ns_pm:?}");
+    assert!(ns_pp[0].2.len() >= 2, "NS head must preload both model_player and model_player1: {ns_pp:?}");
 
     const MORPH: &str = "npc_dota_hero_morphling";
-    let (m_p, _, m_pm, m_pp, _, _) = run(&[Pick::hero(MORPH, PERSONA_SELECTOR, "36193")]);
-    assert!(!m_pm.is_empty() && m_pp[0].1 == "particles/dme_preload/morphling.vpcf", "Morphling Automaton preloads its mp=False neck_persona_1 model: {m_pp:?}");
+    let (m_p, _, m_pp, _, _) = run(&[Pick::hero(MORPH, PERSONA_SELECTOR, "36193")]);
+    assert!(!m_pp[0].2.is_empty() && m_pp[0].1 == "particles/dme_preload/morphling.vpcf", "Morphling Automaton preloads its mp=False neck_persona_1 model: {m_pp:?}");
     assert!(!m_p.changes.is_empty());
 
     const TECHIES: &str = "npc_dota_hero_techies";
-    let (_, _, _, _, tech_bg, _) = run(&[Pick::hero(TECHIES, "head", "34341"), Pick::hero(TECHIES, "shoulder", "34342")]);
+    let (_, _, _, tech_bg, _) = run(&[Pick::hero(TECHIES, "head", "34341"), Pick::hero(TECHIES, "shoulder", "34342")]);
     assert_eq!(tech_bg, vec![(TECHIES.to_string(), vec![("spleen".to_string(), 1), ("squee".to_string(), 1)])]);
 
-    const PUDGE: &str = "npc_dota_hero_pudge";
-    let (_, _, _, _, _, p0_sk) = run(&[Pick::hero(PUDGE, "hero_base", "7756")]);
+    let (_, _, _, _, p0_sk) = run(&[Pick::hero(PUDGE, "hero_base", "7756")]);
     assert_eq!(p0_sk, vec![(PUDGE.to_string(), 1)]);
-    let (_, _, _, _, _, p1_sk) = run(&[Pick::hero(PUDGE, "hero_base", "7756").styled(1)]);
+    let (_, _, _, _, p1_sk) = run(&[Pick::hero(PUDGE, "hero_base", "7756").styled(1)]);
     assert_eq!(p1_sk, vec![(PUDGE.to_string(), 2)]);
 
     const AM: &str = "npc_dota_hero_antimage";
-    let (_, am1_bodies, _, _, _, am1_sk) = run(&[Pick::hero(AM, "armor_persona_1", "35833")]);
+    let (_, am1_bodies, _, _, am1_sk) = run(&[Pick::hero(AM, "armor_persona_1", "35833")]);
     assert!(am1_bodies.iter().any(|p| p.model.contains("antimage_female_kirin.vmdl")), "AM Kirin 35833 body must win over Wei: {am1_bodies:?}");
     assert_eq!(am1_sk, vec![(AM.to_string(), 1)]);
-    let (_, am3_bodies, _, _, _, am3_sk) = run(&[Pick::hero(AM, "armor_persona_1", "35843")]);
+    let (_, am3_bodies, _, _, am3_sk) = run(&[Pick::hero(AM, "armor_persona_1", "35843")]);
     assert!(am3_bodies.iter().any(|p| p.model.contains("antimage_female_kirin_rainbow.vmdl")));
     assert_eq!(am3_sk, vec![(AM.to_string(), 3)]);
 
-    const LINA: &str = "npc_dota_hero_lina";
-    let (_, _, _, _, _, lina_sk) = run(&[Pick::hero(LINA, "head", "4794")]);
+    let (_, _, _, _, lina_sk) = run(&[Pick::hero(LINA, "head", "4794")]);
     assert_eq!(lina_sk, vec![(LINA.to_string(), 1)]);
 
     const WR: &str = "npc_dota_hero_windrunner";
-    let (_, wr_bodies, _, _, _, _) = run(&[Pick::hero(WR, "shoulder", "33641"), Pick::hero(WR, "hero_base", "13806")]);
+    let (_, wr_bodies, _, _, _) = run(&[Pick::hero(WR, "shoulder", "33641"), Pick::hero(WR, "hero_base", "13806")]);
     let wr_body = wr_bodies.iter().find(|p| p.at.eq_ignore_ascii_case("models/heroes/windrunner/windrunner.vmdl")).unwrap();
     assert!(!wr_body.model.contains("mh_windrunner_zinogre.vmdl"), "WR Arcana base must win over non-Arcana Zinogre: {wr_body:?}");
 
-    const RUBICK: &str = "npc_dota_hero_rubick";
-    let (rub_p, rub_bodies, _, _, _, _) = run(&[Pick::hero(RUBICK, "back", "12451")]);
+    let (rub_p, rub_bodies, _, _, _) = run(&[Pick::hero(RUBICK, "back", "12451")]);
     assert_eq!(rub_bodies.len(), 1, "Rubick 12451 must place ONLY rubick body, no cross-hero summons: {rub_bodies:?}");
     assert!(rub_bodies[0].model.contains("rubick_arcana_base.vmdl"));
     let rub_back_def = rub_p.changes[0].default_id.as_str();

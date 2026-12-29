@@ -2,6 +2,16 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 1.4.0
+
+- Right-click an item or set to preview it and compare styles side by side.
+- Check for conflicting picks before Play and see what changed after a Dota update.
+- Preview and rename presets. Presets now remember which heroes get World effects.
+- Mark runs as Worked or Crashed in History to compare picks and restore a working setup.
+- Adjusted run and idle animations for Razor and Zeus Arcanas and 23 other hero models.
+- Improved recovery after interrupted installs and protected saved picks and settings from read errors.
+- Fixed issues with personas, Draft, shop builds, keyboard shortcuts and Russian text.
+
 ## 1.3.1
 
 - Courier effects now follow the ground and flying models on both teams. This change targets effects that appeared in Demo but went missing in normal matches.

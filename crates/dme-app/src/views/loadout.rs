@@ -1,5 +1,7 @@
+mod preview;
+
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dme_core::apply::{EffectsFor, HERO_EFFECT_SLOT, Pick};
@@ -8,9 +10,10 @@ use dme_core::loadout::Loadout;
 use dme_core::trails;
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
+use super::heroes::fits_either;
 use super::rarity::RarityMask;
 use super::tiles::{self, Detail, Look, Tile, WHOLE, fit};
-use super::{dim, effect_search_id, fits, question_mark, rarity, search_id, widgets};
+use super::{dim, effect_search_id, fits, question_mark, rarity, search_id, title_bar, widgets};
 use crate::pictures::Pictures;
 use crate::theme;
 
@@ -89,17 +92,6 @@ fn choice_cache_id() -> egui::Id {
     egui::Id::unique("loadout choice cache")
 }
 
-fn compute_sets_has_gaps(sets: &[Set], slots: &[Slot]) -> Vec<bool> {
-    let gapped: HashSet<(&str, &str)> = slots
-        .iter()
-        .flat_map(|slot| slot.items.iter().filter(|entry| !entry.gaps.is_empty()).map(move |entry| (slot.id.as_str(), entry.id.as_str())))
-        .collect();
-    if gapped.is_empty() {
-        return vec![false; sets.len()];
-    }
-    sets.iter().map(|set| set.pieces.iter().any(|pick| gapped.contains(&(pick.slot.as_str(), pick.item.as_str())))).collect()
-}
-
 pub fn show(ui: &mut Ui, mut page: Page<'_>) -> Answer {
     page.open_a_row_that_exists();
     let list_width = (ui.available_width() * 0.36).clamp(220.0, LIST_WIDTH);
@@ -115,26 +107,18 @@ pub fn show(ui: &mut Ui, mut page: Page<'_>) -> Answer {
         answer.changed |= right.changed;
         answer.open = right.open;
     });
+    answer.changed |= preview::show_modal(ui, &mut page);
     answer
 }
 
 fn slot_title_bar(ui: &mut Ui, title: &str, note: Option<&str>, search: &mut String, hint: &str) {
-    const SEARCH_DESIRED: f32 = 220.0;
     const SEARCH_MIN_INLINE: f32 = 160.0;
     let avail = ui.available_width().max(0.0);
     let title_w = ui.painter().layout_no_wrap(title.to_string(), theme::heavy(22.0), theme::text()).size().x;
     let note_w = if note.is_some() { 28.0 } else { 0.0 };
     let rem = avail - title_w - note_w - 16.0;
     if rem >= SEARCH_MIN_INLINE {
-        ui.horizontal(|ui| {
-            ui.label(theme::title(title, 22.0));
-            if let Some(note) = note {
-                question_mark(ui, note);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(search).id(search_id()).hint_text(hint).desired_width(rem.min(SEARCH_DESIRED)));
-            });
-        });
+        title_bar(ui, title, note, Some((search, hint)), |ui| ui.set_max_width(rem));
     } else {
         ui.horizontal(|ui| {
             let max_title_w = (avail - note_w - 8.0).max(80.0);
@@ -155,17 +139,13 @@ fn slot_title_bar(ui: &mut Ui, title: &str, note: Option<&str>, search: &mut Str
         ui.add_space(4.0);
         let search_w = (avail - 14.0).clamp(180.0, 260.0);
         ui.add(egui::TextEdit::singleline(search).id(search_id()).hint_text(hint).desired_width(search_w));
+        ui.add_space(4.0);
     }
-    ui.add_space(4.0);
 }
 
 impl<'a> Page<'a> {
     fn hero_id(&self) -> Option<&'a str> {
         self.hero.map(|hero| hero.id.as_str())
-    }
-
-    fn fits(&self, key: &str, name: &str, wanted: &str) -> bool {
-        fits(name, wanted) || self.english.get(key).is_some_and(|english| fits(english, wanted))
     }
 
     fn open_a_row_that_exists(&mut self) {
@@ -249,9 +229,10 @@ impl<'a> Page<'a> {
                 let color_dot = picked
                     .filter(|_| slot.is_for_trails())
                     .and_then(|(pick, entry)| trail_color(entry, pick.style));
+                let loose = has_loose_persona_pieces(self.loadout, hero_id, slot);
                 let look = RowLook {
                     label: &slot.name,
-                    picked: picked.is_some(),
+                    picked: picked.is_some() || loose,
                     picture,
                     band: picked.and_then(|(_, entry)| rarity::color(self.rarities, entry.rarity)),
                     open: matches!(&*self.row, Row::Slot(id) if *id == slot.id),
@@ -266,12 +247,13 @@ impl<'a> Page<'a> {
                     picked.is_some_and(|(pick, _)| pick.effective_effect().is_some()),
                     || match picked {
                         Some((pick, entry)) => in_words(slot, pick, entry).0,
+                        None if loose => Cow::Borrowed(tr!(MixedPieces)),
                         None => Cow::Borrowed(tr!(Default)),
                     },
                     || picked.and_then(|(_, entry)| gaps_note(&entry.gaps)),
                 );
                 if answer.cleared {
-                    self.loadout.clear(hero_id, &slot.id);
+                    self.loadout.take_off(hero_id, &slot.id);
                     changed = true;
                 }
                 if answer.clicked {
@@ -330,7 +312,7 @@ impl<'a> Page<'a> {
             return Arc::clone(&cache.meta);
         }
         let present: RarityMask = all.iter().filter_map(rarity_of).collect();
-        let set_has_gaps = sets.map_or_else(Vec::new, |sets| compute_sets_has_gaps(sets, self.slots));
+        let set_has_gaps = sets.map_or_else(Vec::new, |sets| sets.iter().map(|set| set_has_gaps(set, self.slots)).collect());
         Arc::new(SlotMeta { key: self.meta_key(all.len()), present, set_has_gaps })
     }
 
@@ -346,7 +328,7 @@ impl<'a> Page<'a> {
         no_named: &str,
         no_rarity: &str,
     ) -> Option<Arc<ChoiceCache>> {
-        let asked_mask = RarityMask::from_set(self.asked);
+        let asked_mask: RarityMask = self.asked.iter().copied().collect();
         let cache = match existing {
             Some(cached) if cached.key.meta == meta.key && cached.key.search == *self.search && cached.key.asked == asked_mask => cached,
             _ => {
@@ -356,7 +338,7 @@ impl<'a> Page<'a> {
                 let mut shown = Vec::new();
                 for (index, item) in all.iter().enumerate() {
                     let (key, name) = key_name(item);
-                    if self.fits(key, name, &wanted) {
+                    if fits_either(self.english, key, name, &wanted) {
                         any_named = true;
                         if rarity::wanted_mask(&asked_mask, rarity_of(item)) {
                             shown.push(index);
@@ -416,6 +398,7 @@ impl<'a> Page<'a> {
         }
 
         let hero_fx_pool = hero_effects_pool(self.slots);
+        let mut to_the_trails = false;
         if !hero_fx_pool.is_empty() {
             let active_fx = self.loadout.hero_effect_with_style(&hero.id);
             let card_action = special_effect_card(
@@ -436,23 +419,14 @@ impl<'a> Page<'a> {
                 }
                 answer.changed = true;
             }
-            if card_action.open_global_trail {
-                answer.open = Some(super::Open {
-                    hero: None,
-                    row: Row::Slot(trails::SLOT.to_string()),
-                    search: String::new(),
-                });
-            }
+            to_the_trails = card_action.open_global_trail;
         } else if let Some(trail) = &self.global_trail {
             let max_w = ui.available_width().max(0.0);
-            if global_trail_shortcut_pill(ui, trail, max_w).clicked() {
-                answer.open = Some(super::Open {
-                    hero: None,
-                    row: Row::Slot(trails::SLOT.to_string()),
-                    search: String::new(),
-                });
-            }
+            to_the_trails = global_trail_shortcut_pill(ui, trail, max_w).clicked();
             ui.add_space(6.0);
+        }
+        if to_the_trails {
+            answer.open = Some(super::Open { hero: None, row: Row::Slot(trails::SLOT.to_string()), search: String::new() });
         }
 
         let Some(cache) = self.cached_choices(ui, existing, meta, &hero.sets, |s| (&s.key, &s.name), |s| s.rarity, tr!(NoSetNamed), tr!(NoSetOfRarity)) else {
@@ -468,7 +442,7 @@ impl<'a> Page<'a> {
         };
         tiles::grid(ui, ("sets", &hero.id), cache.shown.len() + usize::from(default_first), look, |ui, index, look| {
             if default_first && index == 0 {
-                let tile = Tile { picture: hero.picture.as_deref(), name: tr!(DefaultLook), note: None, badge: None, band: None, picked: bare, faint: true, warning: None, detail: None, mark: None };
+                let tile = Tile { picture: hero.picture.as_deref(), name: tr!(DefaultLook), note: None, badge: None, band: None, picked: bare, faint: true, mark: None };
                 if tiles::tile(ui, self.pictures, look, &tile).clicked() && !bare {
                     reset_to_default_look(self.loadout, &hero.id);
                     answer.changed = true;
@@ -478,7 +452,7 @@ impl<'a> Page<'a> {
             let set_index = cache.shown[index - usize::from(default_first)];
             let set = &hero.sets[set_index];
             let worn = self.loadout.wears(&set.pieces);
-            let note = pieces_note(set.pieces.len());
+            let note = tr!(Pieces, count = set.pieces.len());
             let tile = Tile {
                 picture: set.picture.as_deref(),
                 name: &set.name,
@@ -487,8 +461,6 @@ impl<'a> Page<'a> {
                 band: rarity::color(self.rarities, set.rarity),
                 picked: worn,
                 faint: false,
-                warning: None,
-                detail: None,
                 mark: None,
             };
             let has_gaps = cache.meta.set_has_gaps.get(set_index).copied().unwrap_or(false);
@@ -498,9 +470,14 @@ impl<'a> Page<'a> {
                 facts: pieces_of(set, self.slots),
                 warning: has_gaps.then(|| set_gaps_note(set, self.slots)).flatten(),
             });
-            if response.clicked() && !worn {
+            let inspected = preview::tile_inspect_button(ui, &response, look);
+            if inspected || response.secondary_clicked() {
+                preview::open_set(ui.ctx(), hero, self.slots, self.loadout, set);
+            } else if response.clicked() && !worn {
                 self.loadout.put_set(&set.pieces, hero.sets.iter().map(|set| set.pieces.as_slice()));
                 for piece in &set.pieces {
+                    clear_other_personas(self.loadout, piece, self.slots);
+                    equip_persona_for(self.loadout, &hero.id, &piece.slot, self.slots);
                     if let Some(slot) = self.slots.iter().find(|slot| slot.id == piece.slot) {
                         make_way(self.loadout, slot);
                     }
@@ -553,7 +530,7 @@ impl<'a> Page<'a> {
 
         if let (Some(pick), Some(entry)) = (&current, current_entry) {
             if !entry.styles.is_empty() {
-                if is_color_styles(&entry.styles) {
+                let chosen = if is_color_styles(&entry.styles) {
                     let swatches: Vec<ColorSwatch<'_>> = entry
                         .styles
                         .iter()
@@ -566,16 +543,7 @@ impl<'a> Page<'a> {
                             })
                         })
                         .collect();
-                    if let Some(style_index) = prismatic_color_card(
-                        ui,
-                        ("slot_color", hero_id.unwrap_or("world"), slot.id.as_str(), entry.id.as_str()),
-                        &swatches,
-                        pick.style,
-                    ) && style_index != pick.style
-                    {
-                        self.loadout.set(pick.clone().styled(style_index));
-                        changed = true;
-                    }
+                    prismatic_color_card(ui, ("slot_color", hero_id.unwrap_or("world"), slot.id.as_str(), entry.id.as_str()), &swatches, pick.style)
                 } else {
                     let choices: Vec<StyleChoice<'_>> = entry
                         .styles
@@ -587,18 +555,18 @@ impl<'a> Page<'a> {
                         })
                         .collect();
                     let kind = if slot.is_for_an_event() { StyleKind::Event } else { StyleKind::Item };
-                    if let Some(style_index) = style_selector_card(
+                    style_selector_card(
                         ui,
                         self.pictures,
                         ("slot", hero_id.unwrap_or("world"), slot.id.as_str(), entry.id.as_str()),
                         kind,
                         &choices,
                         Some(pick.style),
-                    ) && style_index != pick.style
-                    {
-                        self.loadout.set(pick.clone().styled(style_index));
-                        changed = true;
-                    }
+                    )
+                };
+                if let Some(style) = chosen {
+                    self.loadout.set(pick.clone().styled(style));
+                    changed = true;
                 }
             }
             if !slot.effects.is_empty() {
@@ -629,13 +597,13 @@ impl<'a> Page<'a> {
             return changed;
         };
         let default_first = cache.default_first && !preview;
+        let at_default = current.is_none() && !has_loose_persona_pieces(self.loadout, hero_id, slot);
 
         tiles::grid(ui, ("items", hero_id, &slot.id), cache.shown.len() + usize::from(default_first), ITEM_LOOK, |ui, index, look| {
             if default_first && index == 0 {
-                let picked = current.is_none();
-                let tile = Tile { picture: slot.default.picture.as_deref(), name: tr!(Default), note: None, badge: None, band: None, picked, faint: true, warning: None, detail: None, mark: None };
-                if tiles::tile(ui, self.pictures, look, &tile).clicked() && current.is_some() {
-                    self.loadout.clear(hero_id, &slot.id);
+                let tile = Tile { picture: slot.default.picture.as_deref(), name: tr!(Default), note: None, badge: None, band: None, picked: at_default, faint: true, mark: None };
+                if tiles::tile(ui, self.pictures, look, &tile).clicked() && !at_default {
+                    self.loadout.take_off(hero_id, &slot.id);
                     changed = true;
                 }
                 return;
@@ -671,8 +639,6 @@ impl<'a> Page<'a> {
                 band: rarity::color(self.rarities, entry.rarity),
                 picked: picked.is_some(),
                 faint: false,
-                warning: None,
-                detail: None,
                 mark,
             };
             let response = tiles::tile_with(ui, self.pictures, look, &tile, !entry.gaps.is_empty(), || {
@@ -682,7 +648,7 @@ impl<'a> Page<'a> {
                             .in_style(pick.style)
                             .0
                             .map(str::to_string)
-                            .unwrap_or_else(|| crate::lang::words::trail_default_color().to_string()),
+                            .unwrap_or_else(|| tr!(TrailDefaultColor).to_string()),
                         None => tr!(ColorsCount, count = entry.styles.len().saturating_sub(1)),
                     };
                     Detail {
@@ -700,11 +666,16 @@ impl<'a> Page<'a> {
                     }
                 }
             });
-            if !preview && response.clicked() && picked.is_none() {
+            let inspected = preview::tile_inspect_button(ui, &response, look);
+            if inspected || response.secondary_clicked() || (preview && response.clicked()) {
+                preview::open_item(ui.ctx(), self.hero, slot, self.loadout, entry);
+            } else if !preview && response.clicked() && picked.is_none() {
+                let pick = pick_of(hero_id, slot, entry, current.as_ref());
+                clear_other_personas(self.loadout, &pick, self.slots);
                 if let Some(hero) = hero_id {
                     equip_persona_for(self.loadout, hero, &slot.id, self.slots);
                 }
-                self.loadout.set(pick_of(hero_id, slot, entry, current.as_ref()));
+                self.loadout.set(pick);
                 make_way(self.loadout, slot);
                 changed = true;
             }
@@ -790,16 +761,34 @@ pub(crate) fn make_way(loadout: &mut Loadout, slot: &Slot) {
     }
 }
 
+pub(crate) fn clear_other_personas(loadout: &mut Loadout, pick: &Pick, slots: &[Slot]) {
+    let Some(hero) = pick.hero.as_deref() else { return };
+    let number_of = |pick: &Pick| match pick.slot.eq_ignore_ascii_case(dme_core::apply::PERSONA_SELECTOR) {
+        true => slots.iter().find(|slot| slot.id.eq_ignore_ascii_case(&pick.slot))?.entry(&pick.item)?.persona,
+        false => dme_core::items::persona_number_of(&pick.slot),
+    };
+    let Some(number) = number_of(pick) else { return };
+    let others: Vec<String> = loadout.of(Some(hero)).filter(|other| number_of(other).is_some_and(|other| other != number)).map(|other| other.slot.clone()).collect();
+    for slot in others {
+        loadout.clear(Some(hero), &slot);
+    }
+}
+
 pub(crate) fn equip_persona_for(loadout: &mut Loadout, hero: &str, slot_id: &str, slots: &[Slot]) {
     let Some(number) = dme_core::items::persona_number_of(slot_id) else { return };
     if loadout.get(Some(hero), dme_core::apply::PERSONA_SELECTOR).is_some() {
         return;
     }
     let Some(persona_slot) = slots.iter().find(|s| s.id.eq_ignore_ascii_case(dme_core::apply::PERSONA_SELECTOR)) else { return };
-    let index = number.saturating_sub(1) as usize;
-    if let Some(persona) = persona_slot.items.get(index).or_else(|| persona_slot.items.first()) {
+    if let Some(persona) = persona_slot.items.iter().find(|persona| persona.persona == Some(number)) {
         loadout.set(Pick::hero(hero, &persona_slot.id, &persona.id));
     }
+}
+
+fn has_loose_persona_pieces(loadout: &Loadout, hero: Option<&str>, slot: &Slot) -> bool {
+    slot.id.eq_ignore_ascii_case(dme_core::apply::PERSONA_SELECTOR)
+        && loadout.get(hero, &slot.id).is_none()
+        && loadout.of(hero).any(|pick| !dme_core::items::persona_of(&pick.slot).is_empty())
 }
 
 fn shared_note(slot: &Slot) -> String {
@@ -849,32 +838,9 @@ struct SetStylePlan<'a> {
     active: Option<u32>,
 }
 
-fn has_distinct_style_pictures(choices: &[StyleChoice<'_>]) -> bool {
-    let mut first: Option<&str> = None;
-    for choice in choices {
-        if let Some(pic) = choice.picture {
-            match first {
-                None => first = Some(pic),
-                Some(prev) if prev != pic => return true,
-                Some(_) => {}
-            }
-        }
-    }
-    false
-}
-
-fn entry_has_distinct_style_pictures(entry: &Entry) -> bool {
-    let mut first: Option<&str> = None;
-    for style in &entry.styles {
-        if let Some(pic) = style.picture.as_deref().or(entry.picture.as_deref()) {
-            match first {
-                None => first = Some(pic),
-                Some(prev) if prev != pic => return true,
-                Some(_) => {}
-            }
-        }
-    }
-    false
+fn has_distinct_pictures<'a>(pictures: impl IntoIterator<Item = Option<&'a str>>) -> bool {
+    let mut pictures = pictures.into_iter().flatten();
+    pictures.next().is_some_and(|first| pictures.any(|picture| picture != first))
 }
 
 fn set_style_plan<'a>(set: &'a Set, slots: &'a [Slot], loadout: &Loadout, hero_id: Option<&str>) -> Option<SetStylePlan<'a>> {
@@ -891,7 +857,9 @@ fn set_style_plan<'a>(set: &'a Set, slots: &'a [Slot], loadout: &Loadout, hero_i
         return None;
     }
 
-    let pic_source = styled_pieces.iter().map(|(_, entry)| *entry).find(|entry| entry_has_distinct_style_pictures(entry));
+    let pic_source = styled_pieces.iter().map(|(_, entry)| *entry).find(|entry| {
+        has_distinct_pictures(entry.styles.iter().map(|style| style.picture.as_deref().or(entry.picture.as_deref())))
+    });
 
     let mut indices: Vec<u32> = Vec::new();
     for (_, entry) in &styled_pieces {
@@ -903,20 +871,16 @@ fn set_style_plan<'a>(set: &'a Set, slots: &'a [Slot], loadout: &Loadout, hero_i
     }
     let choices: Vec<StyleChoice<'a>> = indices
         .into_iter()
-        .map(|index| {
-            let first_with_index = styled_pieces.iter().find_map(|(_, entry)| {
+        .filter_map(|index| {
+            let (first, style) = styled_pieces.iter().find_map(|(_, entry)| {
                 entry.styles.iter().find(|style| style.index == index).map(|style| (entry, style))
-            });
-            let name = match first_with_index {
-                Some((_, style)) => Cow::Borrowed(style.name.as_str()),
-                None => Cow::Owned(tr!(StyleNumber, number = index + 1)),
-            };
+            })?;
             let picture = pic_source
                 .and_then(|entry| {
                     entry.styles.iter().find(|style| style.index == index).and_then(|style| style.picture.as_deref().or(entry.picture.as_deref()))
                 })
-                .or_else(|| first_with_index.and_then(|(entry, style)| style.picture.as_deref().or(entry.picture.as_deref())));
-            StyleChoice { index, name, picture }
+                .or_else(|| style.picture.as_deref().or(first.picture.as_deref()));
+            Some(StyleChoice { index, name: Cow::Borrowed(style.name.as_str()), picture })
         })
         .collect();
 
@@ -1057,6 +1021,48 @@ fn step_button(ui: &mut Ui, rect: Rect, id: egui::Id, dir: f32, hint: &str) -> b
     response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked()
 }
 
+fn choice_head(ui: &mut Ui, id: egui::Id, label: &str, name: &str, dot: Option<[u8; 3]>, buttons: bool) -> Option<isize> {
+    let inner_w = ui.available_width().max(0.0);
+    let (least_for_buttons, least_for_name, before_name) = if dot.is_some() { (110.0, 20.0, 13.0 + 10.0) } else { (80.0, 24.0, 8.0) };
+    let buttons = buttons && inner_w >= least_for_buttons;
+    let high = if buttons || dot.is_none() { 24.0 } else { 20.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(inner_w, high), Sense::hover());
+    let mut stepped = None;
+    if buttons {
+        let next = Rect::from_min_size(pos2(rect.right() - 24.0, rect.top()), vec2(24.0, 24.0));
+        let prev = Rect::from_min_size(pos2(next.left() - 28.0, rect.top()), vec2(24.0, 24.0));
+        if step_button(ui, prev, id.with("prev"), -1.0, tr!(PrevStyle)) {
+            stepped = Some(-1);
+        }
+        if step_button(ui, next, id.with("next"), 1.0, tr!(NextStyle)) {
+            stepped = Some(1);
+        }
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        let middle = rect.center().y;
+        let left_max = (inner_w - if buttons { 24.0 * 2.0 + 4.0 + 8.0 } else { 0.0 }).max(0.0);
+        let label = widgets::ellipsized_galley(&painter, label, theme::heavy(theme::SMALL), theme::text(), left_max, 1);
+        let label_right = rect.left() + label.size().x;
+        painter.galley(pos2(rect.left(), middle - label.size().y / 2.0), label, theme::text());
+        let name_left = label_right + before_name;
+        let name_room = (rect.left() + left_max - name_left).max(0.0);
+        if name_room >= least_for_name {
+            if let Some(rgb) = dot {
+                paint_color_dot(&painter, pos2(label_right + 13.0, middle), 4.5, rgb);
+            }
+            let galley = widgets::ellipsized_galley(&painter, name, theme::heavy(theme::SMALL), theme::accent_text(), name_room, 1);
+            let (elided, size) = (galley.elided, galley.size());
+            painter.galley(pos2(name_left, middle - size.y / 2.0), galley, theme::accent_text());
+            if elided {
+                let name_rect = Rect::from_min_size(pos2(name_left, rect.top()), vec2(size.x, rect.height()));
+                ui.interact(name_rect, id.with("active_name"), Sense::hover()).on_hover_text(name);
+            }
+        }
+    }
+    stepped
+}
+
 fn style_selector_card(
     ui: &mut Ui,
     pictures: &mut Pictures,
@@ -1065,11 +1071,7 @@ fn style_selector_card(
     choices: &[StyleChoice<'_>],
     active: Option<u32>,
 ) -> Option<u32> {
-    if choices.is_empty() {
-        return None;
-    }
     let mut selected: Option<u32> = None;
-    let mut stepped = false;
     let base_id = ui.make_persistent_id(("style_card", &salt));
     let active_pos = active.and_then(|idx| choices.iter().position(|choice| choice.index == idx));
     let total = choices.len();
@@ -1095,43 +1097,14 @@ fn style_selector_card(
             let inner_w = ui.available_width().max(0.0);
             ui.set_width(inner_w);
 
-            let show_steppers = choices.len() > 1 && inner_w >= 80.0;
-            let right_reserve = if show_steppers { 24.0 * 2.0 + 4.0 + 8.0 } else { 0.0 };
-            let (header_rect, _) = ui.allocate_exact_size(vec2(inner_w, 24.0), Sense::hover());
-            if show_steppers {
-                let next_rect = Rect::from_min_size(pos2(header_rect.right() - 24.0, header_rect.top()), vec2(24.0, 24.0));
-                let prev_rect = Rect::from_min_size(pos2(next_rect.left() - 28.0, header_rect.top()), vec2(24.0, 24.0));
-                if step_button(ui, prev_rect, base_id.with("prev"), -1.0, tr!(PrevStyle)) {
-                    selected = step_style_index(choices, active, -1);
-                    stepped = true;
-                }
-                if step_button(ui, next_rect, base_id.with("next"), 1.0, tr!(NextStyle)) {
-                    selected = step_style_index(choices, active, 1);
-                    stepped = true;
-                }
-            }
-            if ui.is_rect_visible(header_rect) {
-                let painter = ui.painter_at(header_rect);
-                let left_max = (inner_w - right_reserve).max(0.0);
-                let prefix_galley = widgets::ellipsized_galley(&painter, &prefix, theme::heavy(theme::SMALL), theme::text(), left_max, 1);
-                let prefix_w = prefix_galley.size().x;
-                painter.galley(pos2(header_rect.left(), header_rect.center().y - prefix_galley.size().y / 2.0), prefix_galley, theme::text());
-                let name_left = header_rect.left() + prefix_w + 8.0;
-                let name_room = (header_rect.left() + left_max - name_left).max(0.0);
-                if name_room >= 24.0 {
-                    let name_galley = widgets::ellipsized_galley(&painter, active_name, theme::heavy(theme::SMALL), theme::accent_text(), name_room, 1);
-                    let elided = name_galley.elided;
-                    let name_rect = Rect::from_min_size(pos2(name_left, header_rect.top()), vec2(name_galley.size().x, header_rect.height()));
-                    painter.galley(pos2(name_left, header_rect.center().y - name_galley.size().y / 2.0), name_galley, theme::accent_text());
-                    if elided {
-                        ui.interact(name_rect, base_id.with("active_name"), Sense::hover()).on_hover_text(active_name);
-                    }
-                }
+            let stepped = choice_head(ui, base_id, &prefix, active_name, None, choices.len() > 1);
+            if let Some(delta) = stepped {
+                selected = step_style_index(choices, active, delta);
             }
 
             ui.add_space(6.0);
 
-            let visual = has_distinct_style_pictures(choices);
+            let visual = has_distinct_pictures(choices.iter().map(|choice| choice.picture));
             egui::ScrollArea::horizontal()
                 .id_salt(("style_strip", &salt))
                 .auto_shrink([false, true])
@@ -1148,7 +1121,7 @@ fn style_selector_card(
                             if response.clicked() && !chosen {
                                 selected = Some(choice.index);
                             }
-                            if stepped && selected == Some(choice.index) {
+                            if stepped.is_some() && selected == Some(choice.index) {
                                 response.scroll_to_me(Some(Align::Center));
                             }
                         }
@@ -1157,6 +1130,16 @@ fn style_selector_card(
         });
     ui.add_space(6.0);
     selected
+}
+
+fn choice_colors(chosen: bool, hovered: bool) -> (Color32, Stroke) {
+    if chosen {
+        (theme::card_picked(), Stroke::new(2.0, theme::accent()))
+    } else if hovered {
+        (theme::card_hover(), Stroke::new(1.0, theme::text_dim()))
+    } else {
+        (theme::panel(), Stroke::new(1.0, theme::line()))
+    }
 }
 
 fn style_visual_card(ui: &mut Ui, pictures: &mut Pictures, pos: usize, total: usize, choice: &StyleChoice<'_>, chosen: bool) -> egui::Response {
@@ -1170,13 +1153,7 @@ fn style_visual_card(ui: &mut Ui, pictures: &mut Pictures, pos: usize, total: us
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
         let round = CornerRadius::same(8);
-        let (fill, stroke) = if chosen {
-            (theme::card_picked(), Stroke::new(2.0, theme::accent()))
-        } else if response.hovered() {
-            (theme::card_hover(), Stroke::new(1.0, theme::text_dim()))
-        } else {
-            (theme::panel(), Stroke::new(1.0, theme::line()))
-        };
+        let (fill, stroke) = choice_colors(chosen, response.hovered());
         painter.rect_filled(rect, round, fill);
 
         let thumb = Rect::from_min_size(pos2(rect.left() + 6.0, rect.center().y - THUMB.y / 2.0), THUMB);
@@ -1227,13 +1204,7 @@ fn style_compact_pill(ui: &mut Ui, pos: usize, choice: &StyleChoice<'_>, chosen:
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
         let round = CornerRadius::same(8);
-        let (fill, stroke) = if chosen {
-            (theme::card_picked(), Stroke::new(2.0, theme::accent()))
-        } else if response.hovered() {
-            (theme::card_hover(), Stroke::new(1.0, theme::text_dim()))
-        } else {
-            (theme::panel(), Stroke::new(1.0, theme::line()))
-        };
+        let (fill, stroke) = choice_colors(chosen, response.hovered());
         painter.rect_filled(rect, round, fill);
 
         let badge_rect = Rect::from_min_size(pos2(rect.left() + 6.0, rect.center().y - 9.0), vec2(num_w, 18.0));
@@ -1371,47 +1342,11 @@ fn prismatic_swatch_strip(ui: &mut Ui, swatches: &[ColorSwatch<'_>], active: u32
     }
     let mut selected: Option<u32> = None;
     let active_swatch = swatches.iter().find(|s| s.index == active).unwrap_or(&swatches[0]);
-    let inner_w = ui.available_width().max(0.0);
-
-    let show_steppers = steppers.is_some() && swatches.len() > 1 && inner_w >= 110.0;
-    let right_reserve = if show_steppers { 24.0 * 2.0 + 4.0 + 8.0 } else { 0.0 };
-    let header_h = if show_steppers { 24.0 } else { 20.0 };
-    let (header_rect, _) = ui.allocate_exact_size(vec2(inner_w, header_h), Sense::hover());
-    if let Some(base_id) = steppers.filter(|_| show_steppers) {
-        let next_rect = Rect::from_min_size(pos2(header_rect.right() - 24.0, header_rect.top()), vec2(24.0, 24.0));
-        let prev_rect = Rect::from_min_size(pos2(next_rect.left() - 28.0, header_rect.top()), vec2(24.0, 24.0));
-        let step = |delta: isize| {
-            let pos = swatches.iter().position(|s| s.index == active).unwrap_or(0);
-            let next = (pos as isize + delta).rem_euclid(swatches.len() as isize) as usize;
-            swatches[next].index
-        };
-        if step_button(ui, prev_rect, base_id.with("prev_color"), -1.0, tr!(PrevStyle)) {
-            selected = Some(step(-1));
-        }
-        if step_button(ui, next_rect, base_id.with("next_color"), 1.0, tr!(NextStyle)) {
-            selected = Some(step(1));
-        }
-    }
-    if ui.is_rect_visible(header_rect) {
-        let painter = ui.painter_at(header_rect);
-        let left_max = (inner_w - right_reserve).max(0.0);
-        let label_galley = widgets::ellipsized_galley(&painter, tr!(PrismaticColor), theme::heavy(theme::SMALL), theme::text(), left_max, 1);
-        let label_w = label_galley.size().x;
-        painter.galley(pos2(header_rect.left(), header_rect.center().y - label_galley.size().y / 2.0), label_galley, theme::text());
-        let dot_x = header_rect.left() + label_w + 13.0;
-        let name_left = dot_x + 10.0;
-        let name_room = (header_rect.left() + left_max - name_left).max(0.0);
-        if name_room >= 20.0 {
-            paint_color_dot(&painter, pos2(dot_x, header_rect.center().y), 4.5, active_swatch.rgb);
-            let name_galley = widgets::ellipsized_galley(&painter, active_swatch.name.as_ref(), theme::heavy(theme::SMALL), theme::accent_text(), name_room, 1);
-            let elided = name_galley.elided;
-            let name_rect = Rect::from_min_size(pos2(name_left, header_rect.top()), vec2(name_galley.size().x, header_rect.height()));
-            painter.galley(pos2(name_left, header_rect.center().y - name_galley.size().y / 2.0), name_galley, theme::accent_text());
-            if elided {
-                ui.interact(name_rect, ui.make_persistent_id(("prismatic_name", active_swatch.index)), Sense::hover())
-                    .on_hover_text(active_swatch.name.as_ref());
-            }
-        }
+    let id = steppers.unwrap_or_else(|| ui.make_persistent_id("prismatic_head"));
+    let buttons = steppers.is_some() && swatches.len() > 1;
+    if let Some(delta) = choice_head(ui, id, tr!(PrismaticColor), active_swatch.name.as_ref(), Some(active_swatch.rgb), buttons) {
+        let pos = swatches.iter().position(|s| s.index == active).unwrap_or(0);
+        selected = Some(swatches[(pos as isize + delta).rem_euclid(swatches.len() as isize) as usize].index);
     }
 
     ui.add_space(5.0);
@@ -1438,9 +1373,6 @@ fn prismatic_swatch_strip(ui: &mut Ui, swatches: &[ColorSwatch<'_>], active: u32
 }
 
 fn prismatic_color_card(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, swatches: &[ColorSwatch<'_>], active: u32) -> Option<u32> {
-    if swatches.is_empty() {
-        return None;
-    }
     let base_id = ui.make_persistent_id(("prismatic_card", &salt));
     let mut selected = None;
     egui::Frame::new()
@@ -1461,7 +1393,7 @@ fn hero_effect_swatches(effect: &Effect) -> Vec<ColorSwatch<'static>> {
     let mut swatches = Vec::with_capacity(1 + trails::PRISMATIC_COLORS.len());
     swatches.push(ColorSwatch {
         index: 0,
-        name: Cow::Borrowed(crate::lang::words::trail_default_color()),
+        name: Cow::Borrowed(tr!(TrailDefaultColor)),
         rgb: effect.default_color.unwrap_or([255, 120, 50]),
         is_default: true,
     });
@@ -1554,13 +1486,7 @@ fn effect_choice_card(ui: &mut Ui, effect: &Effect, selected: bool, show_tag: bo
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
         let round = CornerRadius::same(8);
-        let (fill, stroke) = if selected {
-            (theme::card_picked(), Stroke::new(2.0, theme::accent()))
-        } else if response.hovered() {
-            (theme::card_hover(), Stroke::new(1.0, theme::text_dim()))
-        } else {
-            (theme::panel(), Stroke::new(1.0, theme::line()))
-        };
+        let (fill, stroke) = choice_colors(selected, response.hovered());
         painter.rect_filled(rect, round, fill);
 
         let dot_center = pos2(rect.left() + 12.0, rect.center().y);
@@ -1649,9 +1575,6 @@ fn special_effect_card(
     whole_set_hint: Option<&str>,
     global_trail: Option<&GlobalTrail<'_>>,
 ) -> EffectCardAction {
-    if pool.is_empty() {
-        return EffectCardAction::default();
-    }
     let pane_avail_h = ui.available_height().max(0.0);
     let state_id = effect_picker_state_id();
     let mut state = ui.data(|data| data.get_temp::<EffectPickerState>(state_id)).unwrap_or_default();
@@ -1665,8 +1588,7 @@ fn special_effect_card(
         };
     }
 
-    let no_modal_above = ui.ctx().top_layer_id().is_none_or(|top| top.order <= ui.layer_id().order) && !egui::Popup::is_any_open(ui.ctx());
-    if state.open && no_modal_above && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if state.open && widgets::has_keys(ui) && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         if !state.search.is_empty() {
             state.search.clear();
         } else {
@@ -1851,8 +1773,7 @@ fn special_effect_card(
 
             if let Some(effect) = active_effect.filter(|_| compact_color) {
                 ui.horizontal(|ui| {
-                    let label = trails::PRISMATIC_COLORS.iter().find(|c| c.index == active_style)
-                        .map_or_else(crate::lang::words::trail_default_color, crate::lang::words::prismatic_color);
+                    let label = trails::prismatic_color(active_style).map_or_else(|| tr!(TrailDefaultColor), crate::lang::words::prismatic_color);
                     let trigger = ui.button(RichText::new(label).small()).on_hover_text(tr!(PrismaticColor));
                     egui::Popup::from_toggle_button_response(&trigger).show(|ui| {
                         ui.set_width(340.0);
@@ -2028,7 +1949,6 @@ pub(super) fn gaps_note(gaps: &[Gap]) -> Option<String> {
         .iter()
         .map(|gap| match gap {
             Gap::Files => tr!(GapFiles),
-            Gap::ArcanaLevel => tr!(GapArcana),
             Gap::Checkered => tr!(GapCheckered),
         })
         .collect();
@@ -2059,10 +1979,6 @@ pub(super) fn set_gaps_note(set: &Set, slots: &[Slot]) -> Option<String> {
 
 fn worn_set<'a>(hero: &'a Hero, loadout: &Loadout) -> Option<&'a Set> {
     hero.sets.iter().filter(|set| loadout.wears(&set.pieces)).max_by_key(|set| set.pieces.len())
-}
-
-fn pieces_note(pieces: usize) -> String {
-    tr!(Pieces, count = pieces)
 }
 
 fn group_name(group: Group, on_a_hero: bool) -> &'static str {
@@ -2245,6 +2161,7 @@ pub(super) fn clear_cross(ui: &mut Ui, rect: Rect, id: egui::Id, arm: f32, strok
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::page_frame;
     use super::*;
 
     const AXE: &str = "npc_dota_hero_axe";
@@ -2259,7 +2176,11 @@ mod tests {
     }
 
     fn entry(id: &str) -> Entry {
-        Entry { id: id.to_string(), name: id.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() }
+        Entry { id: id.to_string(), name: id.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, persona: None, gaps: Vec::new() }
+    }
+
+    fn slot(id: &str, items: Vec<Entry>) -> Slot {
+        Slot { id: id.to_string(), name: id.to_string(), default: entry("0"), items, effects: Default::default(), shared_with: Vec::new() }
     }
 
     #[test]
@@ -2279,16 +2200,7 @@ mod tests {
         chosen.set_effects_for(EffectsFor::Every);
         assert_eq!(reaching_nobody(&chosen), None);
 
-        let trail_slot = Slot {
-            id: dme_core::trails::SLOT.to_string(),
-            name: "Walk trail".to_string(),
-            default: entry(""),
-            items: vec![entry("ethereal_flame")],
-            effects: Default::default(),
-            shared_with: Vec::new(),
-        };
-        assert!(trail_slot.is_for_trails());
-        assert_eq!(note_of(&trail_slot), Some(tr!(TrailNote)));
+        assert_eq!(note_of(&slot(trails::SLOT, vec![entry("ethereal_flame")])), Some(tr!(TrailNote)));
     }
 
     #[test]
@@ -2312,14 +2224,7 @@ mod tests {
         let ef = Entry { name: "Ethereal Flame".to_string(), styles: color_styles([255, 120, 50]), ..entry("ethereal_flame") };
         let tobd = Entry { name: "Trail of Burning Doom".to_string(), styles: color_styles([208, 61, 51]), ..entry("burning_doom") };
         let hellfire = Entry { name: "Hellfire Footprints".to_string(), ..entry("hellfire") };
-        let trail_slot = Slot {
-            id: trails::SLOT.to_string(),
-            name: "Walk trail".to_string(),
-            default: entry(""),
-            items: vec![ef, tobd, hellfire],
-            effects: Default::default(),
-            shared_with: Vec::new(),
-        };
+        let trail_slot = slot(trails::SLOT, vec![ef, tobd, hellfire]);
         let before_midas = Pick::world(trails::SLOT, "ethereal_flame").styled(3);
         assert_eq!(pick_of(None, &trail_slot, &trail_slot.items[1], Some(&before_midas)), Pick::world(trails::SLOT, "burning_doom").styled(3));
         assert_eq!(pick_of(None, &trail_slot, &trail_slot.items[2], Some(&before_midas)), Pick::world(trails::SLOT, "hellfire"));
@@ -2329,16 +2234,8 @@ mod tests {
 
     #[test]
     fn an_effect_stays_with_the_slot_where_it_can() {
-        use dme_core::catalog::Effect;
         let effect = |id: u32| Effect { id, name: id.to_string(), for_couriers: true, colorable: true, default_color: Some([255, 120, 50]) };
-        let courier = Slot {
-            id: "courier".to_string(),
-            name: "Courier".to_string(),
-            default: entry("0"),
-            items: vec![entry("1"), entry("2")],
-            effects: vec![effect(15), effect(21)].into(),
-            shared_with: Vec::new(),
-        };
+        let courier = Slot { effects: vec![effect(15), effect(21)].into(), ..slot("courier", vec![entry("1"), entry("2")]) };
         let (plain, other) = (&courier.items[0], &courier.items[1]);
 
         assert_eq!(pick_of(None, &courier, plain, None), Pick::world("courier", "1"));
@@ -2353,23 +2250,22 @@ mod tests {
     fn what_may_not_show_is_said_in_plain_words() {
         assert_eq!(gaps_note(&[]), None);
         assert!(gaps_note(&[Gap::Files]).unwrap().starts_with("Dota no longer has some of the files"));
-        let both = gaps_note(&[Gap::Files, Gap::ArcanaLevel]).unwrap();
-        assert!(both.contains("missing for everybody. Some of its effects go by the arcana's level"));
+        let both = gaps_note(&[Gap::Files, Gap::Checkered]).unwrap();
+        assert!(both.contains("missing for everybody. Buggy: its fog of war"));
         assert!(gaps_note(&[Gap::Checkered]).unwrap().starts_with("Buggy: its fog of war"));
     }
 
     #[test]
     fn a_set_says_which_of_its_pieces_may_not_show() {
-        let slot = |id: &str, items: Vec<Entry>| Slot { id: id.to_string(), name: id.to_string(), default: entry("0"), items, effects: Default::default(), shared_with: Vec::new() };
         let old = |id: &str, name: &str, gap: Gap| Entry { name: name.to_string(), gaps: vec![gap], ..entry(id) };
-        let slots = [slot("weapon", vec![old("1", "Old Axe", Gap::Files)]), slot("head", vec![entry("2")]), slot("belt", vec![old("3", "Old Belt", Gap::Files)]), slot("arms", vec![old("4", "Arms", Gap::ArcanaLevel)])];
+        let slots = [slot("weapon", vec![old("1", "Old Axe", Gap::Files)]), slot("head", vec![entry("2")]), slot("belt", vec![old("3", "Old Belt", Gap::Files)]), slot("arms", vec![old("4", "Arms", Gap::Checkered)])];
 
         assert_eq!(set_gaps_note(&set("whole", &[("head", "2")]), &slots), None);
         let note = set_gaps_note(&set("old", &[("weapon", "1"), ("head", "2"), ("belt", "3"), ("arms", "4")]), &slots).unwrap();
         let lines: Vec<&str> = note.lines().collect();
         assert_eq!(lines.len(), 2, "said once for the pieces it is the same for, and not of the piece that is whole: {note}");
         assert!(lines[0].starts_with("Old Axe, Old Belt: Dota no longer has some of the files"), "{note}");
-        assert!(lines[1].starts_with("Arms: Some of its effects go by the arcana's level"), "{note}");
+        assert!(lines[1].starts_with("Arms: Buggy: its fog of war"), "{note}");
     }
 
     #[test]
@@ -2395,14 +2291,8 @@ mod tests {
         use dme_core::catalog::Sharer;
         const SVEN: &str = "npc_dota_hero_sven";
         let sharer = |id: &str, name: &str| Sharer { id: id.to_string(), name: name.to_string() };
-        let pet = Slot {
-            id: "summon".to_string(),
-            name: "Pet".to_string(),
-            default: entry("8366"),
-            items: vec![entry("1")],
-            effects: Default::default(),
-            shared_with: vec![sharer(SVEN, "Sven"), sharer("npc_dota_hero_riki", "Riki")],
-        };
+        let shared_with = vec![sharer(SVEN, "Sven"), sharer("npc_dota_hero_riki", "Riki")];
+        let pet = Slot { default: entry("8366"), shared_with, ..slot("summon", vec![entry("1")]) };
         let mut loadout = Loadout::default();
         loadout.set(Pick::hero(SVEN, "summon", "7"));
         loadout.set(Pick::hero(SVEN, "weapon", "8"));
@@ -2414,8 +2304,7 @@ mod tests {
 
     #[test]
     fn a_page_opens_on_a_row_it_has() {
-        let slot = |id: &str| Slot { id: id.to_string(), name: id.to_string(), default: entry("0"), items: Vec::new(), effects: Default::default(), shared_with: Vec::new() };
-        let slots = [slot("courier"), slot("ward")];
+        let slots = [slot("courier", Vec::new()), slot("ward", Vec::new())];
         let with_sets = hero(vec![set("a", &[("weapon", "1")])]);
         let without_sets = hero(Vec::new());
         let opens = |hero: Option<&Hero>, row: Row| {
@@ -2445,8 +2334,8 @@ mod tests {
 
     #[test]
     fn notes_count_in_plain_words() {
-        assert_eq!(pieces_note(1), "1 piece");
-        assert_eq!(pieces_note(5), "5 pieces");
+        assert_eq!(tr!(Pieces, count = 1), "1 piece");
+        assert_eq!(tr!(Pieces, count = 5), "5 pieces");
         assert_eq!(styles_note(0, false), None);
         assert_eq!(styles_note(1, true), None);
         assert_eq!(styles_note(3, false).as_deref(), Some("3 styles"));
@@ -2454,13 +2343,13 @@ mod tests {
     }
 
     #[test]
-    fn set_gap_flags_match_nested_scan_across_all_sets() {
-        let slot = |id: &str, items: Vec<Entry>| Slot { id: id.to_string(), name: id.to_string(), default: entry("0"), items, effects: Default::default(), shared_with: Vec::new() };
+    fn a_set_has_gaps_where_one_of_its_pieces_does() {
         let gapped = |id: &str| Entry { gaps: vec![Gap::Files], ..entry(id) };
         let slots = [slot("weapon", vec![gapped("1"), entry("2")]), slot("head", vec![entry("3")])];
         let sets = [set("clean", &[("weapon", "2"), ("head", "3")]), set("broken", &[("weapon", "1"), ("head", "3")])];
-        assert_eq!(compute_sets_has_gaps(&sets, &slots), [false, true]);
-        assert_eq!(compute_sets_has_gaps(&sets, &[slot("head", vec![entry("3")])]), [false, false]);
+        let flags = |slots: &[Slot]| sets.each_ref().map(|set| set_has_gaps(set, slots));
+        assert_eq!(flags(&slots), [false, true]);
+        assert_eq!(flags(&[slot("head", vec![entry("3")])]), [false, false]);
     }
 
     fn style_entry(index: u32, name: &str, picture: Option<&str>) -> dme_core::catalog::StyleEntry {
@@ -2484,22 +2373,318 @@ mod tests {
         out
     }
 
-    fn click_input(screen: Rect, at: Pos2, pressed: bool) -> egui::RawInput {
-        egui::RawInput {
-            screen_rect: Some(screen),
-            events: vec![
-                egui::Event::PointerMoved(at),
-                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
-            ],
-            ..Default::default()
-        }
+    fn click(at: Pos2) -> [Vec<egui::Event>; 2] {
+        [true, false].map(|pressed| vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }])
     }
 
     fn run_click(ctx: &egui::Context, screen: Rect, at: Pos2, mut draw: impl FnMut(&mut Ui)) {
-        for pressed in [true, false] {
-            let mut out = ctx.run_ui(click_input(screen, at, pressed), |ui| draw(ui));
-            out.textures_delta.clear();
+        for events in click(at) {
+            page_frame(ctx, screen, events, &mut draw);
         }
+    }
+
+    fn set_effect_browser(ctx: &egui::Context, row: &str, open: bool, search: &str) {
+        let state = EffectPickerState { owner: AXE.to_string(), row: row.to_string(), open, search: search.to_string(), category: EffectCategory::All };
+        ctx.data_mut(|data| data.insert_temp(effect_picker_state_id(), state));
+    }
+
+    fn click_where(find: impl Fn(&[egui::epaint::ClippedShape]) -> Option<Pos2>, mut draw: impl FnMut(&mut Ui, &mut Pictures)) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0));
+        let mut pictures = Pictures::new(&ctx);
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| draw(ui, &mut pictures));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let at = find(&frame(Vec::new())).expect("what is to be clicked is drawn");
+        for events in click(at) {
+            frame(events);
+        }
+    }
+
+    fn click_on_page(hero: &Hero, loadout: &mut Loadout, row: Row, find: impl Fn(&[egui::epaint::ClippedShape]) -> Option<Pos2>) {
+        let (mut row, mut search, mut asked, english) = (row, String::new(), BTreeSet::new(), Default::default());
+        click_where(find, |ui, pictures| {
+            let page = Page {
+                hero: Some(hero),
+                slots: &hero.slots,
+                loadout: &mut *loadout,
+                pictures,
+                row: &mut row,
+                search: &mut search,
+                rarities: &[],
+                asked: &mut asked,
+                english: &english,
+                global_trail: None,
+            };
+            show(ui, page);
+        });
+    }
+
+    fn click_tile(hero: &Hero, loadout: &mut Loadout, row: Row, name: &str) {
+        click_on_page(hero, loadout, row, |shapes| {
+            shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == name && text.pos.x > LIST_WIDTH => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            })
+        });
+    }
+
+    fn cross_of(label: &str, shapes: &[egui::epaint::ClippedShape]) -> Option<Pos2> {
+        let label = shapes.iter().find_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+            _ => None,
+        })?;
+        let crosses = shapes.iter().filter_map(|clipped| match &clipped.shape {
+            Shape::LineSegment { points: [from, to], .. } if ((to.x - from.x).abs() - (to.y - from.y).abs()).abs() < 0.1 => Some(from.lerp(*to, 0.5)),
+            _ => None,
+        });
+        crosses.filter(|at| at.x > label.x && (label.y..label.y + 40.0).contains(&at.y)).min_by(|a, b| a.x.total_cmp(&b.x))
+    }
+
+    fn axe_with_two_personas() -> Hero {
+        let persona = |id: &str, number: u32| Entry { persona: Some(number), ..entry(id) };
+        let slots = vec![
+            slot("weapon", vec![entry("own axe")]),
+            slot("ability_effects_1", vec![entry("own call")]),
+            slot("persona_selector", vec![persona("acolyte", 2), persona("zealot", 1)]),
+            slot("weapon_persona_1", vec![entry("zeal axe")]),
+            slot("head_persona_1", vec![entry("zeal hood")]),
+            slot("weapon_persona_2", vec![entry("meek axe")]),
+            slot("head_persona_2", vec![entry("meek hood")]),
+        ];
+        let sets = vec![
+            set("Zeal", &[("persona_selector", "zealot"), ("weapon_persona_1", "zeal axe"), ("head_persona_1", "zeal hood")]),
+            set("Meek", &[("persona_selector", "acolyte"), ("weapon_persona_2", "meek axe")]),
+            set("Meek alone", &[("persona_selector", "acolyte")]),
+        ];
+        Hero { slots, ..hero(sets) }
+    }
+
+    #[test]
+    fn a_hero_goes_from_one_persona_to_the_other_whole_by_a_piece_the_persona_or_a_set() {
+        let axe = axe_with_two_personas();
+        let row = |id: &str| Row::Slot(id.to_string());
+        let others = [Pick::hero(AXE, "ability_effects_1", "own call"), Pick::hero("npc_dota_hero_pudge", "head_persona_1", "toy hair"), Pick::world("courier", "9")];
+        let has = |loadout: &Loadout, picks: &[(&str, &str, u32)]| {
+            let of_axe = picks.iter().map(|&(slot, item, style)| Pick::hero(AXE, slot, item).styled(style));
+            let wanted: Vec<Pick> = others.iter().cloned().chain(of_axe).collect();
+            assert!(dme_core::loadout::same_picks(loadout.picks(), &wanted), "{:?}", loadout.picks());
+        };
+        let mut loadout = Loadout::from_picks(others.clone());
+        loadout.set(Pick::hero(AXE, "weapon", "own axe"));
+
+        click_tile(&axe, &mut loadout, row("weapon_persona_1"), "zeal axe");
+        has(&loadout, &[("persona_selector", "zealot", 0), ("weapon_persona_1", "zeal axe", 0)]);
+        loadout.set(Pick::hero(AXE, "persona_selector", "zealot").styled(1));
+        loadout.set(Pick::hero(AXE, "weapon_persona_1", "zeal axe").styled(2));
+        click_tile(&axe, &mut loadout, row("head_persona_1"), "zeal hood");
+        let first = [("persona_selector", "zealot", 1), ("weapon_persona_1", "zeal axe", 2), ("head_persona_1", "zeal hood", 0)];
+        has(&loadout, &first);
+        let first = loadout.clone();
+
+        click_tile(&axe, &mut loadout, row("head_persona_2"), "meek hood");
+        has(&loadout, &[("persona_selector", "acolyte", 0), ("head_persona_2", "meek hood", 0)]);
+        let mut loadout = first.clone();
+        click_tile(&axe, &mut loadout, row("persona_selector"), "acolyte");
+        has(&loadout, &[("persona_selector", "acolyte", 0)]);
+        let mut loadout = first.clone();
+        loadout.clear(Some(AXE), "head_persona_1");
+        click_tile(&axe, &mut loadout, Row::Sets, "Meek");
+        has(&loadout, &[("persona_selector", "acolyte", 0), ("weapon_persona_2", "meek axe", 0)]);
+        let mut loadout = first.clone();
+        loadout.clear(Some(AXE), "head_persona_1");
+        click_tile(&axe, &mut loadout, Row::Sets, "Meek alone");
+        has(&loadout, &[("persona_selector", "acolyte", 0)]);
+
+        click_tile(&axe, &mut loadout, row("weapon"), "own axe");
+        has(&loadout, &[("weapon", "own axe", 0)]);
+    }
+
+    #[test]
+    fn a_piece_of_a_persona_that_is_not_listed_is_picked_and_brings_no_other() {
+        let mut axe = axe_with_two_personas();
+        axe.slots[2].items.remove(0);
+        let (piece, row) = (Pick::hero(AXE, "weapon_persona_2", "meek axe"), Row::Slot("weapon_persona_2".to_string()));
+        let mut loadout = Loadout::from_picks([Pick::hero(AXE, "persona_selector", "zealot"), Pick::hero(AXE, "head_persona_1", "zeal hood")]);
+        click_tile(&axe, &mut loadout, row, "meek axe");
+        assert_eq!(loadout.picks(), [piece], "the first persona cannot stay beside it");
+
+        let unknown = Pick::hero(AXE, "persona_selector", "gone");
+        let mut loadout = Loadout::from_picks([unknown.clone()]);
+        click_tile(&axe, &mut loadout, Row::Slot("weapon_persona_1".to_string()), "zeal axe");
+        assert_eq!(loadout.picks(), [unknown, Pick::hero(AXE, "weapon_persona_1", "zeal axe")]);
+    }
+
+    #[test]
+    fn default_for_a_persona_takes_its_pieces_off_in_the_list_on_its_page_and_in_all_picks() {
+        let axe = axe_with_two_personas();
+        let others = [
+            Pick::hero(AXE, "ability_effects_1", "own call"),
+            Pick::hero(AXE, HERO_EFFECT_SLOT, "826"),
+            Pick::hero("npc_dota_hero_pudge", "persona_selector", "toy"),
+            Pick::hero("npc_dota_hero_pudge", "head_persona_1", "toy hair"),
+            Pick::world("courier", "9"),
+        ];
+        let persona = [Pick::hero(AXE, "persona_selector", "zealot"), Pick::hero(AXE, "weapon_persona_1", "zeal axe"), Pick::hero(AXE, "head_persona_1", "zeal hood")];
+        let whole = Loadout::from_picks(others.iter().chain(&persona).cloned());
+        let row = |id: &str| Row::Slot(id.to_string());
+        let mut catalog = dme_core::catalog::Catalog { heroes: vec![axe_with_two_personas()], ..Default::default() };
+        catalog.rebuild_indexes();
+        let in_all_picks = |loadout: &mut Loadout, label: &str| {
+            let presets = crate::presets::Presets::default();
+            let mut bar = crate::views::picks::PresetBar::default();
+            click_where(|shapes| cross_of(label, shapes), |ui, pictures| {
+                crate::views::picks::show(ui, &catalog, loadout, pictures, &presets, &mut bar, None, false);
+            });
+        };
+
+        let mut loadout = whole.clone();
+        click_on_page(&axe, &mut loadout, row("weapon"), |shapes| cross_of("persona_selector", shapes));
+        assert_eq!(loadout.picks(), others, "the cross in the list");
+        let mut loadout = whole.clone();
+        click_tile(&axe, &mut loadout, row("persona_selector"), tr!(Default));
+        assert_eq!(loadout.picks(), others, "the first tile of its page");
+        let mut loadout = whole.clone();
+        in_all_picks(&mut loadout, "persona_selector");
+        assert_eq!(loadout.picks(), others, "the cross in all picks");
+
+        let without_the_hood = &whole.picks()[..7];
+        let mut loadout = whole.clone();
+        click_on_page(&axe, &mut loadout, row("weapon"), |shapes| cross_of("head_persona_1", shapes));
+        assert_eq!(loadout.picks(), without_the_hood);
+        let mut loadout = whole.clone();
+        click_tile(&axe, &mut loadout, row("head_persona_1"), tr!(Default));
+        assert_eq!(loadout.picks(), without_the_hood);
+        let mut loadout = whole.clone();
+        in_all_picks(&mut loadout, "head_persona_1");
+        assert_eq!(loadout.picks(), without_the_hood);
+    }
+
+    #[test]
+    fn pieces_of_a_persona_without_the_persona_are_not_called_default_and_default_takes_them_off() {
+        let axe = axe_with_two_personas();
+        let row = |id: &str| Row::Slot(id.to_string());
+        let others = [Pick::hero(AXE, "ability_effects_1", "own call"), Pick::hero("npc_dota_hero_pudge", "head_persona_1", "toy hair"), Pick::world("courier", "9")];
+        let with = |pieces: &[(&str, &str)]| Loadout::from_picks(others.iter().cloned().chain(pieces.iter().map(|(slot, item)| Pick::hero(AXE, slot, item))));
+        let text_at = |shapes: &[egui::epaint::ClippedShape], wanted: &str, on_the_page: bool| {
+            shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == wanted && (text.pos.x > LIST_WIDTH) == on_the_page => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            })
+        };
+        let default_is_marked = |shapes: &[egui::epaint::ClippedShape]| {
+            let at = text_at(shapes, tr!(Default), true).unwrap();
+            let picked = Stroke::new(2.0, theme::accent());
+            shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Rect(rect) if rect.stroke == picked && rect.rect.contains(at)))
+        };
+        let has_a_cross = |shapes: &[egui::epaint::ClippedShape], label: &str| cross_of(label, shapes).is_some_and(|at| at.x < LIST_WIDTH);
+
+        for pieces in [&[("weapon_persona_1", "zeal axe"), ("head_persona_1", "zeal hood")][..], &[("weapon_persona_1", "zeal axe"), ("weapon_persona_2", "meek axe")]] {
+            let before = with(pieces);
+            let mut loadout = before.clone();
+            click_on_page(&axe, &mut loadout, row("weapon"), |shapes| {
+                assert!(text_at(shapes, tr!(MixedPieces), false).is_some() && has_a_cross(shapes, "persona_selector"));
+                text_at(shapes, "persona_selector", false)
+            });
+            assert_eq!(loadout, before, "looking at it changes nothing");
+            click_on_page(&axe, &mut loadout, row("persona_selector"), |shapes| {
+                assert!(!default_is_marked(shapes));
+                text_at(shapes, tr!(Default), true)
+            });
+            assert_eq!(loadout.picks(), others, "the tile");
+            let mut loadout = before.clone();
+            click_on_page(&axe, &mut loadout, row("weapon"), |shapes| cross_of("persona_selector", shapes));
+            assert_eq!(loadout.picks(), others, "the cross in the list");
+        }
+
+        let loose = with(&[("weapon_persona_1", "zeal axe")]);
+        let mut away = loose.clone();
+        away.put_away();
+        for (before, slot) in [(with(&[]), "persona_selector"), (away, "persona_selector"), (loose.clone(), "weapon"), (loose, "head_persona_1")] {
+            let mut loadout = before.clone();
+            click_on_page(&axe, &mut loadout, row(slot), |shapes| {
+                assert!(default_is_marked(shapes) && !has_a_cross(shapes, slot), "{slot}");
+                text_at(shapes, tr!(Default), true)
+            });
+            assert_eq!(loadout, before, "{slot}");
+        }
+    }
+
+    #[test]
+    fn a_piece_picked_while_picks_are_put_away_starts_over_with_its_persona_alone() {
+        let axe = axe_with_two_personas();
+        let mut loadout = Loadout::from_picks([Pick::hero(AXE, "persona_selector", "zealot"), Pick::hero(AXE, "head_persona_1", "zeal hood"), Pick::world("courier", "9")]);
+        loadout.put_away();
+        click_tile(&axe, &mut loadout, Row::Slot("weapon_persona_2".to_string()), "meek axe");
+        assert_eq!(loadout.picks(), [Pick::hero(AXE, "persona_selector", "acolyte"), Pick::hero(AXE, "weapon_persona_2", "meek axe")]);
+        assert!(loadout.kept_away().is_empty());
+    }
+
+    #[test]
+    fn typing_and_escape_go_to_the_effect_browser_the_page_or_the_sheet_and_to_one_alone() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let effect = |id: u32, name: &str| Effect { id, name: name.to_string(), for_couriers: false, colorable: false, default_color: None };
+        let pool = [effect(826, "Frostbloom"), effect(15, "Ethereal Flame")];
+        set_effect_browser(&ctx, "sets", true, "frost");
+        let mut page_search = "sword".to_string();
+        let mut frame = |sheet: bool, event: Option<egui::Event>| {
+            let mut closes = false;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events: event.into_iter().collect(), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                if !sheet {
+                    crate::views::type_to_search(ui.ctx(), &mut page_search);
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut page_search).id(search_id()));
+                    special_effect_card(ui, AXE, "sets", &pool, None, true, true, None, None);
+                });
+                if sheet {
+                    closes = egui::Modal::new(egui::Id::unique("a sheet")).show(ui.ctx(), |ui| ui.label("sheet")).should_close();
+                }
+            });
+            out.textures_delta.clear();
+            let state = ctx.data(|data| data.get_temp::<EffectPickerState>(effect_picker_state_id())).unwrap();
+            (state.search, state.open, page_search.clone(), closes)
+        };
+        let is = |effects: &str, open: bool, page: &str| (effects.to_string(), open, page.to_string(), false);
+        let letter = |text: &str| Some(egui::Event::Text(text.to_string()));
+        let escape = || Some(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        let focus = |id| ctx.memory_mut(|memory| memory.request_focus(id));
+
+        frame(false, None);
+        focus(effect_search_id());
+        assert_eq!(frame(false, None), is("frost", true, "sword"));
+        assert_eq!(frame(false, escape()), is("", true, "sword"));
+        assert_eq!(frame(false, letter("f")), is("f", true, "sword"));
+        ctx.memory_mut(|memory| memory.surrender_focus(effect_search_id()));
+        frame(false, None);
+        assert_eq!(frame(false, letter("l")), is("fl", true, "sword"));
+
+        focus(search_id());
+        frame(false, None);
+        assert_eq!(frame(false, escape()), is("fl", true, ""));
+        assert_eq!(frame(false, letter("a")), is("fl", true, "a"));
+
+        frame(true, None);
+        assert_eq!(frame(true, escape()), ("fl".to_string(), true, "a".to_string(), true));
+        frame(false, None);
+
+        assert_eq!(frame(false, escape()), is("", true, "a"));
+        assert_eq!(frame(false, escape()), is("", false, "a"));
+        assert_eq!(frame(false, letter("b")).2.len(), 2, "with the browser closed, typing is for the page");
+        assert_eq!(frame(false, escape()), is("", false, ""));
+        assert_eq!(frame(false, letter("c")), is("", false, "c"));
+
+        set_effect_browser(&ctx, "sets", true, "frost");
+        focus(search_id());
+        assert_eq!(frame(false, None), is("frost", true, "c"));
+        assert_eq!(frame(false, escape()), is("frost", true, ""));
+        assert_eq!(frame(false, escape()), is("", true, ""));
+        assert_eq!(frame(false, escape()), is("", false, ""));
     }
 
     #[test]
@@ -2509,18 +2694,18 @@ mod tests {
             StyleChoice { index: 1, name: Cow::Borrowed("Level 2"), picture: None },
             StyleChoice { index: 2, name: Cow::Borrowed("Level 3"), picture: None },
         ];
-        assert!(!has_distinct_style_pictures(&event_levels));
+        assert!(!has_distinct_pictures(event_levels.iter().map(|choice| choice.picture)));
 
         let onibi: Vec<StyleChoice<'_>> = (0..22)
             .map(|i| StyleChoice { index: i, name: Cow::Owned(format!("Upgrade {}", i + 1)), picture: Some("econ/items/courier/onibi.vtex_c") })
             .collect();
-        assert!(!has_distinct_style_pictures(&onibi), "22 identical icons stay compact pills");
+        assert!(!has_distinct_pictures(onibi.iter().map(|choice| choice.picture)), "22 identical icons stay compact pills");
 
         let arcana = [
             StyleChoice { index: 0, name: Cow::Borrowed("Light"), picture: Some("econ/items/wr/arcana_0.vtex_c") },
             StyleChoice { index: 1, name: Cow::Borrowed("Chaotic"), picture: Some("econ/items/wr/arcana_1.vtex_c") },
         ];
-        assert!(has_distinct_style_pictures(&arcana), "distinct style icons use visual cards");
+        assert!(has_distinct_pictures(arcana.iter().map(|choice| choice.picture)), "distinct style icons use visual cards");
 
         assert_eq!(step_style_index(&onibi, Some(0), -1), Some(21), "prev wraps to last");
         assert_eq!(step_style_index(&onibi, Some(21), 1), Some(0), "next wraps to first");
@@ -2546,12 +2731,7 @@ mod tests {
             ],
             ..entry("h1")
         };
-        let belt = entry("b1");
-        let slots = [
-            Slot { id: "weapon".to_string(), name: "Weapon".to_string(), default: entry("0"), items: vec![weapon], effects: Default::default(), shared_with: Vec::new() },
-            Slot { id: "head".to_string(), name: "Head".to_string(), default: entry("0"), items: vec![head], effects: Default::default(), shared_with: Vec::new() },
-            Slot { id: "belt".to_string(), name: "Belt".to_string(), default: entry("0"), items: vec![belt], effects: Default::default(), shared_with: Vec::new() },
-        ];
+        let slots = [slot("weapon", vec![weapon]), slot("head", vec![head]), slot("belt", vec![entry("b1")])];
         let worn = set("battleranger", &[("weapon", "w1"), ("head", "h1"), ("belt", "b1")]);
         let mut loadout = Loadout::from_picks([
             Pick::hero(AXE, "weapon", "w1").with_effect(Some(826)),
@@ -2562,7 +2742,7 @@ mod tests {
         let plan = set_style_plan(&worn, &slots, &loadout, Some(AXE)).expect("set has styled pieces");
         assert_eq!(plan.choices.len(), 3);
         assert_eq!(plan.active, Some(0));
-        assert!(has_distinct_style_pictures(&plan.choices), "picks weapon's distinct style pictures");
+        assert!(has_distinct_pictures(plan.choices.iter().map(|choice| choice.picture)), "picks weapon's distinct style pictures");
 
         assert!(apply_set_style(&worn, &slots, &mut loadout, Some(AXE), 1));
         assert_eq!(loadout.get(Some(AXE), "weapon").unwrap().style, 1);
@@ -2625,22 +2805,8 @@ mod tests {
         let onibi_entry = Entry { name: "Onibi".to_string(), styles: onibi_styles, ..entry("c1") };
 
         let slots = vec![
-            Slot {
-                id: "weapon".to_string(),
-                name: "Weapon".to_string(),
-                default: entry("0"),
-                items: vec![weapon_entry],
-                effects: pool.clone().into(),
-                shared_with: Vec::new(),
-            },
-            Slot {
-                id: "courier".to_string(),
-                name: "Courier".to_string(),
-                default: entry("0"),
-                items: vec![onibi_entry],
-                effects: pool.clone().into(),
-                shared_with: Vec::new(),
-            },
+            Slot { name: "Weapon".to_string(), effects: pool.clone().into(), ..slot("weapon", vec![weapon_entry]) },
+            Slot { name: "Courier".to_string(), effects: pool.clone().into(), ..slot("courier", vec![onibi_entry]) },
         ];
         let axe = Hero {
             id: AXE.to_string(),
@@ -2679,181 +2845,116 @@ mod tests {
         out.textures_delta.clear();
 
         let mut header_center = Pos2::ZERO;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let top = ui.cursor().top();
-                special_effect_card(ui, AXE, "sets", &pool, None, true, true, Some(tr!(WholeSetEffectHint)), Some(&sample_trail));
-                header_center = pos2(ui.min_rect().left() + 80.0, top + 22.0);
-            });
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let top = ui.cursor().top();
+            special_effect_card(ui, AXE, "sets", &pool, None, true, true, Some(tr!(WholeSetEffectHint)), Some(&sample_trail));
+            header_center = pos2(ui.min_rect().left() + 80.0, top + 22.0);
         });
-        out.textures_delta.clear();
         assert!(!ctx.data(|d| d.get_temp::<EffectPickerState>(effect_picker_state_id())).unwrap().open);
 
         run_click(&ctx, screen, header_center, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                special_effect_card(ui, AXE, "sets", &pool, None, true, true, Some(tr!(WholeSetEffectHint)), Some(&sample_trail));
-            });
+            special_effect_card(ui, AXE, "sets", &pool, None, true, true, Some(tr!(WholeSetEffectHint)), Some(&sample_trail));
         });
         assert!(ctx.data(|d| d.get_temp::<EffectPickerState>(effect_picker_state_id())).unwrap().open, "header click opens browser");
 
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                special_effect_card(ui, AXE, "weapon", &pool, None, true, false, None, None);
-            });
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            special_effect_card(ui, AXE, "weapon", &pool, None, true, false, None, None);
         });
-        out.textures_delta.clear();
         assert!(!ctx.data(|d| d.get_temp::<EffectPickerState>(effect_picker_state_id())).unwrap().open, "switching row collapses browser");
 
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                effect_picker_state_id(),
-                EffectPickerState { owner: AXE.to_string(), row: "sets".to_string(), open: true, search: "frost".to_string(), category: EffectCategory::All },
-            );
-        });
+        set_effect_browser(&ctx, "sets", true, "frost");
         let mut frost_center = Pos2::ZERO;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let before_y = ui.cursor().top();
-                let _ = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
-                frost_center = pos2(ui.min_rect().left() + 80.0, ui.cursor().top() - 30.0);
-                assert!(frost_center.y > before_y + 80.0);
-            });
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let before_y = ui.cursor().top();
+            let _ = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
+            frost_center = pos2(ui.min_rect().left() + 80.0, ui.cursor().top() - 30.0);
+            assert!(frost_center.y > before_y + 80.0);
         });
-        out.textures_delta.clear();
 
         let mut clicked_fx = None;
         run_click(&ctx, screen, frost_center, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let action = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
-                if let Some(next) = action.next {
-                    clicked_fx = Some(next);
-                    match next {
-                        Some((id, style)) => loadout.set_hero_effect_with_style(AXE, Some(id), style),
-                        None => loadout.set_hero_effect_with_style(AXE, None, 0),
-                    }
+            let action = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
+            if let Some(next) = action.next {
+                clicked_fx = Some(next);
+                match next {
+                    Some((id, style)) => loadout.set_hero_effect_with_style(AXE, Some(id), style),
+                    None => loadout.set_hero_effect_with_style(AXE, None, 0),
                 }
-            });
+            }
         });
         assert_eq!(clicked_fx, Some(Some((826, 0))), "clicking Frostbloom selects hero_effect 826");
         assert_eq!(loadout.hero_effect_with_style(AXE), Some((826, 0)));
 
         clicked_fx = None;
         run_click(&ctx, screen, frost_center, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let action = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
-                if let Some(next) = action.next {
-                    clicked_fx = Some(next);
-                    match next {
-                        Some((id, style)) => loadout.set_hero_effect_with_style(AXE, Some(id), style),
-                        None => loadout.set_hero_effect_with_style(AXE, None, 0),
-                    }
+            let action = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
+            if let Some(next) = action.next {
+                clicked_fx = Some(next);
+                match next {
+                    Some((id, style)) => loadout.set_hero_effect_with_style(AXE, Some(id), style),
+                    None => loadout.set_hero_effect_with_style(AXE, None, 0),
                 }
-            });
+            }
         });
         assert_eq!(clicked_fx, Some(None), "clicking active effect toggles it off");
-        assert_eq!(loadout.hero_effect(AXE), None);
+        assert_eq!(loadout.hero_effect_with_style(AXE), None);
 
         loadout.set_hero_effect_with_style(AXE, Some(15), 3);
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                effect_picker_state_id(),
-                EffectPickerState { owner: AXE.to_string(), row: "sets".to_string(), open: true, search: "orbital".to_string(), category: EffectCategory::All },
-            );
-        });
+        set_effect_browser(&ctx, "sets", true, "orbital");
         let mut orbital_center = Pos2::ZERO;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let _ = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
-                orbital_center = pos2(ui.min_rect().left() + 80.0, ui.cursor().top() - 30.0);
-            });
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let _ = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
+            orbital_center = pos2(ui.min_rect().left() + 80.0, ui.cursor().top() - 30.0);
         });
-        out.textures_delta.clear();
         run_click(&ctx, screen, orbital_center, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let action = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
-                if let Some(Some((id, style))) = action.next {
-                    loadout.set_hero_effect_with_style(AXE, Some(id), style);
-                }
-            });
+            let action = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, Some(tr!(WholeSetEffectHint)), None);
+            if let Some(Some((id, style))) = action.next {
+                loadout.set_hero_effect_with_style(AXE, Some(id), style);
+            }
         });
         assert_eq!(loadout.hero_effect_with_style(AXE), Some((16, 3)), "switching colorable hero FX preserves Prismatic style");
 
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                effect_picker_state_id(),
-                EffectPickerState { owner: AXE.to_string(), row: "sets".to_string(), open: false, search: String::new(), category: EffectCategory::All },
-            );
-        });
+        set_effect_browser(&ctx, "sets", false, "");
         let mut first_prismatic_swatch = Pos2::ZERO;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let _ = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, None, None);
-                first_prismatic_swatch = pos2(ui.min_rect().left() + 10.0 + 24.0 + 4.0 + 5.0 + 4.0 + 12.0, ui.cursor().top() - 25.0);
-            });
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let _ = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, None, None);
+            first_prismatic_swatch = pos2(ui.min_rect().left() + 10.0 + 24.0 + 4.0 + 5.0 + 4.0 + 12.0, ui.cursor().top() - 25.0);
         });
-        out.textures_delta.clear();
         run_click(&ctx, screen, first_prismatic_swatch, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let action = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, None, None);
-                if let Some(Some((id, style))) = action.next {
-                    loadout.set_hero_effect_with_style(AXE, Some(id), style);
-                }
-            });
+            let action = special_effect_card(ui, AXE, "sets", &pool, loadout.hero_effect_with_style(AXE), true, true, None, None);
+            if let Some(Some((id, style))) = action.next {
+                loadout.set_hero_effect_with_style(AXE, Some(id), style);
+            }
         });
         assert_eq!(loadout.hero_effect_with_style(AXE), Some((16, 1)), "clicking Pyroclastic swatch updates hero_effect style to 1");
         loadout.set_hero_effect_with_style(AXE, None, 0);
 
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                effect_picker_state_id(),
-                EffectPickerState { owner: AXE.to_string(), row: "sets".to_string(), open: true, search: "frost".to_string(), category: EffectCategory::All },
-            );
+        set_effect_browser(&ctx, "sets", true, "frost");
+        let escape = || egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        page_frame(&ctx, screen, vec![escape()], |ui| {
+            special_effect_card(ui, AXE, "sets", &pool, None, true, true, Some(tr!(WholeSetEffectHint)), None);
         });
-        let esc_input = || egui::RawInput {
-            screen_rect: Some(screen),
-            events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(esc_input(), |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                special_effect_card(ui, AXE, "sets", &pool, None, true, true, Some(tr!(WholeSetEffectHint)), None);
-            });
-        });
-        out.textures_delta.clear();
         let state_after_first = ctx.data(|d| d.get_temp::<EffectPickerState>(effect_picker_state_id())).unwrap();
         assert!(state_after_first.open && state_after_first.search.is_empty(), "1st Escape clears search only");
 
-        let mut out = ctx.run_ui(esc_input(), |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                special_effect_card(ui, AXE, "sets", &pool, None, true, true, Some(tr!(WholeSetEffectHint)), None);
-            });
+        page_frame(&ctx, screen, vec![escape()], |ui| {
+            special_effect_card(ui, AXE, "sets", &pool, None, true, true, Some(tr!(WholeSetEffectHint)), None);
         });
-        out.textures_delta.clear();
         let state_after_second = ctx.data(|d| d.get_temp::<EffectPickerState>(effect_picker_state_id())).unwrap();
         assert!(!state_after_second.open, "2nd Escape collapses browser");
 
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                effect_picker_state_id(),
-                EffectPickerState { owner: AXE.to_string(), row: "weapon".to_string(), open: true, search: "ethereal".to_string(), category: EffectCategory::All },
-            );
-        });
+        set_effect_browser(&ctx, "weapon", true, "ethereal");
         let mut ethereal_center = Pos2::ZERO;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let _ = special_effect_card(ui, AXE, "weapon", &pool, None, true, false, None, None);
-                ethereal_center = pos2(ui.min_rect().left() + 80.0, ui.cursor().top() - 30.0);
-            });
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let _ = special_effect_card(ui, AXE, "weapon", &pool, None, true, false, None, None);
+            ethereal_center = pos2(ui.min_rect().left() + 80.0, ui.cursor().top() - 30.0);
         });
-        out.textures_delta.clear();
         run_click(&ctx, screen, ethereal_center, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let pick = loadout.get(Some(AXE), "weapon").cloned().unwrap();
-                let action = special_effect_card(ui, AXE, "weapon", &pool, pick.effect.map(|id| (id, 0)), true, false, None, None);
-                if let Some(next) = action.next {
-                    loadout.set(pick.with_effect(next.map(|(id, _)| id)));
-                }
-            });
+            let pick = loadout.get(Some(AXE), "weapon").cloned().unwrap();
+            let action = special_effect_card(ui, AXE, "weapon", &pool, pick.effect.map(|id| (id, 0)), true, false, None, None);
+            if let Some(next) = action.next {
+                loadout.set(pick.with_effect(next.map(|(id, _)| id)));
+            }
         });
         assert_eq!(loadout.get(Some(AXE), "weapon").unwrap().effect, Some(15), "slot special effect writes Pick.effect");
 
@@ -2863,31 +2964,11 @@ mod tests {
         for c in trails::PRISMATIC_COLORS {
             trail_styles.push(StyleEntry { index: c.index, name: c.name.to_string(), picture: None, color: Some(c.rgb) });
         }
+        let flame = Entry { name: "Ethereal Flame".to_string(), styles: trail_styles, ..entry("ethereal_flame") };
         let world_slots = vec![
-            Slot {
-                id: trails::SLOT.to_string(),
-                name: "Walk trail".to_string(),
-                default: entry(""),
-                items: vec![Entry { name: "Ethereal Flame".to_string(), styles: trail_styles, ..entry("ethereal_flame") }],
-                effects: Default::default(),
-                shared_with: Vec::new(),
-            },
-            Slot {
-                id: dme_core::effects::EMBLEM_SLOT.to_string(),
-                name: "Emblem".to_string(),
-                default: entry(""),
-                items: vec![entry("638")],
-                effects: Default::default(),
-                shared_with: Vec::new(),
-            },
-            Slot {
-                id: "courier".to_string(),
-                name: "Courier".to_string(),
-                default: entry("0"),
-                items: vec![entry("c1")],
-                effects: Default::default(),
-                shared_with: Vec::new(),
-            },
+            Slot { name: "Walk trail".to_string(), ..slot(trails::SLOT, vec![flame]) },
+            Slot { name: "Emblem".to_string(), ..slot(dme_core::effects::EMBLEM_SLOT, vec![entry("638")]) },
+            Slot { name: "Courier".to_string(), ..slot("courier", vec![entry("c1")]) },
         ];
         loadout.set(Pick::world(trails::SLOT, "ethereal_flame").styled(3));
 
@@ -2898,18 +2979,7 @@ mod tests {
                 let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(content_w, win_h - 140.0));
                 for (test_row, row_key) in [(Row::Sets, "sets"), (Row::Slot("courier".to_string()), "courier")] {
                     for (open, fx_search) in [(false, ""), (true, ""), (true, "flame")] {
-                        ctx.data_mut(|data| {
-                            data.insert_temp(
-                                effect_picker_state_id(),
-                                EffectPickerState {
-                                    owner: AXE.to_string(),
-                                    row: row_key.to_string(),
-                                    open,
-                                    search: fx_search.to_string(),
-                                    category: EffectCategory::All,
-                                },
-                            );
-                        });
+                        set_effect_browser(&ctx, row_key, open, fx_search);
                         let mut active_row = test_row.clone();
                         let mut overflow = 0.0_f32;
                         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
@@ -2963,22 +3033,17 @@ mod tests {
         theme::apply(&ctx, theme::Theme::Night);
 
         let mut pill_center = Pos2::ZERO;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let top = ui.cursor().top();
-                let resp = global_trail_shortcut_pill(ui, &sample_trail, 400.0);
-                pill_center = resp.rect.center();
-                assert!(pill_center.y >= top);
-            });
+        page_frame(&ctx, screen, Vec::new(), |ui| {
+            let top = ui.cursor().top();
+            let resp = global_trail_shortcut_pill(ui, &sample_trail, 400.0);
+            pill_center = resp.rect.center();
+            assert!(pill_center.y >= top);
         });
-        out.textures_delta.clear();
         let mut jumped = false;
         run_click(&ctx, screen, pill_center, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                if global_trail_shortcut_pill(ui, &sample_trail, 400.0).clicked() {
-                    jumped = true;
-                }
-            });
+            if global_trail_shortcut_pill(ui, &sample_trail, 400.0).clicked() {
+                jumped = true;
+            }
         });
         assert!(jumped, "clicking Global trail shortcut triggers navigation");
 
@@ -3007,20 +3072,67 @@ mod tests {
         out.textures_delta.clear();
 
         let measure_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(measure_rect), ..Default::default() }, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                for language in crate::lang::LANGUAGES {
-                    let all = crate::lang::fill_in(language, crate::lang::text_in(language, crate::lang::T::AllCount), &[("count", &43)]);
-                    let hero = crate::lang::fill_in(language, crate::lang::text_in(language, crate::lang::T::HeroEffectsCount), &[("count", &8)]);
-                    let courier = crate::lang::fill_in(language, crate::lang::text_in(language, crate::lang::T::CourierEffectsCount), &[("count", &35)]);
-                    let special = crate::lang::fill_in(language, crate::lang::text_in(language, crate::lang::T::SpecialEffectsCount), &[("count", &8)]);
-                    let hero_tabs_w = effect_tab_width(ui, &all) + effect_tab_width(ui, &hero) + effect_tab_width(ui, &courier) + 12.0;
-                    let courier_tabs_w = effect_tab_width(ui, &all) + effect_tab_width(ui, &courier) + effect_tab_width(ui, &special) + 12.0;
-                    assert!(hero_tabs_w <= 400.0, "hero tabs too wide for 760px in {}: {hero_tabs_w}px", language.code);
-                    assert!(courier_tabs_w <= 400.0, "courier tabs too wide for 760px in {}: {courier_tabs_w}px", language.code);
-                }
-            });
+        page_frame(&ctx, measure_rect, Vec::new(), |ui| {
+            for language in crate::lang::LANGUAGES {
+                let all = crate::lang::fill_in(language, crate::lang::text_in(language, crate::lang::T::AllCount), &[("count", &43)]);
+                let hero = crate::lang::fill_in(language, crate::lang::text_in(language, crate::lang::T::HeroEffectsCount), &[("count", &8)]);
+                let courier = crate::lang::fill_in(language, crate::lang::text_in(language, crate::lang::T::CourierEffectsCount), &[("count", &35)]);
+                let special = crate::lang::fill_in(language, crate::lang::text_in(language, crate::lang::T::SpecialEffectsCount), &[("count", &8)]);
+                let hero_tabs_w = effect_tab_width(ui, &all) + effect_tab_width(ui, &hero) + effect_tab_width(ui, &courier) + 12.0;
+                let courier_tabs_w = effect_tab_width(ui, &all) + effect_tab_width(ui, &courier) + effect_tab_width(ui, &special) + 12.0;
+                assert!(hero_tabs_w <= 400.0, "hero tabs too wide for 760px in {}: {hero_tabs_w}px", language.code);
+                assert!(courier_tabs_w <= 400.0, "courier tabs too wide for 760px in {}: {courier_tabs_w}px", language.code);
+            }
         });
-        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_arrows_of_the_styles_and_of_the_colors_go_one_back_or_one_on_and_around() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let mut pictures = Pictures::new(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 200.0));
+        let (back, on) = (pos2(screen.right() - 51.0, 21.0), pos2(screen.right() - 23.0, 21.0));
+        let click = |at: Pos2, draw: &mut dyn FnMut(&mut Ui) -> Option<u32>| {
+            let mut chosen = None;
+            page_frame(&ctx, screen, Vec::new(), |ui| assert_eq!(draw(ui), None));
+            run_click(&ctx, screen, at, |ui| chosen = chosen.or(draw(ui)));
+            chosen
+        };
+        let styles = [0, 3, 5].map(|index| StyleChoice { index, name: Cow::Owned(format!("Style {index}")), picture: None });
+        for (active, before, after) in [(Some(0), 5, 3), (Some(5), 3, 0), (None, 5, 0)] {
+            for (at, wanted) in [(back, before), (on, after)] {
+                let chosen = click(at, &mut |ui| style_selector_card(ui, &mut pictures, "styles", StyleKind::Set, &styles, active));
+                assert_eq!(chosen, Some(wanted), "from {active:?}");
+            }
+        }
+        let colors = hero_effect_swatches(&sample_effects()[8]);
+        for (active, before, after) in [(0, 16, 1), (16, 15, 0), (99, 16, 1)] {
+            for (at, wanted) in [(back, before), (on, after)] {
+                let chosen = click(at, &mut |ui| prismatic_color_card(ui, "colors", &colors, active));
+                assert_eq!(chosen, Some(wanted), "from {active}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_and_the_search_box_of_a_slot_stay_inside_at_every_width() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        for title in ["Head", "Ability effects: Berserker's Call"] {
+            for note in [None, Some("note")] {
+                for wide in (240..800).step_by(5) {
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(wide as f32, 80.0));
+                    let (mut search, mut beside) = (Rect::NOTHING, Rect::NOTHING);
+                    let overflow = page_frame(&ctx, screen, Vec::new(), |ui| {
+                        slot_title_bar(ui, title, note, &mut String::new(), "Search");
+                        search = ui.ctx().read_response(search_id()).unwrap().rect;
+                    });
+                    assert!(overflow <= 0.5, "{title:?} runs over by {overflow}px at {wide}");
+                    page_frame(&ctx, screen, Vec::new(), |ui| title_bar(ui, title, note, None, |ui| beside = ui.max_rect()));
+                    assert!(search.left() == screen.left() || search.left() > beside.left(), "{title:?} at {wide}: the box is {search:?} in {beside:?}");
+                }
+            }
+        }
     }
 }

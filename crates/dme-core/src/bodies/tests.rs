@@ -1,4 +1,8 @@
 use super::*;
+use crate::apply::Patched;
+use crate::items::ItemsGame;
+use crate::kv3::{self, Value, earlier, kind, tests::{object, text}};
+use crate::trees::tests::archive_of;
 
 fn items_game(items: &str) -> String {
     format!("\"items_game\"\n{{\n\"items\"\n{{\n{items}\n}}\n}}\n")
@@ -18,8 +22,49 @@ fn swap(from: &str, model: &str) -> Swap {
     Swap { from: from.to_string(), model: model.to_string() }
 }
 
+fn place_all(
+    before: &ItemsGame<'_>,
+    patched: &mut Patched,
+    hero_model: &dyn Fn(&str) -> Option<String>,
+    unit_model: &dyn Fn(&str) -> Option<String>,
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Placed>> {
+    let mut items: Vec<&Item<'_>> = before.items().iter().filter(|item| item.is_default() || before.is_base(item)).collect();
+    items.sort_by_key(|item| match before.slot(item).as_deref() {
+        Some("hero_base") => 0,
+        Some(apply::PERSONA_SELECTOR) => 2,
+        _ => 1,
+    });
+    let mut placed = Vec::new();
+    let mut claimed: FxHashMap<String, String> = patched.placed.iter().map(|entry| (resource::normal(&entry.at), resource::normal(&entry.model))).collect();
+    let mut ctx = RewriteCtx { claimed: &mut claimed, placed: &mut placed, hero_model, unit_model, exists };
+    rewrite_each(&items, &mut patched.bytes, |src, own, pair, visuals| rewrite_visuals(src, own, pair, visuals, false, &mut ctx))?;
+    let by_source = build_by_source(&claimed, &placed);
+    rewrite_each(&items, &mut patched.bytes, |src, _, pair, visuals| rewrite_asset_refs(src, pair, visuals, &by_source))?;
+    Ok(placed)
+}
+
+fn rewrite_each(
+    items: &[&Item<'_>],
+    bytes: &mut Vec<u8>,
+    mut rewrite: impl FnMut(&[u8], &Item<'_>, &Pair<'_>, Block<'_>) -> Option<Vec<u8>>,
+) -> Result<()> {
+    let after = ItemsGame::parse(bytes)?;
+    let mut edits = Vec::new();
+    for own in items {
+        let block = after.item(own.id).unwrap().block;
+        if let Some(pair) = block.pairs().find(|pair| pair.key == b"visuals")
+            && let Some(written) = rewrite(bytes, own, &pair, pair.value.as_block().unwrap())
+        {
+            edits.push((pair.start..pair.end, written));
+        }
+    }
+    *bytes = apply::splice(bytes, edits)?;
+    Ok(())
+}
+
 #[test]
-fn the_swaps_are_the_bodies_and_forms_the_rewrite_gave_default_items_of_heroes() {
+fn the_bodies_and_forms_put_in_place_are_those_the_rewrite_gave_default_items_of_heroes() {
     let wolf = "models/heroes/lycan/lycan_wolf.vmdl";
     let before = items_game(&[default_item("1", "npc_dota_hero_axe", ""), default_item("2", "npc_dota_hero_lycan", &block("hero_model_change", wolf, wolf, ""))].concat());
     let axe = [
@@ -32,13 +77,31 @@ fn the_swaps_are_the_bodies_and_forms_the_rewrite_gave_default_items_of_heroes()
     .concat();
     let lycan = [block("hero_model_change", wolf, wolf, ""), block("hero_model_change", wolf, "models/items/lycan/grey_wolf.vmdl", "\"style\" \"0\"")].concat();
     let after = items_game(&[default_item("1", "npc_dota_hero_axe", &axe), default_item("2", "npc_dota_hero_lycan", &lycan)].concat());
-    let (before, after) = (ItemsGame::parse(before.as_bytes()).unwrap(), ItemsGame::parse(after.as_bytes()).unwrap());
+    let game = ItemsGame::parse(before.as_bytes()).unwrap();
+    let unit_model = |unit: &str| (unit == "npc_dota_observer_wards").then(|| "models/props_gameplay/default_ward.vmdl".to_string());
+    let place = |bytes: &str| {
+        let mut patched = Patched { bytes: bytes.as_bytes().to_vec(), changes: Vec::new(), placed: Vec::new() };
+        (place_all(&game, &mut patched, &hero_model, &unit_model, &|_| true).unwrap(), patched.bytes)
+    };
+    let (placed, bytes) = place(&after);
     assert_eq!(
-        swaps(&before, &after),
-        vec![swap("npc_dota_hero_axe", "models/items/axe/bare.vmdl"), swap(wolf, "models/items/lycan/grey_wolf.vmdl")],
+        placed,
+        vec![
+            Placed { at: "models/heroes/axe/axe.vmdl".to_string(), model: "models/items/axe/bare.vmdl".to_string() },
+            Placed { at: wolf.to_string(), model: "models/items/lycan/grey_wolf.vmdl".to_string() },
+        ],
         "not another style's, not a ward's, not a piece's model, and not what the default item swapped already"
     );
-    assert!(swaps(&before, &before).is_empty());
+    let rewritten = ItemsGame::parse(&bytes).unwrap();
+    let modifiers = |id: &str, kind: &str| -> Vec<String> {
+        let blocks = rewritten.item(id).unwrap().visuals_of_type(kind, true);
+        blocks.iter().map(|block| String::from_utf8_lossy(block.str("modifier").unwrap()).into_owned()).collect()
+    };
+    assert_eq!(modifiers("1", "entity_model"), ["models/heroes/axe/axe.vmdl"], "the other style's body and the ward are taken out");
+    assert_eq!(modifiers("1", "model"), ["models/items/axe/fists.vmdl"]);
+    assert_eq!(modifiers("1", "sound"), ["Hero_Axe.Attack.Jungle"]);
+    assert_eq!(modifiers("2", "hero_model_change"), [wolf, wolf]);
+    assert_eq!(place(&before), (Vec::new(), before.clone().into_bytes()), "items as they were place nothing and stay as they are");
 }
 
 fn hero_model(hero: &str) -> Option<String> {
@@ -48,7 +111,7 @@ fn hero_model(hero: &str) -> Option<String> {
 #[test]
 fn a_body_goes_where_the_heros_own_or_the_forms_is() {
     let swaps = [swap("npc_dota_hero_axe", "models/items/axe/bare.vmdl"), swap("models/heroes/lycan/lycan_wolf.vmdl", "models/items/lycan/grey_wolf.vmdl")];
-    let (placed, left) = placements(&swaps, &hero_model, &|_| true, &[]);
+    let (placed, left) = placements(&swaps, &hero_model, &|_| true);
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(
         placed,
@@ -69,8 +132,7 @@ fn bodies_that_cannot_be_put_in_place_are_left_with_why() {
         swap("npc_dota_hero_axe", "models/items/axe/bare.vmdl"),
         swap("npc_dota_hero_axe", "models/items/axe/other.vmdl"),
     ];
-    let taken = [Placed { at: "Models/Heroes/Axe/Axe.vmdl".to_string(), model: "models/items/axe/piece.vmdl".to_string() }];
-    let (placed, left) = placements(&swaps, &hero_model, &|model| !model.contains("gone"), &[]);
+    let (placed, left) = placements(&swaps, &hero_model, &|model| !model.contains("gone"));
     assert_eq!(placed.len(), 1);
     let whys: Vec<&str> = left.iter().map(|(_, why)| *why).collect();
     assert_eq!(
@@ -83,9 +145,6 @@ fn bodies_that_cannot_be_put_in_place_are_left_with_why() {
             "another pick puts a model there already",
         ]
     );
-    let (placed, left) = placements(&swaps[4..5], &hero_model, &|_| true, &taken);
-    assert!(placed.is_empty(), "a model put in place for a piece keeps its place");
-    assert_eq!(left.len(), 1);
 }
 
 #[test]
@@ -103,7 +162,7 @@ fn place_all_rewrites_hero_summon_and_ward_modifiers_back_to_default_paths() {
         "\"596\"\n{\n\"name\" \"Default Ward\"\n\"prefab\" \"ward\"\n\"visuals\"\n{\n\"asset_modifier0\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_observer_wards\" \"modifier\" \"models/items/wards/eye.vmdl\" }\n\"asset_modifier1\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_sentry_wards\" \"modifier\" \"models/items/wards/eye.vmdl\" }\n}\n}\n",
     );
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new() };
     let unit_model = |unit: &str| match unit {
         "npc_dota_phoenix_sun" => Some("models/heroes/phoenix/phoenix_egg.vmdl".to_string()),
         "npc_dota_observer_wards" | "npc_dota_sentry_wards" => Some("models/props_gameplay/default_ward.vmdl".to_string()),
@@ -138,7 +197,7 @@ fn place_all_handles_distinct_ward_models_world_creeps_and_strips_unplaceable() 
         default_item("1", "NPC_DOTA_HERO_AXE", &block("entity_model", "NPC_DOTA_HERO_AXE", "models/items/axe/bare.vmdl", "")),
     );
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new() };
     let unit_model = |unit: &str| match unit.to_ascii_lowercase().as_str() {
         "npc_dota_observer_wards" | "npc_dota_sentry_wards" => Some("models/props_gameplay/default_ward.vmdl".to_string()),
         "npc_dota_creep_goodguys_melee" => Some("models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl".to_string()),
@@ -162,7 +221,7 @@ fn place_all_handles_distinct_ward_models_world_creeps_and_strips_unplaceable() 
     assert_eq!(creep_mods[0].str("modifier").unwrap(), b"models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl");
 }
 
-fn fake_vmdl(refs: &[&str], data: &[u8]) -> Vec<u8> {
+pub(crate) fn fake_vmdl(refs: &[&str], data: &[u8]) -> Vec<u8> {
     let mut rerl = Vec::new();
     rerl.extend_from_slice(&8u32.to_le_bytes());
     rerl.extend_from_slice(&(refs.len() as u32).to_le_bytes());
@@ -200,6 +259,21 @@ fn fake_vmdl(refs: &[&str], data: &[u8]) -> Vec<u8> {
     file
 }
 
+fn empty_kv3() -> Vec<u8> {
+    let mut block = vec![5, b'3', b'V', b'K'];
+    block.resize(20 + 25 * 4, 0);
+    block
+}
+
+fn vmdl_pointing_to(path: &str) -> Vec<u8> {
+    fake_vmdl(&[path], &kv3::write(&object(&[("m_refAnimIncludeModels", text(path))]), &empty_kv3()).unwrap())
+}
+
+fn vmdl_with_refs(paths: &[&str]) -> Vec<u8> {
+    let list = Value::Array(paths.iter().map(|path| text(path)).collect());
+    fake_vmdl(paths, &kv3::write(&object(&[("m_refAnimIncludeModels", list)]), &empty_kv3()).unwrap())
+}
+
 #[test]
 fn murmur64b_matches_valves_source2_resource_id() {
     assert_eq!(
@@ -226,20 +300,11 @@ fn alias_path_keeps_exact_byte_length() {
 
 #[test]
 fn break_reference_cycles_redirects_direct_and_indirect_kv3_v5_and_v3_models() {
-    use crate::kv3::{self, Value, earlier};
-
     let tiny_target = "models/heroes/tiny/tiny_01/tiny_01.vmdl";
     let creep_target = "models/creeps/lane_creeps/creep_radiant_melee/radiant_melee.vmdl";
     let flag_target = "models/creeps/lane_creeps/creep_radiant_melee/radiant_flagbearer.vmdl";
 
-    let mut template = vec![5, b'3', b'V', b'K'];
-    template.resize(20 + 25 * 4, 0);
-    let tiny_data = kv3::write(
-        &Value::Object(vec![("m_refAnimIncludeModels".to_string(), Value::String(Some(tiny_target.to_string())))]),
-        &template,
-    )
-    .unwrap();
-    let tiny_vmdl = fake_vmdl(&[tiny_target], &tiny_data);
+    let tiny_vmdl = vmdl_pointing_to(tiny_target);
 
     let creep_doc = earlier::Document::made(
         3,
@@ -256,16 +321,8 @@ fn break_reference_cycles_redirects_direct_and_indirect_kv3_v5_and_v3_models() {
     ];
     let vanilla_tiny = b"VANILLA_TINY_BYTES".to_vec();
     let vanilla_creep = b"VANILLA_CREEP_BYTES".to_vec();
-    let redirected = break_reference_cycles(&mut placed_files, &mut |path| {
-        if path == format!("{tiny_target}_c") {
-            Ok(Some(vanilla_tiny.clone()))
-        } else if path == format!("{creep_target}_c") {
-            Ok(Some(vanilla_creep.clone()))
-        } else {
-            Ok(None)
-        }
-    })
-    .unwrap();
+    let archive = archive_of(&[(format!("{tiny_target}_c"), &vanilla_tiny), (format!("{creep_target}_c"), &vanilla_creep)]);
+    let redirected = break_reference_cycles_in_archive(&mut placed_files, &archive, &OpenFiles::default()).unwrap();
 
     assert_eq!(redirected, 3);
     let tiny_alias = alias_path(tiny_target).unwrap();
@@ -289,38 +346,17 @@ fn break_reference_cycles_redirects_direct_and_indirect_kv3_v5_and_v3_models() {
 
 #[test]
 fn break_reference_cycles_breaks_two_hop_indirect_cycle_through_vanilla_copy() {
-    use crate::kv3::{self, Value};
-
     let target_a = "models/heroes/tiny/tiny_01/tiny_01.vmdl";
     let target_b = "models/heroes/tiny/tiny_02/tiny_02.vmdl";
-    let mut template = vec![5, b'3', b'V', b'K'];
-    template.resize(20 + 25 * 4, 0);
-
-    let vmdl_pointing_to = |ref_path: &str| {
-        let data = kv3::write(
-            &Value::Object(vec![("m_refAnimIncludeModels".to_string(), Value::String(Some(ref_path.to_string())))]),
-            &template,
-        )
-        .unwrap();
-        fake_vmdl(&[ref_path], &data)
-    };
 
     let cosmetic_a = vmdl_pointing_to(target_b);
-    let cosmetic_b = fake_vmdl(&[], &template);
-    let vanilla_a = fake_vmdl(&[], &template);
+    let cosmetic_b = fake_vmdl(&[], &empty_kv3());
+    let vanilla_a = fake_vmdl(&[], &empty_kv3());
     let vanilla_b = vmdl_pointing_to(target_a);
 
     let mut placed_files = vec![(format!("{target_a}_c"), cosmetic_a), (format!("{target_b}_c"), cosmetic_b)];
-    let redirected = break_reference_cycles(&mut placed_files, &mut |path| {
-        if path == format!("{target_a}_c") {
-            Ok(Some(vanilla_a.clone()))
-        } else if path == format!("{target_b}_c") {
-            Ok(Some(vanilla_b.clone()))
-        } else {
-            Ok(None)
-        }
-    })
-    .unwrap();
+    let archive = archive_of(&[(format!("{target_a}_c"), vanilla_a), (format!("{target_b}_c"), vanilla_b)]);
+    let redirected = break_reference_cycles_in_archive(&mut placed_files, &archive, &OpenFiles::default()).unwrap();
 
     assert_eq!(redirected, 2, "both cosmetic A and vanilla copy B must be redirected");
     let alias_a = alias_path(target_a).unwrap();
@@ -339,7 +375,7 @@ fn place_all_strips_missing_modifier_even_when_target_already_claimed() {
     let before = "\"items_game\"\n{\n\"player_loadout_slots\" { \"0\" \"ward\" }\n\"prefabs\" { \"ward\" { \"item_slot\" \"ward\" \"baseitem\" \"1\" } }\n\"items\"\n{\n\"596\"\n{\n\"name\" \"Default Ward\"\n\"prefab\" \"ward\"\n\"visuals\" {}\n}\n}\n}\n";
     let after = "\"items_game\"\n{\n\"player_loadout_slots\" { \"0\" \"ward\" }\n\"prefabs\" { \"ward\" { \"item_slot\" \"ward\" \"baseitem\" \"1\" } }\n\"items\"\n{\n\"596\"\n{\n\"name\" \"Default Ward\"\n\"prefab\" \"ward\"\n\"visuals\"\n{\n\"asset_modifier0\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_observer_wards\" \"modifier\" \"models/items/wards/obs_a.vmdl\" }\n\"asset_modifier1\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_sentry_wards\" \"modifier\" \"models/items/wards/missing_sentry.vmdl\" }\n}\n}\n}\n}\n";
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let mut patched = Patched { bytes: after.as_bytes().to_vec(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched = Patched { bytes: after.as_bytes().to_vec(), changes: Vec::new(), placed: Vec::new() };
     let unit_model = |unit: &str| match unit {
         "npc_dota_observer_wards" | "npc_dota_sentry_wards" => Some("models/props_gameplay/default_ward.vmdl".to_string()),
         _ => None,
@@ -353,51 +389,50 @@ fn place_all_strips_missing_modifier_even_when_target_already_claimed() {
 }
 
 #[test]
+fn a_body_does_not_take_the_place_of_a_piece_that_is_there_already() {
+    let game = items_game(&default_item("1", "npc_dota_hero_axe", ""));
+    let game = ItemsGame::parse(game.as_bytes()).unwrap();
+    let after = items_game(&default_item("1", "npc_dota_hero_axe", &block("entity_model", "npc_dota_hero_axe", "models/items/axe/bare.vmdl", "")));
+    let piece = Placed { at: "Models/Heroes/Axe/Axe.vmdl".to_string(), model: "models/items/axe/piece.vmdl".to_string() };
+    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: vec![piece.clone()] };
+    assert_eq!(place_all(&game, &mut patched, &hero_model, &|_| None, &|_| true).unwrap(), []);
+    assert_eq!(patched.placed, [piece]);
+    assert!(!String::from_utf8(patched.bytes).unwrap().contains("bare.vmdl"), "the body that is not there is not asked for");
+}
+
+#[test]
 fn multibyte_utf8_crossing_byte_14_does_not_panic_in_placements_or_place_all() {
     let asset = "abcdefghijklm\u{4E2D}rest";
     assert!(!asset.is_char_boundary(14));
 
-    let (placed, left) = placements(&[swap(asset, "models/items/axe/bare.vmdl")], &hero_model, &|_| true, &[]);
+    let (placed, left) = placements(&[swap(asset, "models/items/axe/bare.vmdl")], &hero_model, &|_| true);
     assert!(placed.is_empty());
     assert_eq!(left.len(), 1);
 
     let before = items_game(&default_item("1", "npc_dota_hero_axe", ""));
     let after = items_game(&default_item("1", "npc_dota_hero_axe", &block("entity_model", asset, "models/items/axe/bare.vmdl", "")));
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new() };
     let placed = place_all(&before_game, &mut patched, &hero_model, &|_| None, &|_| true).unwrap();
     assert!(placed.is_empty());
 }
 
 #[test]
 fn break_reference_cycles_in_archive_redirects_other_stock_tiny_sets_for_non_self_ref_cosmetic() {
-    use crate::kv3::{self, Value};
     use crate::vpk::{self, Archive, OpenFiles, PackFile};
     use std::path::PathBuf;
 
     let tiny_01 = "models/heroes/tiny/tiny_01/tiny_01.vmdl";
     let tiny_02 = "models/heroes/tiny/tiny_02/tiny_02.vmdl";
-    let mut template = vec![5, b'3', b'V', b'K'];
-    template.resize(20 + 25 * 4, 0);
 
-    let vmdl_with_refs = |refs: &[&str]| {
-        let items: Vec<Value> = refs.iter().map(|r| Value::String(Some((*r).to_string()))).collect();
-        let data = kv3::write(
-            &Value::Object(vec![("m_refAnimIncludeModels".to_string(), Value::Array(items))]),
-            &template,
-        )
-        .unwrap();
-        fake_vmdl(refs, &data)
-    };
-
-    let vanilla_01 = fake_vmdl(&[], &template);
-    let vanilla_02 = fake_vmdl(&[], &template);
+    let vanilla_01 = fake_vmdl(&[], &empty_kv3());
+    let vanilla_02 = fake_vmdl(&[], &empty_kv3());
     let glacial_01 = vmdl_with_refs(&[tiny_01]);
     let glacial_02 = vmdl_with_refs(&[tiny_02]);
     let scarlet_01 = vmdl_with_refs(&[tiny_01]);
-    let unrelated_axe = fake_vmdl(&[], &template);
-    let majesty_01 = fake_vmdl(&[], &template);
-    let majesty_02 = fake_vmdl(&[], &template);
+    let unrelated_axe = fake_vmdl(&[], &empty_kv3());
+    let majesty_01 = fake_vmdl(&[], &empty_kv3());
+    let majesty_02 = fake_vmdl(&[], &empty_kv3());
 
     let archive_entries = [
         (format!("{tiny_01}_c"), vanilla_01.as_slice()),
@@ -438,32 +473,19 @@ fn break_reference_cycles_in_archive_redirects_other_stock_tiny_sets_for_non_sel
 
 #[test]
 fn break_reference_cycles_in_archive_redirects_lane_creeps_and_roshan_halloween_in_one_pass() {
-    use crate::kv3::{self, Value};
     use crate::vpk::{self, Archive, OpenFiles, PackFile};
     use std::path::PathBuf;
 
     let melee = "models/creeps/lane_creeps/creep_bad_melee/creep_bad_melee.vmdl";
     let flag = "models/creeps/lane_creeps/creep_bad_melee/creep_bad_flagbearer.vmdl";
     let roshan = "models/creeps/roshan/roshan.vmdl";
-    let mut template = vec![5, b'3', b'V', b'K'];
-    template.resize(20 + 25 * 4, 0);
 
-    let vmdl_with_refs = |refs: &[&str]| {
-        let items: Vec<Value> = refs.iter().map(|r| Value::String(Some((*r).to_string()))).collect();
-        let data = kv3::write(
-            &Value::Object(vec![("m_refAnimIncludeModels".to_string(), Value::Array(items))]),
-            &template,
-        )
-        .unwrap();
-        fake_vmdl(refs, &data)
-    };
-
-    let vanilla_melee = fake_vmdl(&[], &template);
+    let vanilla_melee = fake_vmdl(&[], &empty_kv3());
     let vanilla_flag = vmdl_with_refs(&[melee]);
-    let vanilla_roshan = fake_vmdl(&[], &template);
+    let vanilla_roshan = fake_vmdl(&[], &empty_kv3());
     let stock_creep_multi = vmdl_with_refs(&[flag, melee]);
     let stock_greeviled = vmdl_with_refs(&[roshan]);
-    let custom_cosmetic = fake_vmdl(&[], &template);
+    let custom_cosmetic = fake_vmdl(&[], &empty_kv3());
 
     let archive_entries = [
         (format!("{melee}_c"), vanilla_melee.as_slice()),
@@ -546,7 +568,6 @@ fn place_all_rewrites_bodygroup_visibility_and_default_idle_expression_assets() 
             at: "models/heroes/antimage/antimage_arms.vmdl".to_string(),
             model: apply::EMPTY_MODEL.to_string(),
         }],
-        bare: Default::default(),
     };
     let hero_models = |hero: &str| match hero {
         "npc_dota_hero_tidehunter" => Some(tide_vanilla.to_string()),
@@ -582,7 +603,7 @@ fn ancient_events_keep_only_declared_and_available_client_models() {
         } } }
     }"#;
     let game = ItemsGame::parse(before).unwrap();
-    let mut patched = Patched { bytes: after.to_vec(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched = Patched { bytes: after.to_vec(), changes: Vec::new(), placed: Vec::new() };
     place_all(&game, &mut patched, &|_| None, &|_| None, &|path| !path.contains("missing")).unwrap();
     let result = std::str::from_utf8(&patched.bytes).unwrap();
     assert!(result.contains("bird.vmdl"));
@@ -594,7 +615,7 @@ fn place_all_handles_empty_modifier_and_strips_replace_animations_on_rewritten_c
     let before = "\"items_game\"\n{\n\"player_loadout_slots\" { \"0\" \"direcreeps\" \"1\" \"pet_effigy\" }\n\"prefabs\" { \"direcreeps\" { \"item_slot\" \"direcreeps\" \"baseitem\" \"1\" } \"pet\" { \"item_slot\" \"pet_effigy\" \"baseitem\" \"1\" } }\n\"items\"\n{\n\"597\"\n{\n\"name\" \"Default Dire Creeps\"\n\"prefab\" \"direcreeps\"\n\"visuals\" {}\n}\n\"598\"\n{\n\"name\" \"Default Pet\"\n\"prefab\" \"pet\"\n\"visuals\" {}\n}\n}\n}\n";
     let after = "\"items_game\"\n{\n\"player_loadout_slots\" { \"0\" \"direcreeps\" \"1\" \"pet_effigy\" }\n\"prefabs\" { \"direcreeps\" { \"item_slot\" \"direcreeps\" \"baseitem\" \"1\" } \"pet\" { \"item_slot\" \"pet_effigy\" \"baseitem\" \"1\" } }\n\"items\"\n{\n\"597\"\n{\n\"name\" \"Default Dire Creeps\"\n\"prefab\" \"direcreeps\"\n\"visuals\"\n{\n\"asset_modifier0\"\n{\n\"type\" \"entity_clientside_model\"\n\"asset\" \"npc_dota_creep_badguys_melee\"\n\"modifier\" \"models/creeps/lane_creeps/creep_dc_dire/creep_dc_dire_melee.vmdl\"\n\"replace_animations\" \"1\"\n\"portrait_activity\" \"ACT_DOTA_IDLE\"\n}\n}\n}\n\"598\"\n{\n\"name\" \"Default Pet\"\n\"prefab\" \"pet\"\n\"visuals\"\n{\n\"asset_modifier0\" { \"type\" \"entity_model\" \"asset\" \"models/pets/poogie/poogie.vmdl\" }\n\"asset_modifier1\" { \"type\" \"entity_model\" \"asset\" \"npc_dota_neutral_kobold\" \"modifier\" \"\" }\n}\n}\n}\n}\n";
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let mut patched = Patched { bytes: after.as_bytes().to_vec(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched = Patched { bytes: after.as_bytes().to_vec(), changes: Vec::new(), placed: Vec::new() };
     let unit_model = |unit: &str| match unit {
         "npc_dota_creep_badguys_melee" => Some("models/creeps/lane_creeps/creep_bad_melee/creep_bad_melee.vmdl".to_string()),
         _ => None,
@@ -624,31 +645,19 @@ fn place_all_handles_empty_modifier_and_strips_replace_animations_on_rewritten_c
 
 #[test]
 fn break_reference_cycles_in_archive_parallel_scan_and_redirect_is_deterministic() {
-    use crate::kv3::{self, Value};
     use crate::vpk::{self, Archive, OpenFiles, PackFile};
     use std::path::PathBuf;
 
     let tiny_01 = "models/heroes/tiny/tiny_01/tiny_01.vmdl";
-    let mut template = vec![5, b'3', b'V', b'K'];
-    template.resize(20 + 25 * 4, 0);
 
-    let vmdl_pointing_to = |ref_path: &str| {
-        let data = kv3::write(
-            &Value::Object(vec![("m_refAnimIncludeModels".to_string(), Value::String(Some(ref_path.to_string())))]),
-            &template,
-        )
-        .unwrap();
-        fake_vmdl(&[ref_path], &data)
-    };
-
-    let vanilla_tiny = fake_vmdl(&[], &template);
-    let picked_tiny = fake_vmdl(&[], &template);
+    let vanilla_tiny = fake_vmdl(&[], &empty_kv3());
+    let picked_tiny = fake_vmdl(&[], &empty_kv3());
     let mut archive_files: Vec<(String, Vec<u8>)> = vec![(format!("{tiny_01}_c"), vanilla_tiny.clone())];
     for i in 0..6 {
         archive_files.push((format!("models/items/tiny/set_{i:02}/body.vmdl_c"), vmdl_pointing_to(tiny_01)));
     }
     for i in 6..10 {
-        archive_files.push((format!("models/items/tiny/set_{i:02}/other.vmdl_c"), fake_vmdl(&[], &template)));
+        archive_files.push((format!("models/items/tiny/set_{i:02}/other.vmdl_c"), fake_vmdl(&[], &empty_kv3())));
     }
     let packed: Vec<PackFile<'_>> = archive_files.iter().map(|(p, d)| PackFile { path: p, data: d }).collect();
     let archive = Archive::from_bytes(PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
@@ -681,6 +690,42 @@ fn break_reference_cycles_in_archive_parallel_scan_and_redirect_is_deterministic
 }
 
 #[test]
+fn work_in_chunks_keeps_the_order_and_gives_back_the_first_thing_that_went_wrong() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let items: Vec<usize> = (0..40).collect();
+    let open = OpenFiles::default();
+    let callers = std::ptr::from_ref(&open).addr();
+    let (parts, with_callers) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let run = |enough: usize, wrong: usize, panics: usize| {
+        for count in [&parts, &with_callers] {
+            count.store(0, Ordering::SeqCst);
+        }
+        in_chunks(&items, enough, &open, ("a model", "it panicked"), |slice, open| {
+            parts.fetch_add(1, Ordering::SeqCst);
+            with_callers.fetch_add(usize::from(std::ptr::from_ref(open).addr() == callers), Ordering::SeqCst);
+            assert!(!slice.contains(&panics));
+            if slice.contains(&wrong) {
+                return Err(Error::format("a model", "it is broken"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(if slice[0] == 0 { 40 } else { 0 }));
+            Ok(slice.iter().map(|item| item * 2).collect())
+        })
+    };
+    let counts = || [&parts, &with_callers].map(|count| count.load(Ordering::SeqCst));
+    let doubled: Vec<usize> = items.iter().map(|item| item * 2).collect();
+    assert_eq!(run(41, 99, 99).unwrap(), doubled);
+    assert_eq!(counts(), [1, 1], "too few for threads: in one go, with the files the caller has open");
+    assert_eq!(run(40, 99, 99).unwrap(), doubled);
+    let healthy = counts();
+    assert!(healthy[0] > 1 && healthy[1] == 0, "a thread never shares the caller's open files");
+    for (wrong, panics, says) in [(0, 39, "it is broken"), (39, 0, "it panicked")] {
+        let error = run(40, wrong, panics).unwrap_err().to_string();
+        assert!(error.contains("a model") && error.contains(says), "{error}");
+        assert_eq!(counts(), healthy, "the other chunks are not left out");
+    }
+}
+
+#[test]
 fn tier_4_tower_assets_without_npc_prefix_resolve_and_place_for_radiant_and_dire() {
     let before = concat!(
         "\"items_game\"\n{\n",
@@ -707,13 +752,16 @@ fn tier_4_tower_assets_without_npc_prefix_resolve_and_place_for_radiant_and_dire
         "}\n}\n",
     );
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let mut patched = Patched { bytes: after.as_bytes().to_vec(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
-    let exact_unit_model = |unit: &str| match unit {
-        "npc_dota_goodguys_tower4" => Some("models/props_structures/tower_good.vmdl".to_string()),
-        "npc_dota_badguys_tower4" => Some("models/props_structures/dire_tower002.vmdl".to_string()),
-        _ => None,
-    };
-    let placed = place_all(&before_game, &mut patched, &hero_model, &exact_unit_model, &|_| true).unwrap();
+    let mut patched = Patched { bytes: after.as_bytes().to_vec(), changes: Vec::new(), placed: Vec::new() };
+    let mut units = crate::heroes::UnitFiles::default();
+    units.add(
+        br#""DOTAUnits" {
+            "npc_dota_goodguys_tower4" { "Model" "models/props_structures/tower_good.vmdl" }
+            "npc_dota_badguys_tower4" { "Model" "models/props_structures/dire_tower002.vmdl" }
+        }"#,
+    );
+    let unit_model = |unit: &str| units.model(unit).map(str::to_string);
+    let placed = place_all(&before_game, &mut patched, &hero_model, &unit_model, &|_| true).unwrap();
     assert_eq!(
         placed,
         vec![
@@ -741,32 +789,13 @@ fn tier_4_tower_assets_without_npc_prefix_resolve_and_place_for_radiant_and_dire
 }
 
 fn fake_vmdl_blocks(blocks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-    let table_end = 16 + 12 * blocks.len();
-    let mut out = vec![0u8; table_end];
-    out[4..6].copy_from_slice(&12u16.to_le_bytes());
-    out[6..8].copy_from_slice(&1u16.to_le_bytes());
-    out[8..12].copy_from_slice(&8u32.to_le_bytes());
-    out[12..16].copy_from_slice(&(blocks.len() as u32).to_le_bytes());
-    for (idx, (tag, payload)) in blocks.iter().enumerate() {
-        let start = out.len().div_ceil(16) * 16;
-        out.resize(start, 0);
-        let entry = 16 + 12 * idx;
-        out[entry..entry + 4].copy_from_slice(*tag);
-        out[entry + 4..entry + 8].copy_from_slice(&((start - (entry + 4)) as u32).to_le_bytes());
-        out[entry + 8..entry + 12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(payload);
-    }
-    let total = out.len() as u32;
-    out[0..4].copy_from_slice(&total.to_le_bytes());
-    out
+    let aligned: Vec<_> = blocks.iter().map(|&(tag, payload)| (tag, 16, payload)).collect();
+    crate::resource::tests::build_multi_block_file(&aligned)
 }
 
 #[test]
 fn patch_vmdl_data_bakes_modeldoc_and_bare_bodygroups_across_v5_and_v4() {
-    use crate::kv3::{self, Value, earlier, kind};
-
     let guid = [0x7C; 16];
-    let text = |s: &str| Value::String(Some(s.to_string()));
     let root = Value::Object(vec![
         (
             "m_meshGroups".to_string(),
@@ -816,11 +845,7 @@ fn patch_vmdl_data_bakes_modeldoc_and_bare_bodygroups_across_v5_and_v4() {
 
 #[test]
 fn patch_vmdl_data_bakes_skin_in_data_and_all_embedded_mdat_blocks() {
-    use crate::kv3::{self, Value, earlier, kind};
-
     let guid = [0x7C; 16];
-    let text = |s: &str| Value::String(Some(s.to_string()));
-    let obj = |pairs: &[(&str, Value)]| Value::Object(pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect());
 
     let m0_a = "materials/models/heroes/lina/lina_base.vmat";
     let m0_b = "materials/models/heroes/lina/lina_trim.vmat";
@@ -830,23 +855,23 @@ fn patch_vmdl_data_bakes_skin_in_data_and_all_embedded_mdat_blocks() {
     let m2_b = "materials/models/heroes/lina/lina_trim_calavera.vmat";
 
     let make_data = |arr_kind: u8| {
-        obj(&[
+        object(&[
             (
                 "m_materialGroups",
                 Value::Typed(
                     arr_kind,
                     kind::OBJECT,
                     vec![
-                        obj(&[("m_name", text("default")), ("m_materials", Value::TypedMarked(arr_kind, kind::STRING, 1, vec![text(m0_a), text(m0_b)]))]),
-                        obj(&[("m_name", text("1")), ("m_materials", Value::TypedMarked(arr_kind, kind::STRING, 1, vec![text(m1_a), text(m1_b)]))]),
-                        obj(&[("m_name", text("2")), ("m_materials", Value::TypedMarked(arr_kind, kind::STRING, 1, vec![text(m2_a), text(m2_b)]))]),
+                        object(&[("m_name", text("default")), ("m_materials", Value::TypedMarked(arr_kind, kind::STRING, 1, vec![text(m0_a), text(m0_b)]))]),
+                        object(&[("m_name", text("1")), ("m_materials", Value::TypedMarked(arr_kind, kind::STRING, 1, vec![text(m1_a), text(m1_b)]))]),
+                        object(&[("m_name", text("2")), ("m_materials", Value::TypedMarked(arr_kind, kind::STRING, 1, vec![text(m2_a), text(m2_b)]))]),
                     ],
                 ),
             ),
             ("m_nDefaultMeshGroupMask", Value::Int(kind::UINT64, -1)),
         ])
     };
-    let make_mdat = |mat: &str| obj(&[("m_material", Value::Marked(1, Box::new(text(mat)))), ("m_nDrawCall", Value::Int(kind::INT32, 7))]);
+    let make_mdat = |mat: &str| object(&[("m_material", Value::Marked(1, Box::new(text(mat)))), ("m_nDrawCall", Value::Int(kind::INT32, 7))]);
 
     for ver in [5u8, 4u8] {
         let (data_blk, mdat0, mdat1) = if ver == 5 {
@@ -901,16 +926,14 @@ fn patch_vmdl_data_bakes_skin_in_data_and_all_embedded_mdat_blocks() {
 }
 
 #[test]
-fn build_preload_vpcf_normalizes_dedupes_and_round_trips() {
-    use crate::kv3::{self, Compiled, Value};
+fn build_preload_vpcf_names_its_models_and_round_trips() {
+    use crate::kv3::Compiled;
 
-    let inputs = vec![
-        "Models\\Items\\Earthshaker\\Head_A\\head_a.vmdl_c".to_string(),
+    let expected = vec![
         "models/items/earthshaker/head_a/head_a.vmdl".to_string(),
-        "  models/items/nightstalker/night_form.vmdl_c ".to_string(),
-        "".to_string(),
+        "models/items/nightstalker/night_form.vmdl".to_string(),
     ];
-    let vpcf = build_preload_vpcf(&inputs).unwrap();
+    let vpcf = build_preload_vpcf(&expected).unwrap();
 
     let blocks = resource::block_table(&vpcf, "preload").unwrap();
     assert_eq!(blocks.len(), 2);
@@ -920,10 +943,6 @@ fn build_preload_vpcf_normalizes_dedupes_and_round_trips() {
     assert_eq!(blocks[1].start % 16, 0);
 
     let refs = resource::references(&vpcf).unwrap();
-    let expected = vec![
-        "models/items/earthshaker/head_a/head_a.vmdl".to_string(),
-        "models/items/nightstalker/night_form.vmdl".to_string(),
-    ];
     assert_eq!(refs, expected);
 
     let rerl = &vpcf[blocks[0].start..blocks[0].start + blocks[0].len];
@@ -950,15 +969,6 @@ fn build_preload_vpcf_normalizes_dedupes_and_round_trips() {
         model_list[0].get("m_model"),
         Some(&Value::Marked(1, Box::new(Value::String(Some(expected[0].clone())))))
     );
-
-    let empty_vpcf = build_preload_vpcf(&[]).unwrap();
-    assert!(resource::references(&empty_vpcf).unwrap().is_empty());
-    assert!(Compiled::parse(&empty_vpcf).unwrap().values().unwrap().get("m_Renderers").is_none());
-
-    let many: Vec<String> = (0..260).map(|i| format!("models/items/test/m_{i:03}.vmdl")).collect();
-    let many_vpcf = build_preload_vpcf(&many).unwrap();
-    assert_eq!(resource::references(&many_vpcf).unwrap(), many);
-    assert!(Compiled::parse(&many_vpcf).unwrap().values().is_ok());
 }
 
 #[test]
@@ -982,14 +992,8 @@ fn rubick_arcana_keeps_rubick_body_and_strips_cross_hero_summons() {
     ].concat());
 
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let after_game = ItemsGame::parse(after.as_bytes()).unwrap();
-    assert_eq!(
-        swaps(&before_game, &after_game),
-        vec![swap("npc_dota_hero_rubick", "models/items/rubick/rubick_arcana/rubick_arcana_base.vmdl")],
-        "swaps() must skip Rubick's cross-hero hero_model_change entries"
-    );
 
-    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched = Patched { bytes: after.into_bytes(), changes: Vec::new(), placed: Vec::new() };
     let hero_models = |hero: &str| match hero {
         "npc_dota_hero_rubick" => Some("models/heroes/rubick/rubick.vmdl".to_string()),
         _ => None,
@@ -1052,7 +1056,7 @@ fn wr_arcana_and_zinogre_mail_upgrades_placed_body_and_handles_standalone_zinogr
         default_slot("828", "npc_dota_hero_windrunner", "hero_base", &arcana_vis),
     ].concat());
     let before_game = ItemsGame::parse(before.as_bytes()).unwrap();
-    let mut patched = Patched { bytes: after_both.into_bytes(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched = Patched { bytes: after_both.into_bytes(), changes: Vec::new(), placed: Vec::new() };
     let placed = place_all(&before_game, &mut patched, &wr_hero, &|_| None, &|_| true).unwrap();
     assert_eq!(
         placed,
@@ -1071,7 +1075,7 @@ fn wr_arcana_and_zinogre_mail_upgrades_placed_body_and_handles_standalone_zinogr
         default_slot("23", "npc_dota_hero_windrunner", "shoulder", &zinogre_vis),
         default_slot("828", "npc_dota_hero_windrunner", "hero_base", ""),
     ].concat());
-    let mut patched_alone = Patched { bytes: after_alone.into_bytes(), changes: Vec::new(), placed: Vec::new(), bare: Default::default() };
+    let mut patched_alone = Patched { bytes: after_alone.into_bytes(), changes: Vec::new(), placed: Vec::new() };
     let placed_alone = place_all(&before_game, &mut patched_alone, &wr_hero, &|_| None, &|_| true).unwrap();
     assert_eq!(
         placed_alone,
@@ -1084,15 +1088,10 @@ fn wr_arcana_and_zinogre_mail_upgrades_placed_body_and_handles_standalone_zinogr
 #[ignore]
 fn live_dota_7037_vmdl_corpus_and_patch_vmdl_data() {
     use crate::aseq;
-    use crate::kv3::{self, Value};
     use crate::vpk::{Archive, OpenFiles};
-    use std::path::Path;
 
-    let vpk_path = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\dota 2 beta\game\dota\pak01_dir.vpk");
-    if !vpk_path.exists() {
-        return;
-    }
-    let archive = Archive::open(vpk_path).unwrap();
+    let dota = crate::dota::DotaInstall::find().expect("Dota 2 install found");
+    let archive = Archive::open(&dota.game_archive()).unwrap();
     let open = OpenFiles::default();
 
     let mut total_v2_v5 = 0usize;

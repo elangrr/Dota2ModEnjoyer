@@ -25,6 +25,32 @@ pub fn effect_search_id() -> egui::Id {
     egui::Id::unique("effect_search")
 }
 
+pub fn type_to_search(ctx: &egui::Context, search: &mut String) {
+    if ctx.memory(|memory| memory.top_modal_layer().is_some()) {
+        return;
+    }
+    let (typed, erased, escaped) = ctx.input(|input| {
+        let typed = input.events.iter().any(|event| matches!(event, egui::Event::Text(text) if !text.trim().is_empty()));
+        (typed, input.key_pressed(egui::Key::Backspace), input.key_pressed(egui::Key::Escape))
+    });
+    let has_focus = |id| ctx.memory(|memory| memory.has_focus(id));
+    let focus = |id| ctx.memory_mut(|memory| memory.request_focus(id));
+    let browsing = ctx.read_response(effect_search_id()).is_some();
+    let on_page = has_focus(search_id()) || (escaped && ctx.read_response(search_id()).is_some_and(|field| field.lost_focus()));
+    let for_effects = browsing && !on_page;
+    if escaped && !for_effects && !egui::Popup::is_any_open(ctx) {
+        if browsing && !search.is_empty() {
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            focus(search_id());
+        }
+        search.clear();
+    }
+    let field = if for_effects { effect_search_id() } else { search_id() };
+    if (typed || (erased && (for_effects || !search.is_empty()))) && !has_focus(field) {
+        focus(field);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Open {
     pub hero: Option<String>,
@@ -62,11 +88,7 @@ pub fn theme_switch(ui: &mut Ui) -> Option<Theme> {
             ui.painter().rect_filled(half, CornerRadius::same(11), theme::card());
             ui.painter().rect_stroke(half, CornerRadius::same(11), Stroke::new(1.0, theme::line()), StrokeKind::Inside);
         }
-        let color = match (on, response.hovered()) {
-            (true, _) => theme::text(),
-            (false, true) => theme::text(),
-            (false, false) => theme::text_dim(),
-        };
+        let color = if on || response.hovered() { theme::text() } else { theme::text_dim() };
         icons::paint(ui.painter(), icon, Rect::from_center_size(half.center(), vec2(14.0, 14.0)), color);
         if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked() && !on {
             asked = Some(look);
@@ -114,21 +136,6 @@ impl HeroNames for UpperNames {
     }
 }
 
-pub(super) fn hero_index(catalog: &Catalog, id: &str) -> Option<usize> {
-    if !catalog.hero_index.is_empty() {
-        let entry = if id.bytes().all(|byte| !byte.is_ascii_uppercase()) {
-            catalog.hero_index.get(id)
-        } else {
-            catalog.hero_index.get(&id.to_ascii_lowercase())
-        };
-        return match entry.copied() {
-            Some((true, index)) if index < catalog.heroes.len() => Some(index),
-            _ => None,
-        };
-    }
-    catalog.heroes.iter().position(|hero| hero.id.eq_ignore_ascii_case(id))
-}
-
 pub(super) const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
@@ -161,8 +168,6 @@ pub(super) fn catalog_fingerprint(catalog: &Catalog) -> u64 {
     fnv1a_u64(&mut hash, catalog.heroes.len() as u64);
     fnv1a_u64(&mut hash, catalog.plain_heroes.as_ptr() as u64);
     fnv1a_u64(&mut hash, catalog.plain_heroes.len() as u64);
-    fnv1a_u64(&mut hash, catalog.every_hero.as_ptr() as u64);
-    fnv1a_u64(&mut hash, catalog.every_hero.len() as u64);
     fnv1a_u64(&mut hash, catalog.world.as_ptr() as u64);
     fnv1a_u64(&mut hash, catalog.world.len() as u64);
     fnv1a_u64(&mut hash, catalog.rarities.as_ptr() as u64);
@@ -178,17 +183,20 @@ pub(super) fn catalog_fingerprint(catalog: &Catalog) -> u64 {
     hash
 }
 
-fn hero_at(catalog: &Catalog, slot: (bool, usize)) -> Option<&Hero> {
-    if slot.0 { catalog.heroes.get(slot.1) } else { catalog.plain_heroes.get(slot.1) }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CatalogStamp {
+    fingerprint: u64,
+    lang: &'static str,
 }
 
-fn sorted_hero_slots(catalog: &Catalog) -> Vec<(bool, usize)> {
-    let mut slots: Vec<(bool, usize)> = (0..catalog.heroes.len())
-        .map(|index| (true, index))
-        .chain((0..catalog.plain_heroes.len()).map(|index| (false, index)))
-        .collect();
-    slots.sort_by_cached_key(|&slot| hero_at(catalog, slot).map_or_else(String::new, |hero| hero.name.to_lowercase()));
-    slots
+impl CatalogStamp {
+    fn of(catalog: &Catalog) -> CatalogStamp {
+        CatalogStamp { fingerprint: catalog_fingerprint(catalog), lang: crate::lang::current().code }
+    }
+}
+
+fn hero_at(catalog: &Catalog, slot: (bool, usize)) -> Option<&Hero> {
+    if slot.0 { catalog.heroes.get(slot.1) } else { catalog.plain_heroes.get(slot.1) }
 }
 
 #[derive(Debug, Default)]
@@ -210,32 +218,16 @@ impl HeroSearchCache {
             self.search.push_str(trimmed);
             self.indices.clear();
             let wanted = trimmed.to_lowercase();
-            let fallback;
-            let ordered: &[(bool, usize)] = if !catalog.all_hero_order.is_empty() {
-                &catalog.all_hero_order
-            } else {
-                fallback = sorted_hero_slots(catalog);
-                &fallback
-            };
-            if wanted.is_empty() {
-                for &slot in ordered {
-                    if let Some(hero) = hero_at(catalog, slot)
-                        && keep(hero)
-                    {
-                        self.indices.push(slot);
-                    }
-                }
-            } else {
-                let mut fitting: Vec<(u8, (bool, usize))> = ordered
-                    .iter()
-                    .filter_map(|&slot| {
-                        let hero = hero_at(catalog, slot)?;
-                        keep(hero).then(|| Some((hero.fits(&wanted)?, slot))).flatten()
-                    })
-                    .collect();
-                fitting.sort_by_key(|(fit, _)| *fit);
-                self.indices.extend(fitting.into_iter().map(|(_, slot)| slot));
-            }
+            let mut fitting: Vec<(u8, (bool, usize))> = catalog
+                .all_hero_order
+                .iter()
+                .filter_map(|&slot| {
+                    let hero = hero_at(catalog, slot)?;
+                    keep(hero).then(|| Some((hero.fits(&wanted)?, slot))).flatten()
+                })
+                .collect();
+            fitting.sort_by_key(|(fit, _)| *fit);
+            self.indices.extend(fitting.into_iter().map(|(_, slot)| slot));
         }
         self.indices.iter().filter_map(|&slot| hero_at(catalog, slot)).collect()
     }
@@ -274,6 +266,19 @@ pub fn fits(name: &str, wanted: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn page_frame(ctx: &egui::Context, screen: Rect, events: Vec<egui::Event>, mut draw: impl FnMut(&mut Ui)) -> f32 {
+        let mut overflow = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                let right_limit = ui.max_rect().right();
+                draw(ui);
+                overflow = ui.min_rect().right() - right_limit;
+            });
+        });
+        out.textures_delta.clear();
+        overflow
+    }
 
     #[test]
     fn searching_ignores_upper_and_lower_case() {
@@ -345,6 +350,7 @@ mod tests {
 
         let before_ptr = (&*catalog) as *const Catalog as usize;
         *catalog = Catalog { heroes: vec![hero("sven", "Sven", &[])], ..Catalog::default() };
+        catalog.rebuild_indexes();
         assert_eq!((&*catalog) as *const Catalog as usize, before_ptr);
         let replaced: Vec<&str> = cache.get(&catalog, "", 2, |_| true).into_iter().map(|h| h.id.as_str()).collect();
         assert_eq!(replaced, ["sven"]);

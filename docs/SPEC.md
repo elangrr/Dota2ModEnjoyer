@@ -43,12 +43,15 @@ Nothing else under the Dota folder is written. Our own files live in
 | `picks.json` | What the player picked, and whether the picks are put away (3.12) |
 | `state.json` | What was last put in the game, for which game build (3.12) |
 | `settings.json` | What the app remembers about itself: that the notice and tour were seen (`notice_accepted`, `tour_seen`), a Dota folder pointed out by hand (`dota_folder`), the last Dota folder found automatically (`last_found_dota`), the window look, language, plain-window switch, startup page and minimize-on-Play (`theme`, `language`, `no_glass`, `startup_tab`, `minimize_on_play`, 3.13, 3.28), launch options, graphics API, custom launch flags and low-end PC mode (`launch_map_dota`, `launch_novid`, `launch_high`, `launch_console`, `launch_nojoy`, `graphics_api`, `custom_launch`, `low_end`, 3.18), in-game shop builds (`shop_builds`, 6.6), automatic mending, automatic updates and the version whose news was last shown (`auto_mend`, `auto_update`, `seen_version`, 3.27, 4.2), and the Draft page choices (`draft_rank`, `draft_role`, `draft_style`, `draft_mode`, `draft_heroes`, `draft_all_heroes`, 5.3, 5.5, 5.9) |
-| `presets.json` | The picks a player kept under a name in the app (3.13) |
+| `settings.unread-<time>.json` | A settings file that was damaged or could not be read, kept when new settings were first saved in its place (3.12) |
+| `presets.json` | The picks a player kept under a name in the app, and optionally which heroes get event effects, emblems and walk trails (`effects_for`, 3.13) |
+| `recent.json` | Up to eight previous nonempty selections, the last full install, eight recent tests and eight recent regular Play/apply runs with build, shop-guide state, app version and Worked/Crashed marks (3.12) |
+| `compat_snapshot.json` | Last-known pick labels and Dota build/archive stamp so update-driven removals, style resets and cleared effects can still be named after a restart (3.12) |
 | `crash.txt` | What made the app close, when something went wrong inside it; read and taken away at the next start (3.13) |
 | `trying-glass` | Written while starting with frosted glass and deleted on the second frame, once the first paint completes; if left behind by a native crash, the next start switches to a plain window (3.13) |
 | `draft.json` | The numbers of the draft helper as they were last fetched (5.4) |
 | `builds.json` | The builds of the build helper as they were last fetched (6.4) |
-| `catalog_<build>_<language>_v3.bin` | Cached catalogue for one game build and language, checked by archive size, timestamp, `CACHE_SCHEMA_FINGERPRINT` (`0x444D_4507` mixed with `CARGO_PKG_VERSION`) and CRC32 and rebuilt whenever the archive, rules or app version changes (3.11) |
+| `catalog_<build>_<language>_v3.bin` | Cached catalogue for one game build and language, checked by archive size, timestamp, `CACHE_SCHEMA_FINGERPRINT` (`0x444D_450D` mixed with `CARGO_PKG_VERSION`) and CRC32 and rebuilt whenever the archive, rules or app version changes (3.11) |
 | `backup\<game build>\` | The two game files as Valve shipped them |
 
 One more file is written, and only when the player asks for it: the app's own program file,
@@ -702,8 +705,8 @@ v5), and particle systems (`.vpcf_c`) can reference models with a specific `m_nS
 `C_OP_RenderModels`. When checking whether an item or style is whole (`Wholeness::check_with_skin`
 and `check_batch_with_skins`), the checker propagates the active `visuals.skin` or style `skin` and
 walks only the material paths belonging to that skin instead of flagging unused skins' missing
-materials, falling back to the full `RERL` list whenever `m_materialGroups` is absent or the skin
-index is out of range.
+materials, falling back to the full `RERL` list whenever `DATA` cannot be read,
+`m_materialGroups` is absent or the skin index is out of range.
 
 A few files are not where they are named, and are one folder name away. Tyrian Latticean
 Hierarchy (34620) names `particles/econ/items/nyx_assassin/nyx_ti9_immortal/nyx_ti9_tyrian_carapace_hit.vpcf`,
@@ -847,10 +850,15 @@ and the normal verification and installation steps. For picks that edit items, f
    looks. The rule is in section 3.3; a style other than the first is worked in as section 3.4
    describes.
 4. Everything outside the rewritten blocks is copied byte for byte.
-5. Check the result: it parses, it has the same number of items and sets, and each rewritten item
-   is still the default of its slot, with its own name, prefab and heroes, names the picked
-   item's model, and holds as many gems as it was given (3.3). Step 7 then has a default item
-   of a hero name its own model again, and checks that too.
+5. Check each rewritten block where it stands in the result. No item may be rewritten twice, and
+   the block has to be sound KeyValues between its own braces. The item has to be still the
+   default of its slot, with its own name, prefab and heroes, and to name the model meant for it.
+   Where it took another item's looks it has to hold as many gems as it was given (3.3). An item
+   that no pick rewrites, and that only has to go with a new model or body (`skip_model_combine`,
+   3.24), is checked for its name and that mark. All of this is done once, after step 7 has put
+   the models and bodies in place and has had default items of heroes name their own models
+   again. Everything outside these blocks is the copy of step 4, so the whole is not parsed again
+   and its items and sets are not counted.
 6. Look for every model, effect and map the rewritten items name. If the game lacks an item's
    `model_player`, stop, because the item could not be shown. Other missing files are reported
    and do not stop anything; Valve's own data names a few files the game never shipped. A
@@ -1031,7 +1039,8 @@ style of Invoker's Dark Artistry Hair).
 
 A round of `try-all` holds one pick for every slot at once. Picks that are fine one at a time
 and fail together are reported as a failure of their own. If any pick fails, `try-all` ends with
-an error, and a release stops there.
+an error, and a release stops there. The same goes for a kind of trees or a look for the map that
+the app offers. One whose files are gone is not offered: that is said, and fails nothing.
 
 ### 3.6 Enable
 
@@ -1082,9 +1091,21 @@ The tool decides what state the game is in from the files alone:
 - Prepare the new package and its loose shop guides together under `game\mod_enjoyer.dme-work`.
   Check the directory, every data block and entry, and the guide contents. Check Dota, Steam,
   the build, the archive stamp and both configuration files again before switching folders.
+- Before that, hold the game's item database against the CRC32 its archive lists for it. A damaged
+  one is an error, and no package is made of it. The catalogue may have come from its cache
+  (3.11), and says nothing about the archive as it is now.
 - Keep the previous folder until the settings and state are written. If the switch fails,
-  roll back when safe. If the app stops mid-switch, the next operation that writes checks
-  the generation in `state.json` to decide which folder to keep.
+  roll back when safe. If the app stops mid-switch, the next operation that writes keeps the
+  new folder only if it is the one `state.json` records: by its generation, which the working
+  folder has in a file `generation`, or by the fingerprint of its package where that file is
+  gone. Otherwise the previous folder goes back. Where that is a link or a file and not a
+  folder, the operation stops and says so.
+- That operation then clears the working folder of what the app puts there: the two folders, the
+  file `generation`, and its temporary file (`generation.1234.0.dme-tmp`), which is all there is
+  if the app stopped while writing it. Files of anybody else's stay, and are in nobody's way. A
+  working folder that is itself a link is taken away, and what it points to is left alone. A
+  state file or a package that cannot be read just then is not taken for a damaged one: the
+  operation stops, and can be tried again.
 - Never write a game file in place: write a temporary file next to it, then rename. The
   temporary file's name has the number of the process that writes it
   (`dota.signatures.1234.dme-tmp`), so that two programs writing one file at once never
@@ -1137,7 +1158,8 @@ the names and the list of files in the archive. Only what the tool can really sh
   picked for a slot the hero has no more would show nowhere. A hero's own slots come first, in
   the order of its file, which is that of Dota's loadout; then its slots for ability effects
   (below), then the choice of a persona (`persona_selector`) and the persona's slots. A hero
-  whose file cannot be read has the slots the item database gives it, in the database's order.
+  whose file the game lacks, or ships broken, has the slots the item database gives it, in the
+  database's order.
 - A hero's slot is called what its file calls it (2.10), or else what such a slot is called on
   any hero (2.8). Where a file gives two of the hero's slots one name, as it gives both of
   Alchemist's heads, the one that has another name on any hero goes by that ("Body - Head"). A
@@ -1191,10 +1213,10 @@ the names and the list of files in the archive. Only what the tool can really sh
   in Dota: a file it names, or one such a file is made of for its active skin (2.13), that the
   game has in neither archive (skipping Valve's dead Reborn sentinel
   `particles/reftononexistentsystem/`); or, for one map effect, fog that shows checkered (3.20).
-  `required_arcana_level` blocks are resolved at build time (2.12) and no longer trigger a warning.
-  On build 7035 that leaves 0 world file warnings, 0 arcana-level warnings, 8 hero file warnings
-  for files Valve deleted, and 1 checkered-fog warning. `dme dev catalog` lists the files that
-  are gone.
+  `required_arcana_level` blocks are resolved at build time (2.12), so there is no warning for them.
+  On build 7035 that leaves 0 world file warnings, 8 hero file warnings for files Valve deleted,
+  and 1 checkered-fog warning. `dme dev catalog` lists the files that are gone, and warns where one
+  could not be read, as the list is not complete then.
 - At the very top of World (`Group::HeroOverlays`, ahead of the game's own world slots in
   `Group::Worn`) come the slot for walk trails (`trail`, `world[0]`, 3.19), with the 36 curated
   Ethereal aura and hero fire or footprint trails whose compiled particle files the archive
@@ -1230,13 +1252,22 @@ the names and the list of files in the archive. Only what the tool can really sh
   6. the picture of the Dota item whose effect it is.
 
   The levels of an event have no pictures of their own. Binary catalog caches (`catalog/cache.rs`)
-  embed `CACHE_SCHEMA_FINGERPRINT` (`0x444D_4507` mixed with `CARGO_PKG_VERSION`) in the 44-byte
-  header (encoding `StyleEntry.color`, `Effect.colorable`, and `Effect.default_color`) so any
-  thumbnail, colour swatch or catalog rule change invalidates older caches automatically.
+  embed `CACHE_SCHEMA_FINGERPRINT` (`0x444D_450D` mixed with `CARGO_PKG_VERSION`) in the 44-byte
+  header (encoding `StyleEntry.color`, `Effect.colorable`, `Effect.default_color` and the number of
+  a persona, `Entry.persona`) so any thumbnail, colour swatch or catalog rule change invalidates
+  older caches automatically.
 - Last come the two experiments: the slot for other trees (3.17), with the kinds the game has
   every material of, and the slot for another look of the map (3.20), with the map effects the
   game has the material of.
 - A slot says which other heroes share its default item (2.6).
+
+The item database, the files of names and the heroes' files are read whole and held against the
+CRC32 the archive lists for each. One that cannot be read, or is damaged, is an error, and no
+catalogue is made: saved picks are settled against it (3.12), and one made of a part of the files
+would take some of them for gone. One that the archive does not list is done without. A model or an
+effect that is there and cannot be read takes nothing off the lists, and does not count as gone
+(2.13). Where the archive of `game\core` cannot be read, nothing is said to be gone at all. Such a
+catalogue is used and not cached, so that the next start reads the files again (`Catalog::unread`).
 
 On build 6973 that is 125 heroes with 731 slots, 10,693 items and 1,915 sets, and 19 world slots
 with 2,728 items; 526 items have styles to choose from. After those come the slot for emblems,
@@ -1268,8 +1299,9 @@ Two files keep apart what the player wants and what is in the game.
 - `picks.json` holds the player's picks, at most one for a slot. Putting a set on a hero is one
   pick per piece; a set the hero was wearing completely is taken off first, so that going from set
   to set leaves no stray pieces. A persona and what its hero wears of its own take each other's
-  place (3.22). The file also says whether the picks are put away (`"off": true`), and which
-  heroes get the effects of events and an emblem where that is not every hero (3.21).
+  place, and so do two personas of one hero (3.22). The file also says whether the picks are put
+  away (`"off": true`), and which heroes get the effects of events and an emblem where that is not
+  every hero (3.21).
 - `state.json` is written when a package is. It holds the picks in the package, the game build it
   was made from, the number of the rewrite rules it was made by, which heroes got the effects
   of events, the tag of any in-game shop builds (`shop_builds_tag`, 6.6), and the byte length and
@@ -1279,7 +1311,7 @@ Two files keep apart what the player wants and what is in the game.
   without bumping `ClientVersion` or resetting `gameinfo_branchspecific.gi`. The app's background
   worker (`worker.rs`) also stamps all numbered `pak01_*.vpk` chunks under `game\mod_enjoyer` so
   changes to the package can be noticed. The rewrite-rules number goes up whenever sections 3.3,
-  3.4, 3.14 to 3.26 or 6.6 change what is written for the same picks. It is 29 now.
+  3.4, 3.14 to 3.26 or 6.6 change what is written for the same picks. It is 31 now.
   The last write records the installation generation and the verified package fingerprint.
   Play checks the contents and compares that fingerprint before reusing the package.
   The first Play after upgrading from a version without a fingerprint rebuilds it.
@@ -1317,6 +1349,33 @@ A damaged picks or presets file stops normal startup. The player can retry, use 
 `.previous.json` copy if available, or start fresh. Recovery saves the damaged bytes separately
 before replacing the file. A normal save keeps the previous readable copy.
 
+Without its settings the app begins nothing, for they may name another Dota folder than the one it
+finds by itself. A missing file means that there are none yet. One that another program holds is
+waited for as the app starts, for half a second, before there is a window. Where it still cannot be
+read, or is damaged, the window opens on a page of its own (`App::without_settings`): no Dota folder
+is opened, nothing is read or written there, and the file is looked at again every second. Once it
+can be read, the app starts by it as at any other start, without a click. A file that is moved away
+or deleted meanwhile does not make it a first start: the app goes on waiting, for the file or for the
+player's answer. The page asks nothing for the first three seconds where another program holds the
+file, and asks at once otherwise. It says that the file may be in use or damaged, shows the Dota
+folder that was found, which the player can change, and offers to go on with the default settings.
+
+A click on that looks at the file once more, and it is used if it can be read by then. Otherwise the
+app starts with the defaults in the folder that is shown. A folder the player put there has to be one
+of Dota's, and is kept as their choice. What was in the file is never thrown away
+(`Settings::save`):
+
+- A damaged file, or one that Windows does not let the app read, is renamed to
+  `settings.unread-<time>.json`, and a new one is written.
+- Where there is no file any more, a new one is written.
+- One that another program still has in use is left as it is, and the player is told that the
+  settings are not saved. That run goes on with the defaults, and the app puts nothing back in by
+  itself (3.27), as the settings may say not to. Whenever the player changes a setting and the file
+  can be read by then, what they changed since the click goes on top of what is in it. The rest of
+  the file stays, and is in use from the next start on.
+
+What the app saves by itself as it starts never goes over a file that could not be read.
+
 Going back to normal Dota restores the game's files (3.7) and puts the picks away. Picks that
 are put away are kept and nothing more: nothing is picked, in the game or in the app, and Play
 starts normal Dota. They come back, exactly as they were, with one click in the app ("Bring
@@ -1327,7 +1386,8 @@ picks there is nothing to put away.
 My picks compares the current selection with the last applied slots. A change of color, style,
 effect or item in one slot counts once. The list of heroes receiving World effects is reported
 separately. Check and apply uses the same preparation and checks as Play with launch disabled.
-The World page uses the same recipient list as Settings and shows the number of heroes reached.
+The World page uses the same recipient list as Settings and shows the number of heroes reached. A
+click on that number opens the same choice, which stays open while heroes are added and taken off.
 
 Help opens Check my setup. The file worker verifies the base archive directory checksums and
 the item database CRC. Steam handles full game verification. The worker also checks the active
@@ -1342,11 +1402,33 @@ The other modes omit one group at a time. Without hero picks, World effects rest
 heroes with picks keep their original recipients. A test never edits the saved selection,
 presets or guide switch. The test setup stays in the game until the next install or restore.
 
-The app keeps up to eight previous nonempty selections, the last nonempty regular install and
-eight recent tests in recent.json in its data folder. Only the player marks tests Worked or
-Crashed. History can restore the latest nonempty test marked Worked, the last full install or
-a previous selection. It checks picks against the current catalog and offers Undo. Restoring
-a selection leaves game files and the guide switch alone. Unreadable history is left in place.
+The app keeps up to eight previous nonempty selections, the last nonempty regular install,
+eight recent tests and eight recent regular Play or Check-and-apply runs (`plays`) in
+`recent.json` in its data folder, recording the Dota build, shop-guide flag, app version and
+whether the run was applied without starting Dota (`applied_only`). Only the player marks runs
+Worked or Crashed (clicking again clears the mark). History can restore the latest nonempty
+working run, any recorded run, the last full install or a previous selection, settling picks
+and effect recipients against the current catalog with Undo. Restoring a selection leaves game
+files and the guide switch alone. Unreadable history is left in place; history that could not
+be saved is saved with the next change. When any run is marked Crashed, `app/history/compare.rs`
+compares it locally against the closest run marked Worked on the exact same Dota build (never
+mixing builds or claiming causation), highlights differing picks, effective effect recipients,
+shop guides and app version, and suggests the next local test or File check.
+
+Before Play or Check and apply, `app/compatibility.rs` evaluates the current selection against
+the loaded catalog, an off-thread `PlacementIndex` extracted once per opened game archive, and
+the live Dota build/archive stamp. Blocking conflicts (mixing a persona with regular hero
+items, mixing two personas on one hero, shared default slots across two heroes, or duplicate
+slot picks) must be fixed before Play; non-blocking notices (competing hero body/form/summon
+or world unit models, competing hero body skins, World hero effects reaching no hero, duplicate
+colorable effect on both hero and slot, stale build/hotfix status, or pending placement checks)
+and individual missing-file/visual gaps stay separated and allow Play anyway / Apply anyway
+once acknowledged. The confirmation button in the pre-Play compatibility sheet enforces both
+`!has_blocking` and `facts.can_play()` so Steam updates, a running Dota or a busy worker still
+prevent applying and never acknowledge prematurely. Whenever the catalog reloads for a new Dota
+build or same-build hotfix, reconciliation compares active picks before settling against the
+previous catalog and `compat_snapshot.json` (written off-thread on edits) so removed items,
+reset styles and cleared effects are named for the player even across restarts.
 
 Play makes the game show the picks in use, writing only if it has to, and then starts the game.
 
@@ -1388,9 +1470,10 @@ files were read from, and when the look every 9 seconds finds another build and 
 with Dota's files, it reads them again (`App::read_again_after_an_update`): the catalog, the
 archive for the pictures, every picture anew, and the game's words for the Builds page when
 that is next shown. The picks are gone through as at a start, and one that names something the
-update took away is taken off and said. The page in view stays. Where reading does not work it
-is tried again at the next looks, three times for one build, and what was read before stays
-in use.
+update took away is taken off and said. The page in view stays. Where reading does not work, or the
+files read are of another build than the game's, it is tried again 10 seconds later, three times
+in all for one build, and what was read before stays in use. Where the files cannot be read as the
+app starts, they are read again in the same way, up to three times more.
 
 The game is started by running `steam.exe -applaunch 570` from the Steam folder (3.1). Steam does
 the starting, with the launch options set in Steam; the tool never runs or touches the game
@@ -1453,23 +1536,40 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
   the effect name (and chosen Prismatic colour name when set), the hero portrait or gem icon, and a
   click opens that hero's Whole sets view. A click on any pick opens its page, and its cross takes
   it off. Above the list are the presets:
-  picks kept under a name in `presets.json`, beside the app's settings. A click on a preset
-  picks what it has in the place of what is picked now, which can be undone. Items a Dota
-  update took away are left out and counted. The same name again takes the place of what was
-  kept under it. "Share" copies a share code of what is picked (3.23), and a right-click on a
-  preset shares it or forgets it. "Use a code" opens a box to paste a code in: it says what the
-  code has, and picks it, which can be undone, or keeps it as a preset.
+  picks kept under a name in `presets.json`, beside the app's settings, along with which heroes
+  get event effects, emblems and walk trails (`effects_for`; older presets and share codes omit
+  it and leave the current recipient list untouched). A click on a preset opens its preview card,
+  which lists its owners and counts, missing items, effect recipients, and how many current picks
+  it would add, change or take off, with **Use this preset** (which can be undone), **Replace
+  with my picks**, **Rename**, **Share** and **Forget** (with confirmation for replace and
+  forget). Items a Dota update took away are left out and counted; a preset with nothing left in
+  the game leaves current picks untouched. The same name again, whatever its capitals and spaces
+  around it in any alphabet, replaces the matching preset. "Share" copies a share code of what
+  is picked (3.23), and "Use a code" opens a box to paste a code in: it says what the code has,
+  and picks it, which can be undone, or keeps it as a preset.
 - Every page has one search box, and what is typed goes there without the box being clicked
-  first, whatever was clicked last. Escape empties it. On the grid of heroes the best fit comes
-  first: a hero whose short name was typed in full or whose name starts with what was typed,
-  then one with a word that starts with it, then one that has it anywhere (2.10). From the
-  third letter on, the grid also lists the items, sets and world slots whose names match what was
+  first, whatever was clicked last. Escape empties it. While the Special Effects browser (below)
+  is open, both are for the browser's own box, unless the page's box has the keyboard. Escape
+  empties the box it is for, then the browser's, and then closes the browser. A sheet in front of
+  the page has the keys to itself, so that Enter, Escape and Ctrl+Z change nothing behind it. On the grid of heroes the best fit comes first: a hero whose short name was typed in full or
+  whose name starts with what was typed, then one with a word that starts with it, then one that has
+  it anywhere (2.10). From the third letter on, the grid also lists the items, sets and world slots whose names match what was
   typed (so typing "trail", "walk", "ethereal", or "emblem" surfaces Walk trail and Emblem right
   away), wherever they are: the world's first, then each hero's, 120 at most. A click on one
   opens its page with its name typed in. Enter opens the first hero, or the first of those.
 - A tile of an item or a set shows a larger look while the pointer rests on it: the picture
   twice the size, the name in full, the rarity, the styles side by side or the pieces of the
-  set, and what may not show.
+  set, and what may not show. Clicking the tile's corner magnifying-glass button, right-clicking
+  any tile, or left-clicking a view-only item opens the cosmetic preview modal
+  (`views/loadout/preview.rs`) without altering `loadout`. It upgrades `_small` set portraits and
+  resolves style art (`_style_N` or piece style icons) with explicit provenance labels (`Style
+  art`, `Piece style icon`, `Representative art`, `Representative icon`) and distinct loading vs
+  missing states. Players can compare two styles side by side (`Compare styles` / `Single view`),
+  step through styles or walk-trail Prismatic colours with the Left and Right arrow keys, click
+  individual pieces in `Pieces in this set` (or return to `Full set`), and stage special effects
+  and Prismatic Gem colours (which render in-game rather than as live 3D particles). Escape
+  clears the inline effect search first, then closes the effect browser, then closes the modal;
+  only **Equip** / **Apply changes** mutates `loadout`.
 - Once an item is picked in a slot that has effects to put on it, or when Whole sets is open for
   a hero, a searchable Special Effects browser above the tiles chooses an effect, or removes it
   (3.15), with All, Hero and Courier category filters and vivid default-colour dots on colorable
@@ -1505,13 +1605,17 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
   details written in, for the player to read over and send; the app sends nothing. In what is
   copied and reported, the path of the player's own folders, which names their Windows account,
   is written `%USERPROFILE%`, however its letters are cased and whichever way its slashes
-  lean. The text is gone through letter by letter: a name with a letter that is two letters in
-  lower case, as the Turkish İ is, was passed over by counting letters, and went into a report
-  as it was (`report::starts_with`). What "Copy details" copies on the Draft and the Builds
-  page is written so too. Help has "Report a problem" at its end, for a report with only the
-  version written in. Taking several picks off at once can be undone from the same place. A
-  message that asks nothing of the player goes away by itself after 7 seconds, one with an
-  Undo after 12; one about something that went wrong, or about an update, stays until closed.
+  lean. The text is gone through letter by letter (`report::starts_with_tokens`), so that a name
+  with a letter that is two letters in lower case, as the Turkish İ is, is found as well. What
+  "Copy details" copies on the Draft and the Builds page is written so too. GitHub turns away an
+  address that is much too long, so a report's is kept within 6,000 characters. Where the details
+  do not fit, the longest lines are shortened first, down to 1,000 characters of the address each,
+  and only then are lines left out at the end. So an error that names a hundred files keeps its
+  start, and the report says that it was cut short. Help has "Report a problem" at its end, for a
+  report with only the version written in. Taking several picks off at once can be undone from the
+  same place, until the next change to the picks or to which heroes get the effects of events
+  (3.21). A message that asks nothing of the player goes away by itself after 7 seconds, one with
+  an Undo after 12; one about something that went wrong, or about an update, stays until closed.
 - Help says what a player cannot see for themselves (3.10), as a list of headings that each
   open on a click, and which version the app is.
 - In a build that looks for newer versions of itself, an Update button shows on the left side for
@@ -1558,9 +1662,18 @@ One copy of the app runs at a time for one data folder (`one_copy.rs`). Each cop
 picks once and saves all of them at every change, so two copies would each take away what was
 picked in the other. A copy holds a mutex of Windows' named after its data folder
 (`Local\Dota2ModEnjoyer-` and a hash of the folder's path). A second copy waits 300 ms for
-one that is closing, then brings the first one's window forward and closes. A copy that an
-update started waits up to 15 seconds, while the version it replaces closes. Windows lets the
-mutex go when a copy ends, however it ends.
+one that is closing, then looks for the first one's window for up to 5 seconds, as a copy that
+is just starting has none yet, brings it forward and closes. Where the first copy closes
+meanwhile, the second goes on in its place. Where no window is found, a box says that the app is
+open already and where to look for it. A copy that an update started waits up to 15 seconds, while
+the version it replaces closes. Windows lets the mutex go when a copy ends, however it ends.
+
+A window is known by a mark, a property of Windows' (`Dota2ModEnjoyer-data-folder`) that holds a
+hash of the data folder's path. So a copy whose file has another name, such as
+`Dota2ModEnjoyer (1).exe`, finds it, and the window of a copy with another data folder is left
+alone. Versions up to 1.3.1 do not mark their window. It is known by its title and the name of its
+program: that of the second copy, or the app's own as a browser numbers a second download and as an
+update renames the version before it (`.old`).
 
 For testing, the app can work itself and take a picture of its own window, which stays off screen
 meanwhile. Nobody's screen is captured.
@@ -1655,7 +1768,8 @@ After the rewrite each default item is checked as in 3.2 and, on top of that, ha
 many blocks marked with each slot's number as are left of those added for it once everything
 else is done to it. The effects of events come last, and a block of theirs takes the place of
 an ability's effect for the same thing (3.16), as with Tinker's Mecha Boots of Travel Mk III
-and a teleport.
+and a teleport. The blocks are not counted where 3.24 or 3.26 took some out of the item or
+rewrote them.
 
 What follows from this:
 
@@ -1724,14 +1838,13 @@ sets or via `dme apply <hero>.hero_effect=<id>` or `<hero>.hero_effect=<id>:<sty
 the virtual per-hero slot `apply::HERO_EFFECT_SLOT` (`"hero_effect"`) with the
 `attribute_controlled_attached_particles` numeric id as `item` and an optional Prismatic Gem colour
 index (`0` for signature default, `1` to `16` for `trails::PRISMATIC_COLORS`) as `style`. In
-`Loadout`, a `hero_effect` pick and its Prismatic colour (`hero_effect_style`,
-`hero_effect_with_style`, `set_hero_effect_with_style`) survive switching sets and switching
-between normal slots and personas, are cleared by resetting the hero (`clear_owner`), and
-round-trip through share codes as `<hero>.hero_effect=<id>` or `<hero>.hero_effect=<id>:<style>`
-(3.23). When building the package, `Engine::apply_with` loads `HeroFiles` whenever any
-`hero_effect` pick is present, and `apply::prepare_for` attaches it via binary-aware carrier
-selection (`hero_effect_carrier`) into `Plan::extra_effects` (emitted even when `Plan::look` is
-`None`):
+`Loadout`, a `hero_effect` pick and its Prismatic colour (`hero_effect_with_style`,
+`set_hero_effect_with_style`) survive switching sets and switching between normal slots and
+personas, are cleared by resetting the hero (`clear_owner`), and round-trip through share codes as
+`<hero>.hero_effect=<id>` or `<hero>.hero_effect=<id>:<style>` (3.23). When building the package,
+`Engine::apply_with` loads `HeroFiles` whenever any `hero_effect` pick is present, and
+`apply::prepare_for` attaches it via binary-aware carrier selection (`hero_effect_carrier`) into
+`Plan::extra_effects` (emitted even when `Plan::look` is `None`):
 
 - For courier ethereal auras (`effect.is_for_couriers()`, which attach to the hero via
   `CP0:parent`), `hero_effect_carrier` reuses `emblem_carriers_with_personas` (3.19: preferring
@@ -2146,8 +2259,9 @@ items for can be chosen, also one with nothing to pick, such as Kez and Largo on
 choice is kept with the picks and outlives them. Putting picks away or forgetting them leaves it as it
 is. Where the effects of events or an emblem are picked and the choice reaches no hero (the
 heroes picked for, with nothing picked for a hero, or an empty list), the app says so, and so
-does `dme apply` or `dme play` (3.13). It is compared, like the picks, to decide whether Play has to write (3.12). `dme
-effects-for` says or changes it; the app has it in its settings.
+does `dme apply` or `dme play` (3.13). It is compared, like the picks, to decide whether Play has
+to write (3.12). `dme effects-for` says or changes it; the app has it in its settings and on the
+World page.
 
 It cannot be narrowed down to the player's own hero in a match. The files are read when Dota
 starts, before a hero is picked, and nothing in a block of `visuals` can say "the player's own
@@ -2173,7 +2287,8 @@ hero's model is (Juggernaut's, in `hero_base`, 3.3):
    are mirrored onto an always-worn hero default slot so they also take effect online.
 2. Picking a persona set or any `*_persona_N` piece automatically includes and activates the
    hero's matching `persona_selector` item (27 of 30 persona sets in `items_game.txt` omit
-   `persona_selector`), even when the player does not own the persona.
+   `persona_selector`), even when the player does not own the persona. The matching one is the
+   item whose block of type `persona` has the number `N`, wherever it is in the list.
 3. Each of the persona's slots that stands in for a slot the hero wears things in (3.19 says
    which those are) gives its part: what is picked for the persona's slot, or else that slot's
    default item. The part goes on the default item of the hero's slot it stands in for, as
@@ -2195,6 +2310,19 @@ hero's model is (Juggernaut's, in `hero_base`, 3.3):
 A persona (or any `*_persona_N` slot) takes the place of what its hero wears, so a pick for one of
 those slots, or for `hero_base`, cannot go with it and is refused; `picks.json` keeps only the
 later of the two (3.12). The persona's own default items are left as they are.
+
+In the app a hero has one persona at a time. A piece, a set, a preset or a share code of another
+persona of the hero's brings that one and takes the pieces of the one before off, and so does
+picking the other persona itself. Where the persona a piece belongs to is not listed, none is
+chosen for it. No hero had two personas on build 7049.
+
+A persona is taken off with all its pieces, as Play would put it on again for any one of them (step
+2). "Default" on the page of `persona_selector`, the cross of that row and the cross under "My picks"
+all do so (`Loadout::take_off`). What else the hero has picked stays, its own ability effects among
+it. A piece is taken off alone, and the persona stays. Picks saved by older versions can have pieces
+without the persona. Its row then says "Mixed pieces" and has a cross, and "Default" is not marked as
+picked but takes the pieces off. Which persona it is, is not said, as there can be pieces of two;
+Play refuses those.
 
 It is not known whether a model put on a default item this way shows in a match on Valve's
 servers. Juggernaut's arcana showed so; a persona is a larger change.
@@ -2232,8 +2360,8 @@ is said to be from a newer version. What a code unpacks to may be 1 MB at most.
 The app checks a code's picks against the player's own game as it checks a preset's (3.12):
 items the game does not have are left out and counted, and a style that is gone goes back to
 the item's first. Picking what a code has puts each pick in its slot, taking the place of what
-was picked there and of what heroes that share its default item had picked; the other picks
-stay. That can be undone.
+was picked there, of what heroes that share its default item had picked, and of what cannot go
+with a persona (3.22); the other picks stay. That can be undone.
 
 ### 3.24 The picked model where the default's own is
 
@@ -2303,8 +2431,8 @@ handles). When `particles.dll` loads that system via `BlockingLoadResourceByName
 `LoadManifest`, every listed `.vmdl_c` is loaded synchronously from VPK and stays `RESIDENT`,
 healing even previously poisoned stubs.
 
-The result is read back: it has as many items and sets, and each default item names its own
-model where one was put.
+The check of 3.2 (step 5) comes after this. It also refuses a default item that does not name its
+own model where one was put.
 
 Left as 3.3 has it:
 
@@ -2388,8 +2516,8 @@ of a hero on its own: 321 of the 331 swaps are made. **(to confirm in a match)**
 Some items swap a hero's whole body, a hero summon, or a world ward/courier for another model,
 and the server decides those models the way it decides sounds (3.25). Moreover, leaving an
 unprecached `models/items/...` path in `entity_model`'s `modifier` makes the client render a red
-`ERROR` online (seen on Windranger Arcana and Phoenix Supernova). `bodies::place_all` handles all
-four kinds of blocks in `visuals`:
+`ERROR` online (seen on Windranger Arcana and Phoenix Supernova). `bodies::rewrite_visuals` handles
+all four kinds of blocks in `visuals`:
 
 - `entity_model` whose `asset` is a hero, as `npc_dota_hero_nevermore`: the hero's body. Arcanas
   (Demon Eater, Manifold Paradox, Compass of the Rising Gale, Axe Unleashed's bare body), personas
@@ -2402,9 +2530,11 @@ four kinds of blocks in `visuals`:
   `npc_dota_warlock_golem`, `npc_dota_visage_familiar`, `npc_dota_shadow_shaman_ward`, etc.) or
   world ward/creep/structure/Roshan (`npc_dota_observer_wards`, `npc_dota_sentry_wards`,
   `radiant_creeps`, `dota_goodguys_tower4_top`, etc.), resolved to its precached default model via
-  `scripts/npc/npc_units.txt` (`UnitFiles` and `bodies::resolve_target`'s `lookup_unit_model`
-  fallback, normalizing `dota_*` to `npc_dota_*`, `_top`/`_mid`/`_bot` lane suffixes, and tiered
-  unit names so all Tier-4 tower blocks resolve and place).
+  `scripts/npc/npc_units.txt` (`UnitFiles::model`). A name that the file does not have is looked
+  for with or without `npc_` in front, without its lane (`_top`, `_mid`, `_bot`), with a 1 or no
+  number at its end, and without what marks a scepter's or a greater unit; an eidolon is the lesser
+  one. A name with a lane that is not found so is looked for in all of these ways once more without
+  the lane. All Tier-4 tower blocks resolve and place.
 - `courier` and `courier_flying` on the world courier default item, placed at Valve's default
   courier paths (`models/props_gameplay/donkey*.vmdl`).
 
@@ -2422,8 +2552,8 @@ and include the item's control points. The item drops a moved effect and its con
 points to avoid duplicates in Demo. Unsupported effects stay on the item. If a required
 model is missing or cannot take the effects, the item keeps them all.
 
-After the rewrite and 3.24, `bodies::place_all` (and `Prepared::place_models_and_bodies`) places
-each picked model at the server-precached default path (`models/heroes/`, `particles/models/heroes/`,
+After the rewrite, `Prepared::place_models_and_bodies` does what 3.24 says and then places each
+picked model at the server-precached default path (`models/heroes/`, `particles/models/heroes/`,
 or `models/props_gameplay/` / `models/creeps/` / `models/props_structures/` for world units) AND
 rewrites the block's `"modifier"` inside `items_game.txt` back to that default path so the client
 never asks for an unprecached `.vmdl`. Non-persona `hero_base` edits (such as Windranger Arcana
@@ -2507,29 +2637,78 @@ permutes only the target activity's slots inside `m_localS1SeqDescArray` while l
 (`18113`), Crystal Maiden Arcana (`7385`), Phantom Assassin Arcana (`7247`), Tidehunter Automaton
 (`31356`), Windranger Arcana (`13806`, both `wr_arcana_base.vmdl` and its Zinogre Mail body
 upgrade `wr_arcana_zinogre_mail.vmdl`), Rubick Arcana (`12451`), and Pudge Toy Butcher (`13786`).
-`dme dev aseq` round-trips every hero/item `ASEQ` block in the game archive and verifies all 9
-alignments. **(to confirm in a match)**
+
+Running and idling go the same way. The server puts the activity in the unit's
+`m_NetworkActivity` and the place of its chosen sequence among the hero's own in
+`m_NetworkSequenceIndex`; whenever either changes, the client plays the sequence at that place
+in the model it has, again without looking at activity modifiers (a place past the end gives
+the last one). The first of Razor's own runs is his plain one. The first four of his arcana's are
+Static Link's, a blend of five directions by the pose parameter `aim`, whose two ends (-1 and
+1) are the run backwards. Zeus's arcana has his own seven runs in another order: at the place
+of the injured run it has the run with a lightning bolt, and at the three with a bolt the
+injured run, or the versus screen's. Righteous Thunderbolt (`5412`) sets the state `lightning`.
+
+That the lists differ is in the files, and how the client looks a place up is in `client.dll`.
+The rest is inferred: that this is why a player saw Razor run backwards at times (what `aim`
+holds with nobody linked was not found), and that a server asks for the lightning runs when a
+player's own item is Righteous Thunderbolt, where a real item would meet our body.
+
+Both have rules for `ACT_DOTA_RUN` and `ACT_DOTA_IDLE` that give every place the state it has in
+the hero's own model. Such a rule changes nothing unless the model has every sequence it names,
+once and with the activity first, so that a renamed plain run never brings Static Link's to the
+front; the rules for attacks, casts and deaths go on without a name that is missing. The
+arcanas' own files are not in the package, so whoever owns one is shown Valve's.
+
+23 more bodies are put in order by `aseq::align_loops`, which has no list of names but reads the
+hero's own model beside the body when the package is made. The states of a sequence are its
+activity modifiers. Where a place of the hero's own list has another state than the body has
+there, the body's sequence for exactly that state is brought to it, of several the one of the
+same name, then the one with the greatest weight. Every place of the hero's own ends with its
+state or with the sequence it had. A place whose state the body lacks therefore gives nothing up,
+the last place of a list shorter than the hero's own stays as the client plays it for every place
+past it, and a sequence that plays once is not put where the hero's own loops. A blend of several
+sequences by a pose parameter (`m_nGroupSize` other than one by one) stays where it is, also past
+the hero's own places, and nothing is put where the hero's own is one. A list with a sequence, a state or an activity whose name is missing is left whole as
+it is, since a state without its name would pass for the plain one. Without the hero's own model
+the body goes in as it is.
+
+A place without its own state is often right as it is. To choose for itself, the game looks only
+at sequences whose every modifier the unit has, and takes the one with the highest score, where
+a modifier counts ten unless a table says otherwise. A plain idle is what it would play for a set that the body has no idle for. `CHECKED_LOOPS` names each
+body with the model of the hero it takes the place of. These pairs were looked through one by
+one, and any other body, or one of these in another place, is left alone.
+
+`dme dev aseq` round-trips every hero/item `ASEQ` block in the game archive, verifies all 10
+models' alignments and the 23 bodies' order, and lists the bodies that have a run or an idle for another state than the
+hero's own at the same place, where they have a sequence with exactly that state elsewhere
+(`aseq::wrong_loops`). Those are candidates and are left as they are. **(to confirm in a match)**
 
 ### 3.27 The picks put back in after a Dota update
 
 Steam updates Dota by itself, and an update undoes what Play did: half of it (3.12), or, where
 Valve changed `gameinfo_branchspecific.gi` too, all of it but the package, which nothing loads
 then. Either way the picks no longer show. `Status::undone_by_an_update` says so of a game that
-is half undone, or that is not set up to load the package while `state.json` has picks put in
-for another build than the one in `steam.inf`. A game whose files Steam verified is of the
-build the picks were put in for, and is not taken for one: the player wanted normal Dota.
+is half undone, or that is not set up to load the package while `state.json` has picks or in-game
+shop builds put in for another build than the one in `steam.inf`. A game whose files Steam verified
+is of the build they were put in for, and is not taken for one: the player wanted normal Dota.
 
 Found so, the app puts the picks back in by itself (`Engine::mend`, `Job::Mend`), when
 `settings.auto_mend` is on (true by default, toggleable under Settings, Updates) and as soon as
 all of this holds:
 
+- The settings are known. In a run that the player began without a settings file that another
+  program had in use, they are not, and nothing is put back in by itself (3.12).
 - Dota is not running, and Steam is done with Dota's files (3.12). Both are looked at again by
   `Engine::mend` itself, right before it writes, and Play looks at the first again before the
   first write (3.9).
-- There are picks in use: not none, and not put away.
+- There are picks in use, not put away, or in-game shop builds are on and ready to go in (6.6).
+  Those are made with the game's files, so while the files are not read yet the app waits, and does
+  not take it that there are none.
 - What can be picked was read from the new build (3.12, `read_again_after_an_update`), and the
   picks were settled against it, so that one the update took away is taken off and said first.
-- It was tried fewer than two times for this build.
+- It was tried fewer than two times for this build. A try that was put off, as Dota was started
+  or Steam became busy just then, does not count. It is asked again 10 seconds later, or once Dota
+  is closed and Steam is done.
 
 It does what Play does to the files: the package made anew from the new build's archive, both
 game files edited, and the new build's own files backed up first under the new build, so that
@@ -2539,8 +2718,9 @@ says "Dota was updated. Your picks are back in."
 Where it does not work, the game is put back to normal (3.7), so that it is never left half
 undone, and the player is told in one sentence, with "Copy details": the app could not put the
 picks back in, so it put Dota back to normal; Play tries again. Where going back to normal does
-not work either, it is tried once more, then the game is put back to normal as in 3.12, once.
-Where the new build's files cannot be read, the game is put back to normal as in 3.12.
+not work either, it is tried once more 10 seconds later, then the game is put back to normal as
+in 3.12, once. Where the new build's files cannot be read after the tries of 3.12, the game is put
+back to normal as there.
 
 Until then the bar says what is going on: while Steam is busy, "Steam is updating Dota. Your
 picks go back in once it is done.", the badge "Dota updating", and Play waits; once it is done,
@@ -2549,7 +2729,8 @@ put them back plays without them, half undone or not: nothing is written while D
 bar says to close it if it cannot find a match, and the app puts the picks back in once it is
 closed, so that the next start, from Steam or with Play, has them. The app has to be open for
 any of this; one that is opened later does it as it starts. `dme status` says when a game is
-undone by an update, and when Steam is busy with its files.
+undone by an update, and when Steam is busy with its files. Where only in-game shop builds were
+in, it says that the app may put them back, and that `dme restore` puts the game back to normal.
 
 ### 3.28 Languages
 
@@ -2903,7 +3084,9 @@ than the newest: "7.41f", or "7.41f and 7.42" for a week a patch came out in. Th
 builds names the newest patch, which STRATZ counts builds over. It asks STRATZ about sixty questions, each for all heroes at once, with a token that
 it reads from the environment variable `STRATZ_TOKEN`. The token is never written anywhere.
 `python publish/make_numbers.py --check` tries the sums on made-up numbers. The maker writes
-no file larger than the 4 MB the app takes (5.4). With the lanes and the weeks apart the file is about 2.2 MB.
+no file larger than the 4 MB the app takes (5.4), and where either this file or `builds.json` (6.1)
+is too large, or the builds are hollow, it writes neither. With the lanes and the weeks apart the
+file is about 2.2 MB.
 
 STRATZ's lanes come from its `laneOutcome`, asked for each role of the first hero by
 `positionIds`. Its answer names every row's position and rank as the first ones there are,
@@ -2973,7 +3156,8 @@ A click on a free place makes it the one to fill, and the enemy's first place is
 page opens. Typing shows the heroes whose names fit. A click on one, or Enter for the first,
 puts it in the place and goes on to the next free one. That is the other place of the same
 phase and team, then the other team's places of that phase, then the next phase, where the
-enemy's places come first. A click on a hero that is put in takes it off.
+enemy's places come first. The same is done where a change of mode (5.9) or an Undo would leave a
+place that has a hero as the one to fill. A click on a hero that is put in takes it off.
 
 Every place has a role, shown as the game's own drawing for that role in a corner of the
 place. A click on the drawing opens the five roles, each with its drawing and its name, to
@@ -3017,8 +3201,8 @@ numbers it shows, of which patch and how old they are, and those words open stra
 
 ### 5.4 Fetching and keeping
 
-Nothing is fetched before the Draft page is opened. The app then fetches the file the way it
-fetches updates (4.3), from an `https` address, and takes no more than 4 MB. It keeps the file
+The numbers are not fetched before the Draft page is opened. The app then fetches the file the way
+it fetches updates (4.3), from an `https` address, and takes no more than 4 MB. It keeps the file
 as `draft.json` beside its settings and reads it from there at the next start. A kept file
 that is less than a day old is not fetched again; in a long-running session the app checks again
 once 24 hours have passed, and a refresh button (`↻`) beside the STRATZ and OpenDota credit
@@ -3118,7 +3302,8 @@ message says what was copied and that it is pasted in Dota's chat with Ctrl+V.
 ### 5.9 Captain's Mode and popular first-phase supports
 
 A switch beside "My rank" and "My role" chooses between **All Pick** and **Captain's Mode**
-(`draft_mode` in `settings.json`, All Pick by default).
+(`draft_mode` in `settings.json`, All Pick by default). The two share the heroes that are picked,
+and each has a place of its own to fill next, which is a free one as long as there is one (5.3).
 
 In All Pick, while the list is for a soft or hard support in Team composition or Lane winning and
 no enemy hero has been picked yet (and no teammate for synergy), the list ranks heroes by their
@@ -3280,6 +3465,8 @@ Everything shown is read from the game on the player's computer, when the page i
 | A hero's talents | The hero's own file (2.10), `Ability10` to `Ability17`. Two for each of the levels 10, 15, 20 and 25, and of each two the one the game shows on the right comes first |
 | What an item is built from | `scripts/npc/items.txt`, where a recipe names its `ItemResult` and the parts in `ItemRequirements` |
 
+The note on grammar that some names of items start with (2.8), as Russian ones do, is left out.
+
 A talent's text has its amounts left open, as in `+{s:bonus_attack_factor}% Stifling Dagger
 Damage`. The amount is written where the skill's value is listed in the hero's own file,
 under the talent's name, as in `"attack_factor" { "value" "30" "special_bonus_unique_x" "+15" }`.
@@ -3375,7 +3562,8 @@ player's role, the role it is played in most is shown.
 ### 6.4 Fetching and keeping
 
 `builds.json` is fetched and kept as `draft.json` is (5.4), when the Builds page is first
-opened, and takes no more than 8 MB. `--numbers-from` names where `draft.json` is fetched
+opened, and takes no more than 8 MB. While in-game shop builds are on (6.6), it is wanted as soon
+as the app starts, without the page. `--numbers-from` names where `draft.json` is fetched
 from, and `builds.json` is fetched from beside it.
 
 ### 6.5 Neutral items
@@ -3482,3 +3670,18 @@ the game's default guides. Shop builds work alongside cosmetic picks or on their
 cosmetic picks, `items_game.txt` is left untouched). Turning the option off removes
 `game\mod_enjoyer\itembuilds\` on the next Play, and "Back to normal Dota" turns the option off
 and removes `game\mod_enjoyer` completely.
+
+Only the app makes shop builds. `dme apply` and `dme play` keep those that are in the game as
+they are, and say so (`Engine::guides_to_keep`); `dme play` does without picks too. That is done
+only where all of this holds:
+
+- They were put in for this build and archive of the game (3.12).
+- Their tag (`shop_builds_tag`) starts with `v1:`, the format of the files that
+  `shop_builds::generate` writes (`GUIDES_FORMAT`). The tag goes on with when the builds were made,
+  their patch, the rank and the role. The rewrite rules (3.12) have no part in the guides, so those
+  put in under older rules are kept, although the package around them is written again. When the
+  files are to be written in another way, both places get the next number.
+- The package's list of files and the guides in it are what was put in.
+
+Otherwise the two take the shop builds out and say that the app puts new ones in at its next Play.
+Where that cannot be read just then, they stop, and the shop builds stay.

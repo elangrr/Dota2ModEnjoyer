@@ -5,6 +5,15 @@ fn event(file: &str) -> Value {
     object(&[("type", text("dota_src1_3d")), ("vsnd_files", Value::Array(vec![text(file)]))])
 }
 
+fn loaded(files: &[(&str, Value)]) -> Sounds {
+    let read = |(path, values): &(&str, Value)| {
+        let bytes = compiled(values);
+        let Value::Object(values) = Compiled::parse(&bytes).unwrap().values().unwrap() else { unreachable!() };
+        SoundFile { path: format!("{FOLDER}{path}"), bytes, values }
+    };
+    Sounds::from_files(files.iter().map(read).collect())
+}
+
 fn sounds() -> Sounds {
     let axe = object(&[
         ("Hero_Axe.Attack", event("sounds/axe/attack.vsnd")),
@@ -16,12 +25,7 @@ fn sounds() -> Sounds {
         ("Hero_Axe.Attack.Counted", object(&[("limiter_event_name", text("Hero_Axe.Attack")), ("vsnd_files", Value::Array(vec![text("sounds/axe/counted.vsnd")]))])),
     ]);
     let juggernaut = object(&[("Hero_Juggernaut.Attack", event("sounds/jugg/attack.vsnd")), ("Hero_Juggernaut.Attack.Serra", event("sounds/jugg/serra.vsnd"))]);
-    let file = |path: &str, values: &Value| {
-        let bytes = compiled(values);
-        let Value::Object(values) = Compiled::parse(&bytes).unwrap().values().unwrap() else { unreachable!() };
-        SoundFile { path: format!("{FOLDER}{path}"), bytes, values }
-    };
-    Sounds::from_files(vec![file("game_sounds_axe.vsndevts_c", &axe), file("game_sounds_juggernaut.vsndevts_c", &juggernaut)])
+    loaded(&[("game_sounds_axe.vsndevts_c", axe), ("game_sounds_juggernaut.vsndevts_c", juggernaut)])
 }
 
 fn swap(from: &str, to: &str) -> Swap {
@@ -35,7 +39,7 @@ fn values_of(file: &NewFile) -> Value {
 #[test]
 fn the_heros_own_sound_becomes_a_copy_of_the_items() {
     let sounds = sounds();
-    let made = sounds.files_for(&[swap("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle")]).unwrap();
+    let made = sounds.files_for_edits(&[swap("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle")], &[]).unwrap();
     assert_eq!(made.done, vec![swap("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle")]);
     assert!(made.left.is_empty());
     assert_eq!(made.files.len(), 1);
@@ -55,7 +59,7 @@ fn several_swaps_in_one_file_make_one_file_and_each_file_is_written_once() {
         swap("hero_axe.call", "Hero_Axe.Call.Loud"),
         swap("Hero_Juggernaut.Attack", "Hero_Juggernaut.Attack.Serra"),
     ];
-    let made = sounds().files_for(&swaps).unwrap();
+    let made = sounds().files_for_edits(&swaps, &[]).unwrap();
     assert_eq!(made.done.len(), 3);
     assert_eq!(made.files.len(), 2);
     let axe = values_of(&made.files[0]);
@@ -67,7 +71,7 @@ fn several_swaps_in_one_file_make_one_file_and_each_file_is_written_once() {
 #[test]
 fn a_swap_copies_the_items_sound_as_the_game_has_it_not_as_another_swap_made_it() {
     let swaps = [swap("Hero_Axe.Call", "Hero_Axe.Attack"), swap("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle")];
-    let made = sounds().files_for(&swaps).unwrap();
+    let made = sounds().files_for_edits(&swaps, &[]).unwrap();
     let axe = values_of(&made.files[0]);
     assert_eq!(axe.get("Hero_Axe.Call"), Some(&event("sounds/axe/attack.vsnd")));
     assert_eq!(axe.get("Hero_Axe.Attack"), Some(&event("sounds/axe/jungle.vsnd")));
@@ -76,7 +80,7 @@ fn a_swap_copies_the_items_sound_as_the_game_has_it_not_as_another_swap_made_it(
 #[test]
 fn the_first_swap_of_a_sound_counts() {
     let swaps = [swap("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle"), swap("Hero_Axe.Attack", "Hero_Axe.Call.Loud")];
-    let made = sounds().files_for(&swaps).unwrap();
+    let made = sounds().files_for_edits(&swaps, &[]).unwrap();
     assert_eq!(made.done, vec![swaps[0].clone()]);
     assert_eq!(made.left.len(), 1);
     assert_eq!(values_of(&made.files[0]).get("Hero_Axe.Attack"), Some(&event("sounds/axe/jungle.vsnd")));
@@ -84,7 +88,7 @@ fn the_first_swap_of_a_sound_counts() {
 
 #[test]
 fn sounds_in_another_heros_file_are_left_alone() {
-    let made = sounds().files_for(&[swap("Hero_Axe.Attack", "Hero_Juggernaut.Attack.Serra")]).unwrap();
+    let made = sounds().files_for_edits(&[swap("Hero_Axe.Attack", "Hero_Juggernaut.Attack.Serra")], &[]).unwrap();
     assert!(made.files.is_empty());
     assert!(made.done.is_empty());
     assert_eq!(made.left.len(), 1);
@@ -93,7 +97,7 @@ fn sounds_in_another_heros_file_are_left_alone() {
 #[test]
 fn sounds_the_heroes_files_lack_are_left_alone() {
     let swaps = [swap("DOTA_Item.BlinkDagger.Activate", "Hero_Axe.Attack.Jungle"), swap("Hero_Axe.Attack", "Hero_Axe.Attack.Gone")];
-    let made = sounds().files_for(&swaps).unwrap();
+    let made = sounds().files_for_edits(&swaps, &[]).unwrap();
     assert!(made.files.is_empty());
     assert!(made.done.is_empty());
     assert_eq!(made.left.len(), 2);
@@ -101,16 +105,16 @@ fn sounds_the_heroes_files_lack_are_left_alone() {
 
 #[test]
 fn an_items_sound_that_plays_the_heros_own_along_with_it_is_left_alone() {
-    let made = sounds().files_for(&[swap("Hero_Axe.Attack", "Hero_Axe.Attack.Layered")]).unwrap();
+    let made = sounds().files_for_edits(&[swap("Hero_Axe.Attack", "Hero_Axe.Attack.Layered")], &[]).unwrap();
     assert!(made.files.is_empty(), "the hero's own would play itself");
     assert_eq!(made.left.len(), 1);
-    let made = sounds().files_for(&[swap("Hero_Axe.Attack", "Hero_Axe.Attack.Counted")]).unwrap();
+    let made = sounds().files_for_edits(&[swap("Hero_Axe.Attack", "Hero_Axe.Attack.Counted")], &[]).unwrap();
     assert_eq!(made.done.len(), 1, "naming it to count it plays nothing");
 }
 
 #[test]
 fn without_swaps_there_are_no_files() {
-    let made = sounds().files_for(&[]).unwrap();
+    let made = sounds().files_for_edits(&[], &[]).unwrap();
     assert!(made.files.is_empty() && made.done.is_empty() && made.left.is_empty());
 }
 
@@ -153,39 +157,8 @@ fn the_swaps_are_those_the_rewrite_gave_default_items_of_heroes() {
         "not those of another style, of the same sound, a default item's own, or an item that is not a default item; and each once"
     );
     assert!(swaps(&before, &before).is_empty());
-}
-
-#[test]
-fn into_files_for_produces_the_same_output_as_files_for() {
-    let swaps = [
-        swap("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle"),
-        swap("DOTA_Item.BlinkDagger.Activate", "Hero_Axe.Call.Loud"),
-    ];
-    let borrowed = sounds().files_for(&swaps).unwrap();
-    let owned = sounds().into_files_for(&swaps).unwrap();
-    assert_eq!(owned.done, borrowed.done);
-    assert_eq!(owned.left, borrowed.left);
-    assert_eq!(owned.files, borrowed.files);
-    assert_eq!(normalize_hero_token("ObsidianDestroyer"), normalize_hero_token("obsidian_destroyer"));
-}
-
-#[test]
-fn swaps_in_blocks_matches_full_swaps_scan_identically() {
-    let before = items_game(&[default_item("1", ""), default_item("2", &format!("\"visuals\"\n{{\n{}\n}}", sound("Hero_Axe.Persona", "Hero_Axe.Persona.Own", "")))].concat());
-    let visuals = [
-        sound("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle", ""),
-        sound("Hero_Axe.PreAttack", "Hero_Axe.PreAttack.Jungle", "\"style\" \"0\""),
-        sound("Hero_Axe.Call", "Hero_Axe.Call.Gold", "\"style\" \"1\""),
-        sound("Hero_Axe.Same", "hero_axe.same", ""),
-    ]
-    .concat();
-    let after = items_game(&[
-        default_item("1", &format!("\"visuals\"\n{{\n{visuals}\n}}")),
-        default_item("2", &format!("\"visuals\"\n{{\n{}{}\n}}", sound("Hero_Axe.Persona", "Hero_Axe.Persona.Own", ""), sound("Hero_Axe.Attack", "Hero_Axe.Attack.Jungle", ""))),
-    ].concat());
-    let (before_game, after_game) = (ItemsGame::parse(before.as_bytes()).unwrap(), ItemsGame::parse(after.as_bytes()).unwrap());
-    let edited: Vec<(&str, Block<'_>)> = ["1", "2"].into_iter().map(|id| (id, after_game.item(id).unwrap().block)).collect();
-    assert_eq!(swaps_in_blocks(&before_game, &edited), swaps(&before_game, &after_game));
+    let edited: Vec<(&str, Block<'_>)> = after.items().iter().map(|item| (item.id, item.block)).collect();
+    assert_eq!(swaps_in_blocks(&before, &edited), swaps(&before, &after), "the edited blocks alone say the same");
 }
 
 #[test]
@@ -199,16 +172,10 @@ fn multi_hop_cycles_in_the_post_swap_base_graph_are_prevented() {
         ("Hero_Axe.B.ToC", object(&[("base", text("Hero_Axe.C"))])),
         ("Hero_Axe.C.ToA", object(&[("soundevent_layer2", text("Hero_Axe.A"))])),
     ]);
-    let bytes = compiled(&hero);
-    let Value::Object(values) = Compiled::parse(&bytes).unwrap().values().unwrap() else { unreachable!() };
-    let sounds = Sounds::from_files(vec![SoundFile {
-        path: format!("{FOLDER}game_sounds_axe.vsndevts_c"),
-        bytes,
-        values,
-    }]);
+    let sounds = loaded(&[("game_sounds_axe.vsndevts_c", hero)]);
 
     let two_hop = sounds
-        .files_for(&[swap("Hero_Axe.A", "Hero_Axe.A.Item"), swap("Hero_Axe.B", "Hero_Axe.B.Item")])
+        .files_for_edits(&[swap("Hero_Axe.A", "Hero_Axe.A.Item"), swap("Hero_Axe.B", "Hero_Axe.B.Item")], &[])
         .unwrap();
     assert_eq!(two_hop.done, vec![swap("Hero_Axe.A", "Hero_Axe.A.Item")]);
     assert_eq!(two_hop.left.len(), 1);
@@ -218,11 +185,14 @@ fn multi_hop_cycles_in_the_post_swap_base_graph_are_prevented() {
     assert_eq!(out.get("Hero_Axe.B"), Some(&event("sounds/axe/b.vsnd")), "B stays vanilla so A -> B terminates");
 
     let three_hop = sounds
-        .files_for(&[
-            swap("Hero_Axe.A", "Hero_Axe.A.Item"),
-            swap("Hero_Axe.B", "Hero_Axe.B.ToC"),
-            swap("Hero_Axe.C", "Hero_Axe.C.ToA"),
-        ])
+        .files_for_edits(
+            &[
+                swap("Hero_Axe.A", "Hero_Axe.A.Item"),
+                swap("Hero_Axe.B", "Hero_Axe.B.ToC"),
+                swap("Hero_Axe.C", "Hero_Axe.C.ToA"),
+            ],
+            &[],
+        )
         .unwrap();
     assert_eq!(three_hop.done.len(), 2);
     assert_eq!(three_hop.left.len(), 1);
@@ -230,7 +200,7 @@ fn multi_hop_cycles_in_the_post_swap_base_graph_are_prevented() {
 }
 
 #[test]
-fn read_for_swaps_loads_ability_and_mismatched_prefix_hero_sounds_via_picked_heroes() {
+fn read_for_edits_loads_ability_and_mismatched_prefix_hero_sounds_via_picked_heroes() {
     use crate::vpk::{self, PackFile};
 
     let windrunner = compiled(&object(&[
@@ -281,12 +251,13 @@ fn read_for_swaps_loads_ability_and_mismatched_prefix_hero_sounds_via_picked_her
         "npc_dota_hero_visage",
     ];
 
-    let targeted = Sounds::read_for_swaps(&archive, &swaps, heroes).unwrap();
+    assert_eq!(normalize_hero_token("ObsidianDestroyer"), normalize_hero_token("obsidian_destroyer"));
+    let targeted = Sounds::read_for_edits(&archive, &swaps, &[], heroes).unwrap();
     assert!(targeted.lookup_event("Hero_Axe.Attack").is_none(), "unpicked heroes' files are not loaded");
     let full = Sounds::read(&archive).unwrap();
 
-    let targeted_made = targeted.files_for(&swaps).unwrap();
-    let full_made = full.files_for(&swaps).unwrap();
+    let targeted_made = targeted.files_for_edits(&swaps, &[]).unwrap();
+    let full_made = full.files_for_edits(&swaps, &[]).unwrap();
     assert_eq!(targeted_made.done.len(), 5, "all five non-standard prefix swaps must be patched");
     assert!(targeted_made.left.is_empty(), "{:?}", targeted_made.left);
     assert_eq!(targeted_made.done, full_made.done);
@@ -336,13 +307,7 @@ fn layers_insert_double_one_flag_into_first_free_slot_and_round_trip() {
         ])),
         ("Hero_QueenOfPain.NullEvent", object(&[("type", text("dota_null_start"))])),
     ]);
-    let bytes = compiled(&qop);
-    let Value::Object(values) = Compiled::parse(&bytes).unwrap().values().unwrap() else { unreachable!() };
-    let sounds = Sounds::from_files(vec![SoundFile {
-        path: format!("{FOLDER}game_sounds_queenofpain.vsndevts_c"),
-        bytes,
-        values,
-    }]);
+    let sounds = loaded(&[("game_sounds_queenofpain.vsndevts_c", qop)]);
 
     let layers = [
         layer("hero_queenofpain.sonicwave", "hero_queenofpain.sonicwave.arcanalayer"),
@@ -371,7 +336,7 @@ fn layers_insert_double_one_flag_into_first_free_slot_and_round_trip() {
 
     let layer_target = out.get("Hero_QueenOfPain.SonicWave.ArcanaLayer").unwrap();
     assert_eq!(layer_target.get("block_duration"), Some(&Value::Double(LAYER_DEDUPE_DURATION)));
-    assert_eq!(layer_target.get("block_distance"), Some(&Value::Plain(KV3_DOUBLE_ZERO)));
+    assert_eq!(layer_target.get("block_distance"), Some(&Value::Plain(kind::DOUBLE_ZERO)));
     assert_eq!(layer_target.get("block_multiple_instances"), None);
     assert_eq!(layer_target.get("block_match_entity"), None);
     let Value::Object(target_members) = layer_target else { unreachable!() };
@@ -389,15 +354,7 @@ fn layers_block_cross_file_and_multi_hop_cycles_and_combine_with_swaps() {
         ("Hero_Axe.LoopB", object(&[("type", text("dota_src1_3d")), ("soundevent_layer2", text("Hero_Axe.Attack"))])),
     ]);
     let jugg = object(&[("Hero_Juggernaut.Dunk", event("sounds/jugg/dunk.vsnd"))]);
-    let mk_file = |path: &str, v: &Value| {
-        let bytes = compiled(v);
-        let Value::Object(values) = Compiled::parse(&bytes).unwrap().values().unwrap() else { unreachable!() };
-        SoundFile { path: format!("{FOLDER}{path}"), bytes, values }
-    };
-    let sounds = Sounds::from_files(vec![
-        mk_file("game_sounds_axe.vsndevts_c", &axe),
-        mk_file("game_sounds_juggernaut.vsndevts_c", &jugg),
-    ]);
+    let sounds = loaded(&[("game_sounds_axe.vsndevts_c", axe), ("game_sounds_juggernaut.vsndevts_c", jugg)]);
 
     let made = sounds
         .files_for_edits(
@@ -420,9 +377,9 @@ fn layers_block_cross_file_and_multi_hop_cycles_and_combine_with_swaps() {
     assert_eq!(attack.get("soundevent_layer2_on"), Some(&Value::Plain(kv3::DOUBLE_ONE)));
     let dunk = out.get("Hero_Axe.Dunk").unwrap();
     assert_eq!(dunk.get("block_multiple_instances"), Some(&Value::Plain(kv3::DOUBLE_ONE)));
-    assert_eq!(dunk.get("block_match_entity"), Some(&Value::Plain(KV3_DOUBLE_ZERO)));
+    assert_eq!(dunk.get("block_match_entity"), Some(&Value::Plain(kind::DOUBLE_ZERO)));
     assert_eq!(dunk.get("block_duration"), Some(&Value::Double(LAYER_DEDUPE_DURATION)));
-    assert_eq!(dunk.get("block_distance"), Some(&Value::Plain(KV3_DOUBLE_ZERO)));
+    assert_eq!(dunk.get("block_distance"), Some(&Value::Plain(kind::DOUBLE_ZERO)));
 }
 
 #[test]
@@ -501,12 +458,12 @@ fn layered_target_dedupe_preserves_existing_fields_and_skips_active_update_defau
             ("type", text("dota_update_default")),
             ("limiter_on", Value::Plain(kv3::DOUBLE_ONE)),
             ("limiter_event_name", text("Hero_QueenOfPain.ActiveLimiter")),
-            ("limiter_max", Value::Plain(KV3_DOUBLE_ZERO)),
+            ("limiter_max", Value::Plain(kind::DOUBLE_ZERO)),
             ("vsnd_files", Value::Array(vec![text("sounds/qop/limited.vsnd")])),
         ])),
         ("Hero_QueenOfPain.DisabledLimiter", object(&[
             ("type", text("dota_update_default")),
-            ("limiter_on", Value::Plain(KV3_DOUBLE_ZERO)),
+            ("limiter_on", Value::Plain(kind::DOUBLE_ZERO)),
             ("vsnd_files", Value::Array(vec![text("sounds/qop/unlim.vsnd")])),
         ])),
         ("Hero_QueenOfPain.UnusedTarget", object(&[
@@ -514,13 +471,7 @@ fn layered_target_dedupe_preserves_existing_fields_and_skips_active_update_defau
             ("vsnd_files", Value::Array(vec![text("sounds/qop/unused.vsnd")])),
         ])),
     ]);
-    let bytes = compiled(&qop);
-    let Value::Object(values) = Compiled::parse(&bytes).unwrap().values().unwrap() else { unreachable!() };
-    let sounds = Sounds::from_files(vec![SoundFile {
-        path: format!("{FOLDER}game_sounds_queenofpain.vsndevts_c"),
-        bytes,
-        values,
-    }]);
+    let sounds = loaded(&[("game_sounds_queenofpain.vsndevts_c", qop)]);
 
     let made = sounds
         .files_for_edits(
@@ -539,7 +490,7 @@ fn layered_target_dedupe_preserves_existing_fields_and_skips_active_update_defau
     let out = values_of(&made.files[0]);
     let preset = out.get("Hero_QueenOfPain.PresetBlock").unwrap();
     assert_eq!(preset.get("block_duration"), Some(&Value::Double(1.0)), "existing block_duration is preserved");
-    assert_eq!(preset.get("block_distance"), Some(&Value::Plain(KV3_DOUBLE_ZERO)), "missing block_distance is added");
+    assert_eq!(preset.get("block_distance"), Some(&Value::Plain(kind::DOUBLE_ZERO)), "missing block_distance is added");
 
     let active = out.get("Hero_QueenOfPain.ActiveLimiter").unwrap();
     assert_eq!(active.get("block_duration"), None, "active dota_update_default limiter is not combined with block_duration");
@@ -547,7 +498,7 @@ fn layered_target_dedupe_preserves_existing_fields_and_skips_active_update_defau
 
     let disabled = out.get("Hero_QueenOfPain.DisabledLimiter").unwrap();
     assert_eq!(disabled.get("block_duration"), Some(&Value::Double(LAYER_DEDUPE_DURATION)));
-    assert_eq!(disabled.get("block_distance"), Some(&Value::Plain(KV3_DOUBLE_ZERO)));
+    assert_eq!(disabled.get("block_distance"), Some(&Value::Plain(kind::DOUBLE_ZERO)));
 
     let unused = out.get("Hero_QueenOfPain.UnusedTarget").unwrap();
     assert_eq!(unused.get("block_duration"), None, "rejected layers do not mutate their target");
@@ -582,7 +533,7 @@ fn read_for_edits_loads_hero_files_when_only_layers_are_present() {
     );
     let dunk = out.get("Hero_Axe.JungleWeapon.Dunk").unwrap();
     assert_eq!(dunk.get("block_multiple_instances"), Some(&Value::Plain(kv3::DOUBLE_ONE)));
-    assert_eq!(dunk.get("block_match_entity"), Some(&Value::Plain(KV3_DOUBLE_ZERO)));
+    assert_eq!(dunk.get("block_match_entity"), Some(&Value::Plain(kind::DOUBLE_ZERO)));
     assert_eq!(dunk.get("block_duration"), Some(&Value::Double(LAYER_DEDUPE_DURATION)));
-    assert_eq!(dunk.get("block_distance"), Some(&Value::Plain(KV3_DOUBLE_ZERO)));
+    assert_eq!(dunk.get("block_distance"), Some(&Value::Plain(kind::DOUBLE_ZERO)));
 }

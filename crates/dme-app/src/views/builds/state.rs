@@ -112,7 +112,7 @@ pub(super) struct CachedTalentRow {
     pub right: CachedTalentSide,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct BuildCacheKey {
     pub builds_stamp: u64,
     pub texts_stamp: u64,
@@ -202,7 +202,7 @@ fn texts_fingerprint(texts: &GameTexts, own: &[Talent], builds: &Builds, hero_id
     hash
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct BuildCache {
     pub key: BuildCacheKey,
     pub shown_role: Option<Role>,
@@ -235,18 +235,6 @@ pub struct Chosen {
     pub(super) refresh_requested: bool,
 }
 
-impl PartialEq for Chosen {
-    fn eq(&self, other: &Self) -> bool {
-        self.hero == other.hero
-            && self.role == other.role
-            && self.from_draft == other.from_draft
-            && self.for_enemy == other.for_enemy
-            && self.search == other.search
-    }
-}
-
-impl Eq for Chosen {}
-
 impl Chosen {
     pub fn take_refresh(&mut self) -> bool {
         std::mem::take(&mut self.refresh_requested)
@@ -269,14 +257,12 @@ impl Chosen {
     }
 
     pub fn set_from_draft(&mut self, hero: &str, role: Option<Role>, for_enemy: bool) {
-        self.hero = Some(hero.to_string());
-        self.role = role;
+        self.set(hero, role);
         self.from_draft = true;
         self.for_enemy = for_enemy;
-        self.search.clear();
     }
 
-    pub(super) fn role_of(&self, roles: &[Role]) -> Option<Role> {
+    pub fn role_of(&self, roles: &[Role]) -> Option<Role> {
         self.role.filter(|role| roles.contains(role)).or(roles.first().copied())
     }
 
@@ -360,19 +346,18 @@ impl Chosen {
             })
             .collect();
         let shown_role = self.role_of(&roles);
+        let enemy_refs: Vec<&str> = enemies.iter().map(String::as_str).collect();
         let matchup = numbers.zip(shown_role.or(self.role)).and_then(|(numbers, role)| {
             if enemies.is_empty() && lane_partner.is_none() && lane_opponents.is_empty() {
                 return None;
             }
-            let enemy_refs: Vec<&str> = enemies.iter().map(String::as_str).collect();
             let opp_refs: Vec<(&str, Role)> = lane_opponents.iter().map(|(h, r)| (h.as_str(), *r)).collect();
             numbers.hero_matchup(rank, role, hero_id, &enemy_refs, lane_partner, &opp_refs)
         });
         let build = shown_role.and_then(|role| builds.of(hero_id, rank, role)).cloned();
         let computed = if let Some(build) = build {
-            let against: Vec<&str> = enemies.iter().map(String::as_str).collect();
             let others: Vec<CachedOther> = builds
-                .others(hero_id, &build, texts, &against)
+                .others(hero_id, &build, texts, &enemy_refs)
                 .into_iter()
                 .map(|other| {
                     let face = other.against.first().and_then(|(enemy, _)| catalog.any_hero(enemy)).and_then(|enemy| enemy.picture.clone());
@@ -490,20 +475,8 @@ impl Chosen {
                 key,
                 shown_role,
                 role_pills,
-                build: None,
-                start: Vec::new(),
-                start_cost: 0,
-                start_note: String::new(),
-                core: Vec::new(),
-                pros: 0,
-                others: Vec::new(),
-                neutrals: None,
-                points: Vec::new(),
-                fallback_order_role: None,
-                talent_rows: Vec::new(),
-                counted_talents: false,
-                matches_label: String::new(),
                 matchup,
+                ..BuildCache::default()
             }
         };
         let arc = Arc::new(computed);
@@ -558,14 +531,11 @@ pub(super) fn talent_tier_of(own: &[Talent], skill: &str) -> Option<u32> {
     }
 }
 
-pub(super) fn point_of(texts: &GameTexts, own: &[Talent], skill: &str) -> (String, Option<u32>) {
+pub(super) fn point_of(texts: &GameTexts, own: &[Talent], skill: &str) -> String {
     match own.iter().position(|talent| talent.id.eq_ignore_ascii_case(skill)) {
-        Some(place) => {
-            let tier = 10 + 5 * (place as u32 / 2);
-            (tr!(TalentOfLevel, tier, talent = own[place].text), Some(tier))
-        }
-        None if is_special_bonus(skill) => (tr!(ATalent).to_string(), Some(0)),
-        None => (texts.skill_name(skill), None),
+        Some(place) => tr!(TalentOfLevel, tier = 10 + 5 * (place as u32 / 2), talent = own[place].text),
+        None if is_special_bonus(skill) => tr!(ATalent).to_string(),
+        None => texts.skill_name(skill),
     }
 }
 
@@ -583,26 +553,27 @@ pub(super) fn wrap_item_rows<T>(items: &[T], size: egui::Vec2, room: f32, copies
 }
 
 pub(super) fn wrap_item_rows_with_gap<T>(items: &[T], size: egui::Vec2, room: f32, gap: f32, copies_of: impl Fn(&T) -> u32) -> Vec<Vec<usize>> {
-    if items.is_empty() {
-        return Vec::new();
-    }
+    let wide = |item: &T| {
+        let (count, _) = drawn(copies_of(item), size, room);
+        size.x * count as f32 + 2.0 * (count as f32 - 1.0)
+    };
+    fill_rows(items.iter().map(wide), gap, room)
+}
+
+fn fill_rows(widths: impl Iterator<Item = f32>, gap: f32, room: f32) -> Vec<Vec<usize>> {
     let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
     let mut used = 0.0_f32;
-    for (idx, item) in items.iter().enumerate() {
-        let copies = copies_of(item).max(1);
-        let (count, _) = drawn(copies, size, room).unwrap_or((1, None));
-        let wide = size.x * count as f32 + 2.0 * (count as f32 - 1.0);
-        let step = if current.is_empty() { wide } else { gap + wide };
-        if !current.is_empty() && used + step > room {
-            rows.push(std::mem::take(&mut current));
-            used = 0.0;
+    for (idx, wide) in widths.enumerate() {
+        match rows.last_mut() {
+            Some(row) if used + (gap + wide) <= room => {
+                row.push(idx);
+                used += gap + wide;
+            }
+            _ => {
+                rows.push(vec![idx]);
+                used = wide;
+            }
         }
-        used += if current.is_empty() { wide } else { gap + wide };
-        current.push(idx);
-    }
-    if !current.is_empty() {
-        rows.push(current);
     }
     rows
 }
@@ -619,23 +590,7 @@ pub(super) fn neutral_tier_rows(tiers: &[OwnedNeutralTier], tier_wide: f32, room
     if total_min <= room {
         return vec![(0..tiers.len()).collect()];
     }
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
-    let mut used = 0.0_f32;
-    for (idx, tier) in tiers.iter().enumerate() {
-        let w = min_tier_width(tier);
-        let step = if current.is_empty() { w } else { GAP + w };
-        if !current.is_empty() && used + step > room {
-            rows.push(std::mem::take(&mut current));
-            used = 0.0;
-        }
-        used += if current.is_empty() { w } else { GAP + w };
-        current.push(idx);
-    }
-    if !current.is_empty() {
-        rows.push(current);
-    }
-    rows
+    fill_rows(tiers.iter().map(min_tier_width), GAP, room)
 }
 
 pub(super) fn fitted(size: egui::Vec2, count: usize, room: f32) -> egui::Vec2 {
@@ -655,15 +610,13 @@ pub(super) fn fitted_with_gap(size: egui::Vec2, count: usize, room: f32, gap: f3
     }
 }
 
-pub(super) fn drawn(copies: u32, size: egui::Vec2, room: f32) -> Option<(u32, Option<String>)> {
+pub(super) fn drawn(copies: u32, size: egui::Vec2, room: f32) -> (u32, Option<String>) {
     let wide = |count: u32| size.x * count as f32 + 2.0 * (count as f32 - 1.0);
     let copies = copies.max(1);
     if copies <= MOST_COPIES && wide(copies) <= room {
-        Some((copies, None))
-    } else if wide(1) <= room {
-        Some((1, (copies > 1).then(|| format!("×{copies}"))))
+        (copies, None)
     } else {
-        None
+        (1, (copies > 1).then(|| format!("×{copies}")))
     }
 }
 
@@ -747,7 +700,8 @@ pub(super) fn build_summary(hero: &str, rank: Rank, role: Role, patch: &str, cac
                 if entry.bought.copies > 1 { format!("{name} ×{}", entry.bought.copies) } else { name }
             })
             .collect();
-        lines.push(format!("{}: {} ({}/{}g)", tr!(PartStart), items.join(", "), cache.start_cost, STARTING_GOLD));
+        let gold = tr!(ItemGold, cost = format!("{}/{STARTING_GOLD}", cache.start_cost));
+        lines.push(format!("{}: {} ({gold})", tr!(PartStart), items.join(", ")));
     }
 
     if !cache.core.is_empty() {
@@ -832,7 +786,7 @@ fn in_a_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [before @ .., last] => tr!(ListAnd, first = before.join(", "), last),
+        [before @ .., last] => tr!(CodeAnd, first = before.join(", "), last),
     }
 }
 
@@ -928,13 +882,12 @@ mod tests {
     #[test]
     fn copies_are_drawn_side_by_side_where_they_fit_and_are_said_where_they_do_not() {
         let size = vec2(44.0, 32.0);
-        assert_eq!(drawn(3, size, 200.0), Some((3, None)));
-        assert_eq!(drawn(3, size, 136.0), Some((3, None)));
-        assert_eq!(drawn(3, size, 135.0), Some((1, Some("×3".to_string()))));
-        assert_eq!(drawn(6, size, 900.0), Some((1, Some("×6".to_string()))), "too many to draw");
-        assert_eq!(drawn(1, size, 44.0), Some((1, None)));
-        assert_eq!(drawn(0, size, 44.0), Some((1, None)));
-        assert_eq!(drawn(2, size, 43.0), None, "no room for even one");
+        assert_eq!(drawn(3, size, 200.0), (3, None));
+        assert_eq!(drawn(3, size, 136.0), (3, None));
+        assert_eq!(drawn(3, size, 135.0), (1, Some("×3".to_string())));
+        assert_eq!(drawn(6, size, 900.0), (1, Some("×6".to_string())), "too many to draw");
+        assert_eq!(drawn(1, size, 44.0), (1, None));
+        assert_eq!(drawn(0, size, 44.0), (1, None));
     }
 
     #[test]
@@ -942,10 +895,11 @@ mod tests {
         let talent = |id: &str, text: &str| Talent { id: id.to_string(), text: text.to_string() };
         let own = [talent("special_bonus_a", "+1 A"), talent("special_bonus_b", "+2 B"), talent("special_bonus_c", "+3 C"), talent("special_bonus_d", "+4 D")];
         let texts = GameTexts::default();
-        assert_eq!(point_of(&texts, &own, "axe_berserkers_call"), ("Axe Berserkers Call".to_string(), None));
-        assert_eq!(point_of(&texts, &own, "special_bonus_b"), ("the talent of level 10, +2 B".to_string(), Some(10)));
-        assert_eq!(point_of(&texts, &own, "SPECIAL_BONUS_C"), ("the talent of level 15, +3 C".to_string(), Some(15)));
-        assert_eq!(point_of(&texts, &own, "special_bonus_other"), ("a talent".to_string(), Some(0)), "one that is not among the hero's own");
+        let said = |skill: &str| (point_of(&texts, &own, skill), talent_tier_of(&own, skill));
+        assert_eq!(said("axe_berserkers_call"), ("Axe Berserkers Call".to_string(), None));
+        assert_eq!(said("special_bonus_b"), ("the talent of level 10, +2 B".to_string(), Some(10)));
+        assert_eq!(said("SPECIAL_BONUS_C"), ("the talent of level 15, +3 C".to_string(), Some(15)));
+        assert_eq!(said("special_bonus_other"), ("a talent".to_string(), Some(0)), "one that is not among the hero's own");
     }
 
     #[test]
@@ -954,12 +908,12 @@ mod tests {
         let crossing = "special_bonuж_hp";
         assert!(!crossing.is_char_boundary(13));
         assert_eq!(talent_tier_of(&[], crossing), None);
-        assert_eq!(point_of(&texts, &[], crossing).1, None);
+        assert_eq!(point_of(&texts, &[], crossing), texts.skill_name(crossing));
 
         let cyrillic = "навыкгероя_тест";
         assert!(!cyrillic.is_char_boundary(13));
         assert_eq!(talent_tier_of(&[], cyrillic), None);
-        assert_eq!(point_of(&texts, &[], cyrillic).1, None);
+        assert_eq!(point_of(&texts, &[], cyrillic), texts.skill_name(cyrillic));
     }
 
     #[test]
@@ -1179,9 +1133,24 @@ mod tests {
 
         let summary = build_summary("Axe", Rank::Archon, Role::Offlane, "7.42a", &cached, &texts);
         assert!(summary.contains("Axe (Offlane · Archon · 7.42a)"), "{summary}");
-        assert!(summary.contains("100/600g"), "{summary}");
+        assert!(summary.contains("(100/600 gold)"), "the gold is said with the text of the language: {summary}");
+        let russian = lang::by_code("ru").unwrap();
+        assert_eq!(lang::fill_in(russian, lang::text_in(russian, lang::T::ItemGold), &[("cost", &"100/600")]), "100/600 золота");
         assert!(summary.contains("16 min"), "{summary}");
         assert!(summary.contains("Axe Counter Helix > Axe Berserkers Call > Axe Battle Hunger"), "{summary}");
         assert!(!summary.contains("Axe Culling Blade"), "standard 2-point ult excluded from basic max order: {summary}");
+    }
+
+    #[test]
+    fn items_fill_a_row_before_they_start_the_next() {
+        let size = vec2(50.0, 36.0);
+        let rows = |copies: &[u32], room: f32| wrap_item_rows(copies, size, room, |copies| *copies);
+        assert!(rows(&[], 300.0).is_empty());
+        let three = 3.0 * size.x + 2.0 * GAP;
+        assert_eq!(rows(&[1; 5], three), [vec![0, 1, 2], vec![3, 4]]);
+        assert_eq!(rows(&[1; 5], three - 0.5), [vec![0, 1], vec![2, 3], vec![4]]);
+        assert_eq!(rows(&[2, 1, 1], three - 5.0), [vec![0], vec![1, 2]], "both copies take room, and what is between them");
+        assert_eq!(rows(&[1, 1], 20.0), [vec![0], vec![1]], "one wider than the room has a row of its own");
+        assert_eq!(wrap_item_rows_with_gap(&[1; 5], size, 3.0 * size.x + 2.0 * CORE_GAP, CORE_GAP, |_| 1), [vec![0, 1, 2], vec![3, 4]]);
     }
 }

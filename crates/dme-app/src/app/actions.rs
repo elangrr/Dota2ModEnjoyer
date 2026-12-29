@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use dme_core::apply::Pick;
+use dme_core::apply::{EffectsFor, Pick};
 use dme_core::builds::{Builds, GameTexts};
 use dme_core::catalog::Catalog;
 use dme_core::draft::{Rank, Role};
@@ -11,6 +11,7 @@ use dme_core::shop_builds::ShopBuilds;
 use eframe::egui;
 
 use super::{App, Banner, PRESETS_FILE, SETTINGS_FILE};
+use crate::presets::{Presets, place_of, settled_scope};
 use crate::status::{Busy, Tone};
 use crate::support;
 use crate::views;
@@ -18,6 +19,10 @@ use crate::worker::{Job, ShopBuildsInput};
 
 impl App {
     pub(super) fn play(&mut self, launch_game: bool) {
+        if self.should_review_before_play() {
+            self.open_compatibility(Some(launch_game));
+            return;
+        }
         self.prepare_game(launch_game, false, None);
     }
 
@@ -39,7 +44,8 @@ impl App {
         let selected = trial.map_or_else(|| self.loadout.clone(), |mode| mode.selection(&self.loadout));
         let picks = selected.picks().to_vec();
         let effects_for = selected.effects_for().clone();
-        self.history.begin(selected, trial, self.game.as_ref().map(|g| g.build.clone()).unwrap_or_default());
+        let guides = shop_builds.is_some() || shop_input.is_some();
+        self.history.begin(selected, trial, self.game.as_ref().map(|g| g.build.clone()).unwrap_or_default(), guides);
         let start = launch_game && !self.options.no_start;
         let launch = self.settings.launch_options();
         worker.send(Job::Play { picks, effects_for, start, force, launch, shop_builds, shop_input });
@@ -59,7 +65,6 @@ impl App {
     pub(super) fn bring_back(&mut self) {
         self.banner = None;
         self.loadout.bring_back();
-        self.saved = self.loadout.clone();
         self.save_picks();
     }
 
@@ -74,9 +79,6 @@ impl App {
     }
 
     pub(super) fn rebuild_cache(&mut self) {
-        if self.pending_load || self.busy.is_some() || self.worker.is_none() {
-            return;
-        }
         dme_core::catalog::clear_cache(&self.data_dir);
         (self.texts, self.texts_coming) = (None, None);
         self.clear_shop_builds_cache();
@@ -108,50 +110,60 @@ impl App {
     }
 
     pub(super) fn save_picks(&mut self) -> bool {
+        self.saved = self.loadout.clone();
         self.loadout_rev = self.loadout_rev.wrapping_add(1);
         let Some(engine) = &self.engine else { return false };
-        let dota = engine.dota.root().to_path_buf();
         match self.loadout.save(&engine.loadout_file()) {
             Ok(()) => {
                 self.history.changed(&self.data_dir, &self.loadout);
                 true
             }
             Err(error) => {
-                let error = crate::lang::words::error(&error, &dota);
+                let error = crate::lang::words::error(&error, self.dota_root());
                 self.banner = Some(Banner::new(Tone::Warn, tr!(PicksNotSaved, error)));
                 false
             }
         }
     }
 
-    fn save_presets(&mut self) {
-        if let Err(error) = self.presets.save(&self.data_dir.join(PRESETS_FILE)) {
+    fn change_presets<T>(&mut self, change: impl FnOnce(&mut Presets) -> Option<T>) -> Option<T> {
+        let mut presets = self.presets.clone();
+        let done = change(&mut presets)?;
+        if let Err(error) = presets.save(&self.data_dir.join(PRESETS_FILE)) {
             let error = crate::lang::words::error(&error, self.dota_root());
             self.banner = Some(Banner::new(Tone::Warn, tr!(PresetsNotSaved, error)));
+            return None;
         }
+        self.presets = presets;
+        Some(done)
     }
 
-    pub(super) fn save_preset(&mut self) {
-        let Some(name) = self.presets.keep(&self.preset_name, self.loadout.picks()) else { return };
-        self.preset_name.clear();
+    pub(super) fn save_preset(&mut self, place: Option<usize>) {
+        let name = match place {
+            Some(place) => self.presets.all().get(place).map(|preset| preset.name.clone()),
+            None => Some(self.preset_bar.name.clone()),
+        };
+        let (Some(name), now) = (name, self.loadout.clone()) else { return };
+        let Some(name) = self.change_presets(|presets| presets.keep(&name, now.picks(), Some(now.effects_for()))) else { return };
+        if place.is_none() || place_of(self.presets.all(), &self.preset_bar.name) == place {
+            self.preset_bar.name.clear();
+        }
+        self.preset_bar.asked = None;
         self.banner = Some(Banner::new(Tone::Good, tr!(PresetSaved, name)));
-        self.save_presets();
+    }
+
+    pub(super) fn rename_preset(&mut self, place: usize, name: &str) {
+        if self.change_presets(|presets| presets.rename(place, name).then_some(())).is_some() {
+            self.preset_bar.asked = None;
+        }
     }
 
     pub(super) fn use_preset(&mut self, catalog: &Catalog, place: usize) {
-        let Some(preset) = self.presets.get(place).cloned() else { return };
-        let before = self.loadout.clone();
-        let mut picked = Loadout::default();
-        picked.set_effects_for(before.effects_for().clone());
-        let mut gone = 0usize;
-        for pick in &preset.picks {
-            let Some(settled) = catalog.settled(pick) else {
-                gone += 1;
-                continue;
-            };
-            apply_pick(&mut picked, catalog, settled);
-        }
-        if !preset.picks.is_empty() && picked.is_empty() {
+        let Some(preset) = self.presets.all().get(place).cloned() else { return };
+        let (before, saved_before) = (self.loadout.clone(), self.saved.clone());
+        let effects_for = preset.effects_for.as_ref().map_or_else(|| before.effects_for().clone(), |scope| settled_scope(catalog, scope).0);
+        let (picked, gone) = settled_picks(catalog, &preset.picks, &effects_for);
+        if picked.is_empty() {
             self.banner = Some(Banner::new(Tone::Warn, tr!(PresetNothingInGame, name = preset.name)));
             return;
         }
@@ -161,9 +173,11 @@ impl App {
             many => tr!(PresetPickedWithout, name = preset.name, count = many),
         };
         self.loadout = picked;
-        self.saved = self.loadout.clone();
         if self.save_picks() {
+            self.preset_bar.close();
             self.banner = Some(Banner::with_undo(text, before));
+        } else {
+            (self.loadout, self.saved) = (before, saved_before);
         }
     }
 
@@ -172,34 +186,35 @@ impl App {
         self.banner = Some(Banner::new(Tone::Good, said));
     }
 
-    pub(super) fn take_in(&mut self, catalog: &Catalog, picks: &[Pick], left_out: usize) {
-        let before = self.loadout.clone();
-        for pick in picks {
-            apply_pick(&mut self.loadout, catalog, pick.clone());
-        }
-        self.saved = self.loadout.clone();
+    pub(super) fn take_in(&mut self, catalog: &Catalog, picks: &[Pick], left_out: usize) -> bool {
+        let (before, saved_before) = (self.loadout.clone(), self.saved.clone());
+        take_picks(&mut self.loadout, catalog, picks);
         let text = taken_in_words(picks.len(), left_out, before.kept_away().len());
         if self.save_picks() {
             self.banner = Some(Banner::with_undo(text, before));
+            true
+        } else {
+            (self.loadout, self.saved) = (before, saved_before);
+            false
         }
     }
 
-    pub(super) fn keep_code(&mut self, name: &str, picks: &[Pick]) {
-        let Some(name) = self.presets.keep(name, picks) else { return };
+    pub(super) fn keep_code(&mut self, name: &str, picks: &[Pick]) -> bool {
+        let Some(name) = self.change_presets(|presets| presets.keep(&presets.free_name(name), picks, None)) else { return false };
         self.banner = Some(Banner::new(Tone::Good, tr!(CodeKept, name)));
-        self.save_presets();
+        true
     }
 
     pub(super) fn forget_preset(&mut self, place: usize) {
-        if let Some(preset) = self.presets.forget(place) {
+        if let Some(preset) = self.change_presets(|presets| presets.forget(place)) {
+            self.preset_bar.close();
             self.banner = Some(Banner::new(Tone::Plain, tr!(PresetForgotten, name = preset.name)));
-            self.save_presets();
         }
     }
 
     pub(super) fn picks_were_changed(&mut self) {
         let removed = taken_off(&self.saved, &self.loadout);
-        let before = std::mem::replace(&mut self.saved, self.loadout.clone());
+        let before = std::mem::take(&mut self.saved);
         if !self.save_picks() {
             return;
         }
@@ -244,7 +259,20 @@ fn play_shop_plan(
     (None, input)
 }
 
-pub(super) fn apply_pick(loadout: &mut Loadout, catalog: &Catalog, pick: Pick) {
+pub(crate) fn settled_picks(catalog: &Catalog, picks: &[Pick], effects_for: &EffectsFor) -> (Loadout, usize) {
+    let mut settled = Loadout::default();
+    settled.set_effects_for(effects_for.clone());
+    let mut gone = 0;
+    for pick in picks {
+        match catalog.settled(pick) {
+            Some(pick) => apply_pick(&mut settled, catalog, pick),
+            None => gone += 1,
+        }
+    }
+    (settled, gone)
+}
+
+fn apply_pick(loadout: &mut Loadout, catalog: &Catalog, pick: Pick) {
     if let Some(slot) = catalog.slot(pick.hero.as_deref(), &pick.slot) {
         views::loadout::make_way(loadout, slot);
     }
@@ -254,6 +282,15 @@ pub(super) fn apply_pick(loadout: &mut Loadout, catalog: &Catalog, pick: Pick) {
         views::loadout::equip_persona_for(loadout, hero_id, &pick.slot, &hero.slots);
     }
     loadout.set(pick);
+}
+
+fn take_picks(loadout: &mut Loadout, catalog: &Catalog, picks: &[Pick]) {
+    for pick in picks {
+        views::loadout::clear_other_personas(loadout, pick, catalog.slots(pick.hero.as_deref()));
+    }
+    for pick in picks {
+        apply_pick(loadout, catalog, pick.clone());
+    }
 }
 
 fn taken_in_words(picked: usize, left_out: usize, were_away: usize) -> String {
@@ -306,6 +343,50 @@ mod tests {
     }
 
     #[test]
+    fn a_code_of_another_persona_leaves_no_pieces_of_the_one_before_and_stored_picks_stay_whole() {
+        use dme_core::catalog::{Entry, Hero, Slot};
+        let entry = |id: &str, persona: Option<u32>| Entry { id: id.to_string(), name: id.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, persona, gaps: Vec::new() };
+        let slot = |id: &str, items: Vec<Entry>| Slot { id: id.to_string(), name: id.to_string(), default: entry("0", None), items, effects: Default::default(), shared_with: Vec::new() };
+        let slots = vec![
+            slot("persona_selector", vec![entry("acolyte", Some(2)), entry("zealot", Some(1))]),
+            slot("weapon_persona_1", vec![entry("zeal axe", None)]),
+            slot("head_persona_1", vec![entry("zeal hood", None)]),
+            slot("weapon_persona_2", vec![entry("meek axe", None)]),
+        ];
+        let axe = Hero { id: AXE.to_string(), name: "Axe".to_string(), aliases: Vec::new(), attribute: None, picture: None, sets: Vec::new(), slots };
+        let mut catalog = Catalog { heroes: vec![axe], ..Catalog::default() };
+        catalog.rebuild_indexes();
+        let take = |loadout: &mut Loadout, picks: &[Pick]| take_picks(loadout, &catalog, picks);
+
+        let zealot = [Pick::hero(AXE, "persona_selector", "zealot").styled(1), Pick::hero(AXE, "weapon_persona_1", "zeal axe").styled(2), Pick::hero(AXE, "head_persona_1", "zeal hood")];
+        let acolyte = [Pick::hero(AXE, "persona_selector", "acolyte").styled(1), Pick::hero(AXE, "weapon_persona_2", "meek axe")];
+        let mut first = Loadout::default();
+        take(&mut first, &zealot);
+        assert_eq!(first.picks(), zealot, "with its styles");
+        let same = dme_core::loadout::same_picks;
+        for code in [[0, 1], [1, 0]].map(|order| order.map(|place| acolyte[place].clone())) {
+            let mut loadout = first.clone();
+            take(&mut loadout, &code);
+            assert!(same(loadout.picks(), &acolyte), "{:?}", loadout.picks());
+        }
+        for (code, wanted) in [(&acolyte[..1], &acolyte[..1]), (&acolyte[1..], &[Pick::hero(AXE, "persona_selector", "acolyte"), acolyte[1].clone()][..])] {
+            let mut loadout = first.clone();
+            take(&mut loadout, code);
+            assert!(same(loadout.picks(), wanted), "{:?}", loadout.picks());
+        }
+        let mixed = [zealot[0].clone(), zealot[1].clone(), zealot[2].clone(), acolyte[1].clone()];
+        let mut by_code = Loadout::default();
+        take(&mut by_code, &mixed);
+        assert_eq!(by_code.picks(), mixed);
+        let mut by_preset = Loadout::default();
+        mixed.iter().for_each(|pick| apply_pick(&mut by_preset, &catalog, pick.clone()));
+        assert_eq!(by_preset.picks(), mixed);
+        let mut from_the_last_run = Loadout::from_picks(mixed.clone());
+        from_the_last_run.settle(|pick| catalog.settled(pick).map(|settled| settled.styled(pick.style)));
+        assert_eq!(from_the_last_run.picks(), mixed);
+    }
+
+    #[test]
     fn what_became_of_the_other_picks_is_said_once_a_codes_picks_are_picked() {
         assert_eq!(taken_in_words(1, 0, 0), "The code's pick is picked. Your other picks stay as they were.");
         assert_eq!(taken_in_words(3, 0, 0), "The code's 3 picks are picked. Your other picks stay as they were.");
@@ -334,5 +415,147 @@ mod tests {
 
         let (sb, input) = play_shop_plan(true, None, Some(&builds), None, Rank::Legend, None);
         assert!(sb.is_none() && input.is_none());
+    }
+
+    fn preset_test_catalog() -> Catalog {
+        use dme_core::catalog::{Effect, Entry, Hero, Slot, StyleEntry};
+        let styled = |id: &str, styles: u32| Entry {
+            id: id.to_string(),
+            name: id.to_string(),
+            picture: None,
+            styles: (0..styles).map(|index| StyleEntry { index, name: format!("s{index}"), picture: None, color: None }).collect(),
+            rarity: None,
+            worn_in: None,
+            persona: None,
+            gaps: Vec::new(),
+        };
+        let slot = |id: &str, items: Vec<Entry>, effects: Vec<Effect>| Slot {
+            id: id.to_string(),
+            name: id.to_string(),
+            default: styled("0", 0),
+            items,
+            effects: effects.into(),
+            shared_with: Vec::new(),
+        };
+        let fx = |id: u32, name: &str, colorable: bool| Effect { id, name: name.to_string(), for_couriers: true, colorable, default_color: None };
+        let axe = Hero {
+            id: AXE.to_string(),
+            name: "Axe".to_string(),
+            aliases: Vec::new(),
+            attribute: None,
+            picture: None,
+            sets: Vec::new(),
+            slots: vec![slot("weapon", vec![styled("9040", 3), styled("9041", 1)], Vec::new())],
+        };
+        let kez = Hero { id: "npc_dota_hero_kez".to_string(), name: "Kez".to_string(), aliases: Vec::new(), attribute: None, picture: None, sets: Vec::new(), slots: Vec::new() };
+        let mut catalog = Catalog {
+            heroes: vec![axe],
+            plain_heroes: vec![kez],
+            world: vec![
+                slot("courier", vec![styled("10003", 2), styled("10096", 1)], vec![fx(15, "Ethereal Flame", true)]),
+                slot(dme_core::trails::SLOT, vec![styled("ethereal_flame", 17)], Vec::new()),
+                slot("emblem", vec![styled("12996", 1)], Vec::new()),
+            ],
+            hero_effects: vec![fx(15, "Ethereal Flame", true)].into(),
+            ..Catalog::default()
+        };
+        catalog.rebuild_indexes();
+        catalog
+    }
+
+    #[test]
+    fn preset_save_use_undo_legacy_scope_share_and_failed_saves_behave_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let catalog = preset_test_catalog();
+        let mut app = crate::app::chrome::headless::app(&ctx, dir.path(), crate::settings::Settings::default());
+
+        let full_picks = [
+            Pick::hero(AXE, "weapon", "9040").styled(2),
+            Pick::hero(AXE, dme_core::apply::HERO_EFFECT_SLOT, "15").styled(3),
+            Pick::world("courier", "10003").styled(1).with_effect(Some(15)),
+            Pick::world(dme_core::trails::SLOT, "ethereal_flame").styled(13),
+        ];
+        app.loadout = Loadout::from_picks(full_picks.clone());
+        app.loadout.set_effects_for(EffectsFor::These(vec![AXE.to_string(), "npc_dota_hero_kez".to_string()]));
+        app.preset_bar.name = "  Ranked   Full ".to_string();
+        app.save_preset(None);
+        assert!(app.preset_bar.name.is_empty());
+        assert_eq!(app.presets.all().len(), 1);
+        assert_eq!(app.presets.all()[0].name, "Ranked Full");
+        assert_eq!(app.presets.all()[0].effects_for, Some(EffectsFor::These(vec![AXE.to_string(), "npc_dota_hero_kez".to_string()])));
+
+        let reloaded = Presets::load(&app.data_dir.join(PRESETS_FILE)).unwrap();
+        assert_eq!(reloaded, app.presets);
+
+        let code = share::code(Some(&app.presets.all()[0].name), &app.presets.all()[0].picks);
+        let shared = share::read(&code).unwrap();
+        assert_eq!(shared.picks, full_picks);
+        assert!(app.keep_code(shared.name.as_deref().unwrap(), &shared.picks));
+        assert_eq!(app.presets.all().len(), 2);
+        assert_eq!(app.presets.all()[1].name, "Ranked Full 2");
+        assert_eq!(app.presets.all()[1].effects_for, None);
+
+        app.loadout = Loadout::from_picks([Pick::hero(AXE, "weapon", "9041")]);
+        app.loadout.set_effects_for(EffectsFor::Every);
+        app.loadout.put_away();
+        let before_away = app.loadout.clone();
+        app.use_preset(&catalog, 1);
+        assert!(!app.loadout.is_put_away());
+        assert_eq!(app.loadout.effects_for(), &EffectsFor::Every, "missing scope keeps current recipients");
+        assert_eq!(app.loadout.picks(), full_picks);
+        let undo = app.banner.take().and_then(|banner| banner.undo).expect("undo offered");
+        assert_eq!(undo, before_away, "undo restores put-away picks and previous scope");
+
+        app.loadout = before_away.clone();
+        app.presets.keep(
+            "Partial",
+            &[Pick::hero(AXE, "weapon", "9040").styled(2), Pick::hero(AXE, "head", "gone")],
+            Some(&EffectsFor::These(vec![AXE.to_string(), "npc_dota_hero_gone".to_string()])),
+        );
+        app.presets.save(&app.data_dir.join(PRESETS_FILE)).unwrap();
+        app.use_preset(&catalog, 2);
+        assert_eq!(app.loadout.picks(), [Pick::hero(AXE, "weapon", "9040").styled(2)]);
+        assert_eq!(app.loadout.effects_for(), &EffectsFor::These(vec![AXE.to_string()]));
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.undo.as_ref() == Some(&before_away)));
+
+        let current = app.loadout.clone();
+        app.presets.keep("Dead", &[Pick::hero(AXE, "head", "gone")], Some(&EffectsFor::Every));
+        app.presets.save(&app.data_dir.join(PRESETS_FILE)).unwrap();
+        app.use_preset(&catalog, 3);
+        assert_eq!(app.loadout, current);
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.tone == Tone::Warn && banner.undo.is_none()));
+
+        app.rename_preset(0, "Ranked Main");
+        assert_eq!(app.presets.all()[0].name, "Ranked Main");
+
+        std::fs::write(app.data_dir.join(PRESETS_FILE), b"{broken").unwrap();
+        let snapshot = app.presets.clone();
+        app.preset_bar.name = "Unsaved".to_string();
+        app.preset_bar.open = Some(0);
+        app.preset_bar.asked = Some(views::picks::Asked::Forget);
+        app.save_preset(None);
+        assert_eq!(app.presets, snapshot);
+        assert_eq!(app.preset_bar.name, "Unsaved");
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.tone == Tone::Warn));
+        app.rename_preset(0, "Other");
+        assert_eq!(app.presets, snapshot);
+        app.forget_preset(0);
+        assert_eq!(app.presets, snapshot);
+        assert_eq!(app.preset_bar.open, Some(0));
+        assert!(!app.keep_code("From code", &full_picks));
+        assert_eq!(app.presets, snapshot);
+
+        let picks_path = app.engine.as_ref().unwrap().loadout_file();
+        std::fs::write(&picks_path, b"{broken").unwrap();
+        let before_fail = app.loadout.clone();
+        app.preset_bar.open = Some(0);
+        app.use_preset(&catalog, 0);
+        assert_eq!(app.loadout, before_fail);
+        assert_eq!(app.saved, before_fail);
+        assert_eq!(app.preset_bar.open, Some(0), "card stays open to retry");
+        assert!(!app.take_in(&catalog, &[Pick::world("emblem", "12996")], 0));
+        assert_eq!(app.loadout, before_fail);
+        assert_eq!(app.saved, before_fail);
     }
 }

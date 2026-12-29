@@ -186,11 +186,11 @@ fn a_talent_says_what_it_does_with_the_amounts_of_the_games_files() {
 #[test]
 fn an_item_that_is_only_a_part_of_another_is_not_an_item_of_its_own() {
     let texts = texts();
-    assert!(texts.is_part_of("item_pers", "item_bfury"));
-    assert!(texts.is_part_of("item_quelling_blade", "item_bfury"), "a part that is named with a star");
-    assert!(texts.is_part_of("item_void_stone", "item_bfury"), "a part of a part");
-    assert!(texts.is_part_of("ITEM_BASHER", "item_abyssal_blade"));
-    assert!(!texts.is_part_of("item_bfury", "item_pers") && !texts.is_part_of("item_basher", "item_bfury") && !texts.is_part_of("item_other", "item_pers"));
+    assert!(texts.is_part_of_lower("item_pers", "item_bfury"));
+    assert!(texts.is_part_of_lower("item_quelling_blade", "item_bfury"), "a part that is named with a star");
+    assert!(texts.is_part_of_lower("item_void_stone", "item_bfury"), "a part of a part");
+    assert!(texts.is_part_of_lower("item_basher", "item_abyssal_blade"));
+    assert!(!texts.is_part_of_lower("item_bfury", "item_pers") && !texts.is_part_of_lower("item_basher", "item_bfury") && !texts.is_part_of_lower("item_other", "item_pers"));
 
     let builds = read(&file()).unwrap();
     let build = builds.of(PA, Rank::Archon, Role::Carry).unwrap();
@@ -251,7 +251,6 @@ fn a_build_has_a_core_and_other_items_that_go_by_the_enemy() {
     let nearly_all = HashMap::from([("item_monkey_king_bar".to_string(), 900.0)]);
     let lopsided = Builds { against: HashMap::from([("x".to_string(), nearly_all)]), ..read(&file()).unwrap() };
     assert_eq!(lopsided.others(PA, &sure, &texts, &["x"])[0].share, 99.0);
-    assert_eq!((builds.times_against("npc_dota_hero_axe", "item_basher"), builds.times_against("npc_dota_hero_axe", "item_bfury"), builds.times_against("npc_dota_hero_lina", "item_basher")), (Some(2.0), None, None));
     assert_eq!(builds.all_against().count(), 3);
     assert_eq!(builds.bought_against("item_basher"), [("npc_dota_hero_axe", 2.0), ("npc_dota_hero_windrunner", 1.5)]);
     assert!(builds.bought_against("item_bfury").is_empty());
@@ -298,7 +297,7 @@ fn files_that_cannot_be_read_add_nothing() {
     assert!(neutral_tiers(b"").is_empty() && neutral_tiers(b"{{{").is_empty() && neutral_tiers(b"\"neutral_items\" { }").is_empty());
     let texts = GameTexts::from_files(Names::default(), &[b"\"DOTAHeroes\" { \"broken".to_vec(), Vec::new()], b"{{{", b"nonsense {");
     assert!(texts.talents(PA).is_empty());
-    assert!(!texts.is_part_of("item_pers", "item_bfury"));
+    assert!(!texts.is_part_of_lower("item_pers", "item_bfury"));
     assert_eq!(texts.item_name("item_blink"), "Blink");
 }
 
@@ -378,6 +377,13 @@ fn an_item_whose_name_the_game_keeps_under_n_has_it() {
 }
 
 #[test]
+fn an_items_name_is_without_the_note_on_grammar_russian_ones_start_with() {
+    let names = r##""lang" { "Tokens" { "DOTA_Tooltip_Ability_item_chipped_vest:n" "#|n|#Chipped Vest" } }"##;
+    let texts = GameTexts::from_files(Names::parse(names.as_bytes()), &[], b"", b"");
+    assert_eq!(texts.item_name("item_chipped_vest"), "Chipped Vest");
+}
+
+#[test]
 fn a_talent_the_numbers_do_not_count_is_new_where_they_count_talents_the_hero_no_longer_has() {
     let own = |ids: &[&str]| ids.iter().map(|id| Talent { id: id.to_string(), text: String::new() }).collect::<Vec<_>>();
     let taken = |talent: &str, matches: u64| Taken { talent: talent.to_string(), matches, wins: matches / 2 };
@@ -410,8 +416,8 @@ fn parallel_hero_parsing_matches_sequential_order_and_single_pass_items_keeps_fi
     assert_eq!(texts.talents("npc_dota_hero_test_19")[0].text, "+250 Health");
     assert_eq!(texts.item_cost("ITEM_TEST"), Some(100));
     assert!(texts.can_be_bought("ITEM_TEST"));
-    assert!(texts.is_part_of("item_part", "item_test"));
-    assert!(!texts.is_part_of("item_part", "item_other"));
+    assert!(texts.is_part_of_lower("item_part", "item_test"));
+    assert!(!texts.is_part_of_lower("item_part", "item_other"));
 }
 
 #[test]
@@ -441,7 +447,7 @@ fn reading_game_texts_from_an_archive_reads_many_hero_files_in_parallel() {
     let texts = GameTexts::read(&archive);
     assert_eq!(texts.item_name("item_blink"), "Blink Dagger");
     assert_eq!(texts.neutral_tiers().len(), 2);
-    assert!(texts.is_part_of("item_pers", "item_bfury"));
+    assert!(texts.is_part_of_lower("item_pers", "item_bfury"));
     for i in 0..12 {
         let hero = format!("npc_dota_hero_h{i:02}");
         assert_eq!(texts.talents(&hero).len(), 1, "{hero}");

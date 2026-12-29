@@ -1,11 +1,8 @@
 use std::borrow::Cow;
 
-use super::{KIND_MASK, MARK, MAX_DEPTH, MAX_PREALLOC, SUBTYPE, StringTable, TRAILER, Value, align, checked_take, kind, lz4, read_c_strings, u32_at_what};
+use super::kind::{self, LONG_ARRAY};
+use super::{KIND_MASK, LZ4, MARK, MAX_DEPTH, MAX_PREALLOC, SUBTYPE, StringTable, TRAILER, UNPACKED, Value, WHAT, checked_take, lz4, read_c_strings, u32_at_what};
 use crate::error::{Error, Result};
-
-const WHAT: &str = "a compiled particle file";
-
-const LONG_ARRAY: u8 = kind::LONG_ARRAY;
 
 mod at {
     pub const COMPRESSION: usize = 20;
@@ -22,13 +19,10 @@ mod at {
     pub const TWOS: usize = 64;
 }
 
-const UNPACKED: u32 = 0;
-const LZ4: u32 = 1;
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
-    header: Vec<u8>,
-    strings: Vec<String>,
+    pub(super) header: Vec<u8>,
+    pub(super) strings: Vec<String>,
     pub root: Value,
 }
 
@@ -40,7 +34,7 @@ pub fn is_earlier(block: &[u8]) -> bool {
     block.len() >= 4 && (2..=4).contains(&block[0]) && &block[1..4] == b"3VK"
 }
 
-pub(super) fn from_the_first_version(block: &[u8]) -> Result<Cow<'_, [u8]>> {
+pub(crate) fn from_the_first_version(block: &[u8]) -> Result<Cow<'_, [u8]>> {
     const HEADER: usize = 40;
     if block.get(..4) != Some(b"\x013VK".as_slice()) {
         return Ok(Cow::Borrowed(block));
@@ -101,9 +95,9 @@ pub fn read(block: &[u8]) -> Result<Document> {
     let (header, buffer) = unpack(block)?;
     let take = |at: usize, len: usize| checked_take(&buffer, at, len, WHAT);
     let bytes = take(0, u32_at(block, at::BYTES)? as usize)?;
-    let ints_at = align(bytes.len(), 4);
+    let ints_at = bytes.len().next_multiple_of(4);
     let ints = take(ints_at, 4usize.checked_mul(u32_at(block, at::INTS)? as usize).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?)?;
-    let eights_at = align(ints_at + ints.len(), 8);
+    let eights_at = (ints_at + ints.len()).next_multiple_of(8);
     let eights = take(eights_at, 8usize.checked_mul(u32_at(block, at::EIGHTS)? as usize).ok_or_else(|| Error::format(WHAT, "its values are cut short"))?)?;
     let rest_at = eights_at + eights.len();
     let rest = take(rest_at, u32_at(block, at::STRINGS_AND_KINDS)? as usize)?;
@@ -264,10 +258,6 @@ struct Writer {
 }
 
 impl Writer {
-    fn string(&mut self, text: &str) -> i32 {
-        self.strings.intern(text)
-    }
-
     fn int(&mut self, value: i32) {
         self.ints.extend_from_slice(&value.to_le_bytes());
     }
@@ -304,7 +294,7 @@ impl Writer {
             Value::Int(_, value) => self.eights.extend_from_slice(&value.to_le_bytes()),
             Value::Double(value) => self.eights.extend_from_slice(&value.to_le_bytes()),
             Value::String(text) => {
-                let index = text.as_deref().map_or(-1, |text| self.string(text));
+                let index = text.as_deref().map_or(-1, |text| self.strings.intern(text));
                 self.int(index);
             }
             Value::Array(items) => {
@@ -318,7 +308,7 @@ impl Writer {
                 self.objects += 1;
                 self.int(members.len() as i32);
                 for (name, value) in members {
-                    let index = if name.is_empty() { -1 } else { self.string(name) };
+                    let index = if name.is_empty() { -1 } else { self.strings.intern(name) };
                     self.int(index);
                     self.value(value, None)?;
                 }
@@ -352,14 +342,6 @@ impl Writer {
 }
 
 impl Document {
-    pub(crate) fn into_parts(self) -> (Vec<u8>, Vec<String>, Value) {
-        (self.header, self.strings, self.root)
-    }
-
-    pub(crate) fn from_parts(header: Vec<u8>, strings: Vec<String>, root: Value) -> Self {
-        Document { header, strings, root }
-    }
-
     #[cfg(test)]
     pub(crate) fn made(version: u8, compression: u32, root: Value) -> Document {
         let mut header = vec![version, b'3', b'V', b'K'];
@@ -380,9 +362,9 @@ impl Document {
         writer.ints[..4].copy_from_slice(&count.to_le_bytes());
 
         let mut buffer = writer.bytes.clone();
-        buffer.resize(align(buffer.len(), 4), 0);
+        buffer.resize(buffer.len().next_multiple_of(4), 0);
         buffer.extend_from_slice(&writer.ints);
-        buffer.resize(align(buffer.len(), 8), 0);
+        buffer.resize(buffer.len().next_multiple_of(8), 0);
         buffer.extend_from_slice(&writer.eights);
         let strings_at = buffer.len();
         for text in &writer.strings.strings {
@@ -468,7 +450,7 @@ mod tests {
         for (version, compression) in [(2, LZ4), (3, UNPACKED), (4, LZ4), (4, UNPACKED)] {
             let block = Document::made(version, compression, system()).write().unwrap();
             assert!(is_earlier(&block));
-            let mut read_back = read(&block).unwrap();
+            let read_back = read(&block).unwrap();
             assert_eq!(read_back.root, system(), "version {version}");
             let mut plain = read_back.clone();
             plain.not_compressed();
@@ -479,7 +461,6 @@ mod tests {
             if compression == UNPACKED {
                 assert_eq!(plain, block);
             }
-            read_back = read(&block).unwrap();
             assert_eq!(read_back.write().unwrap(), block, "version {version}");
         }
     }

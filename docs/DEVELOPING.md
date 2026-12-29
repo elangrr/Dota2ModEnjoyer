@@ -17,13 +17,14 @@ target\release\dme.exe dev try-all              builds every pick in memory; 0 F
 `cargo build --release` builds both programs: `target\release\Dota2ModEnjoyer.exe` and
 `target\release\dme.exe`. Each is one file that needs nothing else beside it.
 
-The release profile uses thin link-time optimization (`lto = "thin"`) and leaves the names of
-the functions in the programs (`strip = false`). With those names taken out the app is 9 MB
-smaller, and Microsoft's virus scanner took it for malware.
+The release profile uses thin link-time optimization (`lto = "thin"`), single codegen unit
+(`codegen-units = 1`), and `strip = false`. Releases are built with the native Windows MSVC target
+(`x86_64-pc-windows-msvc`).
 
 Both files say their name, maker and version to Windows, and the app's file wears the logo
-(`assets/icon.ico`). That is compiled in by `windres`, which comes with the MinGW tools. If
-`windres` is not in the `PATH`, the build warns and makes the programs without those details.
+(`assets/icon.ico`). On MSVC builds that is compiled in by the Windows SDK's `rc.exe`; on MinGW
+builds it is compiled in by `windres`. If neither tool is available, the build warns and makes the
+programs without those details.
 `assets/logo.svg` is the one drawing of the logo. The app draws its window icon and the mark in
 its side bar from the same numbers (`crates/dme-app/src/logo.rs`), and a test compares the two.
 
@@ -46,7 +47,10 @@ On the disposable copy, use `--dota <copy> --data-dir <scratch> --no-start --no-
 mod chunk and check that File check reports damage before Rebuild mods restores it. Test
 normal Dota, then a selection without World. Compare selected and applied items with
 `dme status` using the same folders. The picks and preset files should be unchanged.
-Reopen with `--open history` to check that previous selections survive a restart.
+Reopen with `--open history` to check that previous selections and crash comparisons survive a
+restart. Compatibility checks (`compat_snapshot.json`), preset cards (`presets.json`) and the
+cosmetic preview modal (right-click or corner inspect button) can also be verified in off-screen
+screenshots on the same isolated scratch folder.
 
 The code is three crates: `dme-core` (everything that reads and writes files), `dme-cli` (`dme`)
 and `dme-app` (the window, made with `egui`).

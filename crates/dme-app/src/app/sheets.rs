@@ -1,5 +1,4 @@
 use dme_core::apply::Pick;
-use dme_core::engine::ModState;
 use dme_core::launch;
 use dme_core::share::{self, LONGEST_NAME};
 use eframe::egui::{self, CornerRadius, RichText};
@@ -36,7 +35,7 @@ const HELP: [(T, T); 19] = [
     (T::HelpAfterUpdate, T::HelpAfterUpdateText),
     (T::HelpVac, T::HelpVacText),
     (T::HelpNotListed, T::HelpNotListedText),
-    (T::HelpBackToNormal, T::HelpBackToNormalText),
+    (T::BackToNormal, T::HelpBackToNormalText),
     (T::HelpReporting, T::HelpReportingText),
 ];
 
@@ -48,6 +47,11 @@ impl App {
             Some(Sheet::Setup(mut panel)) => {
                 if !self.setup_sheet(ctx, &mut panel) {
                     self.sheet = Some(Sheet::Setup(panel));
+                }
+            }
+            Some(Sheet::Compatibility(mut state)) => {
+                if !self.compatibility_sheet(ctx, &mut state) && self.sheet.is_none() {
+                    self.sheet = Some(Sheet::Compatibility(state));
                 }
             }
             Some(Sheet::Help) => {
@@ -82,7 +86,7 @@ impl App {
             None => tr!(VersionIs, version = VERSION),
         };
         let mut open_report = false;
-        let (_, closed) = modal_sheet(ctx, "help", 540.0, tr!(GoodToKnow), tr!(Close), true, |ui| {
+        let closed = modal_sheet(ctx, "help", 540.0, tr!(Tour4), tr!(Close), true, |ui| {
             ui.add_space(8.0);
             if ui.button(tr!(CheckSetup)).clicked() {
                 self.open_setup(false);
@@ -115,7 +119,7 @@ impl App {
     fn support_sheet(&mut self, ctx: &egui::Context) -> bool {
         let room = (ctx.content_rect().height() - 200.0).max(160.0);
         let mut said = None;
-        let (_, closed) = modal_sheet(ctx, "support", 500.0, tr!(SupportTitle), tr!(Close), true, |ui| {
+        let closed = modal_sheet(ctx, "support", 500.0, tr!(SupportTitle), tr!(Close), true, |ui| {
             ui.add_space(6.0);
             ui.label(dim(tr!(SupportWhy, app = TITLE)));
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -182,14 +186,11 @@ impl App {
         let current = self.loadout.effects_for().clone();
         let offered = self.offered_languages();
         let scroll_to_pool = std::mem::take(to_pool);
-        let shop_synced = self.current_shop_builds().is_some_and(|sb| {
-            self.game
-                .as_ref()
-                .is_some_and(|g| g.mods == ModState::On && g.package_is_current && !sb.tag.is_empty() && g.shop_builds_tag == sb.tag)
-        });
+        let shop_synced = self.shop_builds_in_game();
         let (mut language, mut pool, mut effects_for) = (None, None, None);
         let mut settings_changed = false;
-        let (mut open_dota, mut open_data, mut rebuild_cache, mut do_reset) = (false, false, false, false);
+        let mut open_folder = None;
+        let (mut rebuild_cache, mut do_reset) = (false, false);
 
         if !egui::Popup::is_any_open(ctx) {
             if pool_state.choosing.is_some()
@@ -203,7 +204,7 @@ impl App {
             }
         }
 
-        let (_, closed) = modal_sheet(ctx, "settings", width, tr!(SettingsTitle), tr!(Close), true, |ui| {
+        let closed = modal_sheet(ctx, "settings", width, tr!(SettingsTitle), tr!(Close), true, |ui| {
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 views::settings::heading(ui, tr!(Language));
@@ -316,10 +317,10 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(dota_path.is_some(), egui::Button::new(tr!(OpenDotaFolder))).clicked() {
-                        open_dota = true;
+                        open_folder = dota_path.clone();
                     }
                     if ui.button(tr!(OpenDataFolder)).clicked() {
-                        open_data = true;
+                        open_folder = Some(self.data_dir.clone());
                     }
                     if ui
                         .add_enabled(can_rebuild, egui::Button::new(tr!(RebuildCache)))
@@ -367,8 +368,7 @@ impl App {
         }
         if let Some(effects_for) = effects_for {
             self.loadout.set_effects_for(effects_for);
-            self.saved.set_effects_for(self.loadout.effects_for().clone());
-            self.save_picks();
+            self.picks_were_changed();
         }
         if auto_update != self.settings.auto_update {
             self.settings.auto_update = auto_update;
@@ -377,17 +377,10 @@ impl App {
                 self.update(ctx);
             }
         }
-        if open_dota
-            && let Some(path) = dota_path.as_deref()
-            && !self.open_folder(path)
+        if let Some(path) = open_folder
+            && !self.open_folder(&path)
         {
             self.banner = Some(Banner::new(Tone::Plain, tr!(FolderNotOpened, folder = path.display())));
-        }
-        if open_data {
-            let path = self.data_dir.clone();
-            if !self.open_folder(&path) {
-                self.banner = Some(Banner::new(Tone::Plain, tr!(FolderNotOpened, folder = path.display())));
-            }
         }
         if rebuild_cache {
             self.rebuild_cache();
@@ -408,7 +401,7 @@ impl App {
     pub(super) fn whats_new_sheet(&mut self, ctx: &egui::Context) {
         let Some(news) = self.whats_new.clone() else { return };
         let room = (ctx.content_rect().height() - 220.0).max(140.0);
-        let (_, closed) = modal_sheet(ctx, "whats new", 500.0, &tr!(UpdatedTo, version = VERSION), tr!(GotIt), true, |ui| {
+        let closed = modal_sheet(ctx, "whats new", 500.0, &tr!(UpdatedTo, version = VERSION), tr!(GotIt), true, |ui| {
             ui.add_space(4.0);
             ui.label(dim(tr!(WhatsNew)));
             ui.add_space(10.0);
@@ -416,7 +409,7 @@ impl App {
             egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 for version in &news {
                     if news.len() > 1 {
-                        ui.label(RichText::new(tr!(VersionNumber, version = version.number)).strong().color(theme::accent_text()));
+                        ui.label(RichText::new(tr!(VersionIs, version = version.number)).strong().color(theme::accent_text()));
                         ui.add_space(4.0);
                     }
                     for change in &version.changes {
@@ -452,7 +445,7 @@ impl App {
         }
         let preview_room = (ctx.content_rect().height() - 380.0).clamp(80.0, 220.0);
         let (mut use_them, mut keep) = (false, false);
-        let (_, closed) = modal_sheet(ctx, "share", 520.0, tr!(UseCodeTitle), tr!(Close), true, |ui| {
+        let closed = modal_sheet(ctx, "share", 520.0, tr!(UseCodeTitle), tr!(Close), true, |ui| {
             ui.add_space(4.0);
             ui.label(dim(tr!(PasteCode, prefix = share::PREFIX)));
             ui.add_space(8.0);
@@ -499,18 +492,17 @@ impl App {
             && let Some(Ok(taken)) = state.cached.as_ref().map(|c| &c.result).cloned()
         {
             if use_them {
-                self.take_in(&catalog, &taken.picks, taken.left_out);
+                return self.take_in(&catalog, &taken.picks, taken.left_out);
             } else {
                 let typed = state.name.trim().to_string();
-                self.keep_code(if typed.is_empty() { taken.name.as_deref().unwrap_or_default() } else { &typed }, &taken.picks);
+                return self.keep_code(if typed.is_empty() { taken.name.as_deref().unwrap_or_default() } else { &typed }, &taken.picks);
             }
-            return true;
         }
         closed
     }
 
     pub(super) fn tour(&mut self, ctx: &egui::Context) {
-        let (_, closed) = modal_sheet(ctx, "tour", 480.0, tr!(HowItWorks), tr!(GotIt), true, |ui| {
+        let closed = modal_sheet(ctx, "tour", 480.0, tr!(HowItWorks), tr!(GotIt), true, |ui| {
             ui.add_space(8.0);
             for (heading, sentence) in TOUR {
                 ui.label(RichText::new(lang::t(heading)).strong().color(theme::accent_text()));
@@ -526,7 +518,7 @@ impl App {
     }
 
     pub(super) fn notice(&mut self, ctx: &egui::Context) {
-        let (_, accepted) = modal_sheet(ctx, "notice", 480.0, tr!(BeforeYouStart), tr!(IUnderstand), false, |ui| {
+        let accepted = modal_sheet(ctx, "notice", 480.0, tr!(BeforeYouStart), tr!(IUnderstand), false, |ui| {
             ui.add_space(8.0);
             for paragraph in NOTICE {
                 ui.label(lang::t(paragraph));
@@ -541,38 +533,33 @@ impl App {
     }
 }
 
-pub(super) fn modal_sheet<R>(
+pub(super) fn modal_sheet(
     ctx: &egui::Context,
     id: &str,
     width: f32,
     title: &str,
     button: &str,
     dismissible: bool,
-    body: impl FnOnce(&mut egui::Ui) -> R,
-) -> (R, bool) {
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
     let shown = egui::Modal::new(egui::Id::unique(id)).frame(sheet()).show(ctx, |ui| {
         ui.set_width(width);
         ui.label(theme::title(title, 22.0));
-        let out = body(ui);
-        let clicked = ui.vertical_centered(|ui| ui.add(primary(button)).clicked()).inner;
-        (out, clicked)
+        body(ui);
+        ui.vertical_centered(|ui| ui.add(primary(button)).clicked()).inner
     });
     let should_close = dismissible && shown.should_close();
-    let (out, clicked) = shown.inner;
-    (out, clicked || should_close)
+    shown.inner || should_close
 }
 
 fn checkbox_row(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: &str) -> bool {
-    let before = *value;
-    ui.checkbox(value, RichText::new(label).strong());
+    let changed = ui.checkbox(value, RichText::new(label).strong()).changed();
     ui.label(dim(hint).small());
-    *value != before
+    changed
 }
 
 fn flag_checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: &str) -> bool {
-    let before = *value;
-    ui.checkbox(value, label).on_hover_text(hint);
-    *value != before
+    ui.checkbox(value, label).on_hover_text(hint).changed()
 }
 
 fn settings_card(ui: &mut egui::Ui, border: egui::Color32, body: impl FnOnce(&mut egui::Ui)) {
@@ -640,7 +627,46 @@ fn code_in_words<'a>(picks: &'a [Pick], left_out: usize, name_of: impl Fn(&'a st
 
 #[cfg(test)]
 mod tests {
+    use dme_core::apply::EffectsFor;
+    use dme_core::loadout::Loadout;
+
     use super::*;
+    use crate::app::chrome::headless::{app, drawn, frame};
+    use crate::settings::Settings;
+
+    fn click_in_settings(app: &mut App, words: &str) {
+        let ctx = egui::Context::default();
+        let mut pool = Default::default();
+        let mut show = |events| frame(&ctx, 0.0, events, |ui| { app.settings_sheet(ui.ctx(), &mut pool, &mut false, &mut false); });
+        show(Vec::new());
+        let place = drawn(&show(Vec::new()), words).expect("the button is there");
+        let button = |pressed| egui::Event::PointerButton { pos: place, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        show(vec![egui::Event::PointerMoved(place), button(true)]);
+        show(vec![button(false)]);
+    }
+
+    #[test]
+    fn choosing_the_heroes_for_effects_in_settings_ends_the_offer_to_undo_an_earlier_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(&egui::Context::default(), dir.path(), Settings::default());
+        let picks = Loadout::from_picks([Pick::world("ward", "1"), Pick::world("courier", "2")]);
+        app.saved = picks.clone();
+        app.picks_were_changed();
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.undo.is_some()), "two picks were taken off");
+
+        click_in_settings(&mut app, tr!(EveryHero));
+        assert!(app.banner.is_none(), "undone now, this choice would go too");
+        let saved = |app: &App| Loadout::load(&app.engine.as_ref().unwrap().loadout_file()).unwrap();
+        assert_eq!(saved(&app).effects_for(), &EffectsFor::Every);
+
+        app.loadout = picks;
+        app.loadout.set_effects_for(EffectsFor::Every);
+        app.loadout.put_away();
+        app.saved = app.loadout.clone();
+        click_in_settings(&mut app, tr!(OnlyPicked));
+        assert!(app.banner.is_none());
+        assert_eq!((saved(&app).effects_for(), saved(&app).kept_away().len()), (&EffectsFor::Picked, 2));
+    }
 
     #[test]
     fn what_a_share_code_has_is_said_in_words() {
@@ -660,20 +686,8 @@ mod tests {
     }
 
     #[test]
-    fn opening_share_sheet_starts_fresh_with_focus_requested_once() {
-        let mut sheet = Some(Sheet::share());
-        if let Some(Sheet::Share(state)) = &mut sheet {
-            assert!(state.just_opened);
-            assert!(state.text.is_empty() && state.name.is_empty() && state.cached.is_none());
-            state.text = "DME1:test".to_string();
-            assert!(std::mem::take(&mut state.just_opened));
-            assert!(!state.just_opened);
-        } else {
-            panic!("expected Share sheet");
-        }
-        sheet = Some(Sheet::Help);
-        assert!(matches!(sheet, Some(Sheet::Help)));
-        sheet = None;
-        assert!(sheet.is_none());
+    fn the_share_sheet_starts_empty_and_asks_for_the_keyboard() {
+        let Sheet::Share(state) = Sheet::share() else { panic!("expected Share sheet") };
+        assert!(state.just_opened && state.text.is_empty() && state.name.is_empty() && state.cached.is_none());
     }
 }

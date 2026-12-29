@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use crate::apply::Pick;
@@ -12,7 +11,7 @@ use super::{Catalog, Effect, Effects, Entry, Gap, Hero, Rarity, Set, Sharer, Slo
 
 pub(super) const CATALOG_CACHE_VERSION: u32 = 3;
 const CACHE_MAGIC: [u8; 4] = *b"DMEC";
-const CACHE_SCHEMA_FINGERPRINT: u32 = schema_fingerprint(0x444D_4509, env!("CARGO_PKG_VERSION"));
+const CACHE_SCHEMA_FINGERPRINT: u32 = schema_fingerprint(0x444D_450D, env!("CARGO_PKG_VERSION"));
 const FIXED_HEADER_LEN: usize = 44;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREALLOC: usize = 65_536;
@@ -31,10 +30,11 @@ const ENTRY_HAS_STYLES: u8 = 1 << 1;
 const ENTRY_HAS_RARITY: u8 = 1 << 2;
 const ENTRY_HAS_WORN_IN: u8 = 1 << 3;
 const ENTRY_HAS_GAPS: u8 = 1 << 4;
+const ENTRY_HAS_PERSONA: u8 = 1 << 5;
 const ENTRY_KNOWN_MASK: u8 =
-    ENTRY_HAS_PICTURE | ENTRY_HAS_STYLES | ENTRY_HAS_RARITY | ENTRY_HAS_WORN_IN | ENTRY_HAS_GAPS;
+    ENTRY_HAS_PICTURE | ENTRY_HAS_STYLES | ENTRY_HAS_RARITY | ENTRY_HAS_WORN_IN | ENTRY_HAS_GAPS | ENTRY_HAS_PERSONA;
 
-const fn schema_fingerprint(base: u32, version: &str) -> u32 {
+pub(super) const fn schema_fingerprint(base: u32, version: &str) -> u32 {
     let bytes = version.as_bytes();
     let mut h = 0x811C_9DC5u32 ^ base;
     let mut i = 0;
@@ -74,34 +74,20 @@ pub(super) fn write_cached(path: &Path, cache_dir: &Path, build: &str, language:
     let Some(bytes) = encode_file(build, language, stamp, catalog) else { return };
     let _ = fsutil::create_dir_all(cache_dir);
     if fsutil::write_atomic(path, &bytes).is_ok() {
-        cleanup_stale_caches(cache_dir, path.file_name().and_then(|n| n.to_str()));
+        remove_caches(cache_dir, path.file_name().and_then(|n| n.to_str()));
     }
 }
 
-pub fn clear_cache(cache_dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(fsutil::long_path(cache_dir).as_ref()) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if is_catalog_cache_filename(name) && fsutil::remove_file_patiently(&entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
+pub fn clear_cache(cache_dir: &Path) {
+    remove_caches(cache_dir, None);
 }
 
-fn cleanup_stale_caches(cache_dir: &Path, keep_name: Option<&str>) {
+fn remove_caches(cache_dir: &Path, keep: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(fsutil::long_path(cache_dir).as_ref()) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if keep_name.is_some_and(|keep| keep.eq_ignore_ascii_case(name)) {
-            continue;
-        }
-        if is_catalog_cache_filename(name) {
+        if is_catalog_cache_filename(name) && !keep.is_some_and(|keep| keep.eq_ignore_ascii_case(name)) {
             let _ = fsutil::remove_file_patiently(&entry.path());
         }
     }
@@ -204,32 +190,18 @@ fn parse_and_validate_header(
 }
 
 fn encode_payload(catalog: &Catalog) -> Option<Vec<u8>> {
-    let catalog_hero_pool = (!catalog.hero_effects.is_empty()).then(|| Effects::from(Arc::clone(&catalog.hero_effects)));
-    let hero_pool = catalog_hero_pool.as_ref().or_else(|| {
-        catalog
-            .heroes
-            .iter()
-            .chain(&catalog.plain_heroes)
-            .flat_map(|h| &h.slots)
-            .find(|s| !s.effects.is_empty())
-            .map(|s| &s.effects)
-    });
+    let hero_pool = &catalog.hero_effects;
     let courier_pool = catalog
         .world
         .iter()
         .find(|s| !s.effects.is_empty())
         .map(|s| &s.effects);
 
-    let mut enc = Encoder::with_capacity(2 * 1024 * 1024);
-    enc.write_effects_slice(hero_pool.map_or(&[], |p| p.as_ref()))?;
+    let mut enc = Encoder { buf: Vec::with_capacity(2 * 1024 * 1024) };
+    enc.write_effects_slice(hero_pool)?;
     enc.write_effects_slice(courier_pool.map_or(&[], |p| p.as_ref()))?;
-    enc.write_u8(u8::from(!catalog.hero_effects.is_empty()));
 
     enc.write_slice(&catalog.heroes, |e, hero| e.write_hero(hero, hero_pool, courier_pool))?;
-    enc.write_slice(&catalog.every_hero, |e, (id, name)| {
-        e.write_str(id)?;
-        e.write_str(name)
-    })?;
     enc.write_slice(&catalog.plain_heroes, |e, hero| e.write_hero(hero, hero_pool, courier_pool))?;
     enc.write_slice(&catalog.world, |e, slot| e.write_slot(slot, hero_pool, courier_pool))?;
     enc.write_slice(&catalog.rarities, |e, rarity| {
@@ -253,20 +225,12 @@ fn encode_payload(catalog: &Catalog) -> Option<Vec<u8>> {
 
 fn decode_payload(payload: &[u8]) -> Option<Catalog> {
     let mut dec = Decoder::new(payload);
-    let hero_pool = Effects::from(dec.read_effects_vec()?);
+    let hero_effects = Effects::from(dec.read_effects_vec()?);
     let courier_pool = Effects::from(dec.read_effects_vec()?);
-    let has_hero_effects = match dec.read_u8()? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let hero_effects = if has_hero_effects { Arc::clone(hero_pool.as_arc()) } else { Arc::from([]) };
-    let empty_pool = Effects::empty();
 
-    let heroes = dec.read_vec(|d| d.read_hero(&empty_pool, &hero_pool, &courier_pool))?;
-    let every_hero = dec.read_vec(|d| Some((d.read_str()?, d.read_str()?)))?;
-    let plain_heroes = dec.read_vec(|d| d.read_hero(&empty_pool, &hero_pool, &courier_pool))?;
-    let world = dec.read_vec(|d| d.read_slot(&empty_pool, &hero_pool, &courier_pool))?;
+    let heroes = dec.read_vec(|d| d.read_hero(&hero_effects, &courier_pool))?;
+    let plain_heroes = dec.read_vec(|d| d.read_hero(&hero_effects, &courier_pool))?;
+    let world = dec.read_vec(|d| d.read_slot(&hero_effects, &courier_pool))?;
     let rarities = dec.read_vec(|d| {
         let id = d.read_str()?;
         let name = d.read_str()?;
@@ -275,27 +239,20 @@ fn decode_payload(payload: &[u8]) -> Option<Catalog> {
     })?;
     let lost_files = dec.read_vec(Decoder::read_str)?;
     let moved_files = dec.read_vec(|d| Some((d.read_str()?, d.read_str()?)))?;
-
-    let english_len = dec.read_usize()?;
-    let mut english = HashMap::with_capacity(english_len.min(dec.remaining() / 2).min(MAX_PREALLOC));
-    for _ in 0..english_len {
-        let k = dec.read_str()?;
-        let v = dec.read_str()?;
-        english.insert(k, v);
-    }
+    let english = dec.read_vec(|d| Some((d.read_str()?, d.read_str()?)))?.into_iter().collect();
     if dec.remaining() != 0 {
         return None;
     }
 
     Some(Catalog {
         heroes,
-        every_hero,
         plain_heroes,
         world,
         rarities,
         hero_effects,
         lost_files,
         moved_files,
+        unread: None,
         english,
         hero_index: HashMap::new(),
         all_hero_order: Vec::new(),
@@ -307,10 +264,6 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn with_capacity(cap: usize) -> Self {
-        Self { buf: Vec::with_capacity(cap) }
-    }
-
     #[inline]
     fn write_u8(&mut self, value: u8) {
         self.buf.push(value);
@@ -408,7 +361,7 @@ impl Encoder {
         })
     }
 
-    fn write_hero(&mut self, hero: &Hero, hero_pool: Option<&Effects>, courier_pool: Option<&Effects>) -> Option<()> {
+    fn write_hero(&mut self, hero: &Hero, hero_pool: &Effects, courier_pool: Option<&Effects>) -> Option<()> {
         self.write_str(&hero.id)?;
         self.write_str(&hero.name)?;
         self.write_slice(&hero.aliases, |e, alias| e.write_str(alias))?;
@@ -448,14 +401,14 @@ impl Encoder {
         Some(())
     }
 
-    fn write_slot(&mut self, slot: &Slot, hero_pool: Option<&Effects>, courier_pool: Option<&Effects>) -> Option<()> {
+    fn write_slot(&mut self, slot: &Slot, hero_pool: &Effects, courier_pool: Option<&Effects>) -> Option<()> {
         self.write_str(&slot.id)?;
         self.write_str(&slot.name)?;
         self.write_entry(&slot.default)?;
         self.write_slice(&slot.items, |e, entry| e.write_entry(entry))?;
         if slot.effects.is_empty() {
             self.write_u8(POOL_EMPTY);
-        } else if hero_pool.is_some_and(|pool| slot.effects.ptr_eq(pool) || slot.effects == *pool) {
+        } else if slot.effects.ptr_eq(hero_pool) || slot.effects == *hero_pool {
             self.write_u8(POOL_HERO);
         } else if courier_pool.is_some_and(|pool| slot.effects.ptr_eq(pool) || slot.effects == *pool) {
             self.write_u8(POOL_COURIER);
@@ -488,6 +441,9 @@ impl Encoder {
         if !entry.gaps.is_empty() {
             mask |= ENTRY_HAS_GAPS;
         }
+        if entry.persona.is_some() {
+            mask |= ENTRY_HAS_PERSONA;
+        }
         self.write_u8(mask);
         if let Some(picture) = &entry.picture {
             self.write_str(picture)?;
@@ -511,11 +467,13 @@ impl Encoder {
             self.write_slice(&entry.gaps, |e, gap| {
                 e.write_u8(match gap {
                     Gap::Files => 0,
-                    Gap::ArcanaLevel => 1,
                     Gap::Checkered => 2,
                 });
                 Some(())
             })?;
+        }
+        if let Some(persona) = entry.persona {
+            self.write_varint(persona);
         }
         Some(())
     }
@@ -646,7 +604,7 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn read_hero(&mut self, empty_pool: &Effects, hero_pool: &Effects, courier_pool: &Effects) -> Option<Hero> {
+    fn read_hero(&mut self, hero_pool: &Effects, courier_pool: &Effects) -> Option<Hero> {
         let id = self.read_str()?;
         let name = self.read_str()?;
         let aliases = self.read_vec(Self::read_str)?;
@@ -660,7 +618,7 @@ impl<'a> Decoder<'a> {
         };
         let picture = self.read_opt_str()?;
         let sets = self.read_vec(|d| d.read_set(&id))?;
-        let slots = self.read_vec(|d| d.read_slot(empty_pool, hero_pool, courier_pool))?;
+        let slots = self.read_vec(|d| d.read_slot(hero_pool, courier_pool))?;
         Some(Hero { id, name, aliases, attribute, picture, sets, slots })
     }
 
@@ -687,13 +645,13 @@ impl<'a> Decoder<'a> {
         Some(Pick { hero, slot, item, style, effect })
     }
 
-    fn read_slot(&mut self, empty_pool: &Effects, hero_pool: &Effects, courier_pool: &Effects) -> Option<Slot> {
+    fn read_slot(&mut self, hero_pool: &Effects, courier_pool: &Effects) -> Option<Slot> {
         let id = self.read_str()?;
         let name = self.read_str()?;
         let default = self.read_entry()?;
         let items = self.read_vec(Self::read_entry)?;
         let effects = match self.read_u8()? {
-            POOL_EMPTY => empty_pool.clone(),
+            POOL_EMPTY => Effects::default(),
             POOL_HERO => hero_pool.clone(),
             POOL_COURIER => courier_pool.clone(),
             POOL_CUSTOM => Effects::from(self.read_effects_vec()?),
@@ -727,13 +685,13 @@ impl<'a> Decoder<'a> {
         let gaps = if mask & ENTRY_HAS_GAPS != 0 {
             self.read_vec(|d| match d.read_u8()? {
                 0 => Some(Gap::Files),
-                1 => Some(Gap::ArcanaLevel),
                 2 => Some(Gap::Checkered),
                 _ => None,
             })?
         } else {
             Vec::new()
         };
-        Some(Entry { id, name, picture, styles, rarity, worn_in, gaps })
+        let persona = if mask & ENTRY_HAS_PERSONA != 0 { Some(self.read_varint()?) } else { None };
+        Some(Entry { id, name, picture, styles, rarity, worn_in, persona, gaps })
     }
 }

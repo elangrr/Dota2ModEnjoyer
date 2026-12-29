@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::catalog::plain;
 use crate::hash::with_ascii_lower;
 use crate::heroes::HERO_FILES;
 use crate::kv::{self, Block, Value};
@@ -61,12 +62,6 @@ pub fn neutral_tiers(file: &[u8]) -> Vec<GameNeutralTier> {
         .collect();
     tiers.sort_by_key(|tier| tier.tier);
     tiers
-}
-
-impl std::fmt::Debug for GameTexts {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "the game's texts for {} heroes", self.talents.len())
-    }
 }
 
 fn readable_kv(file: &[u8]) -> bool {
@@ -141,13 +136,9 @@ fn parse_items_file(items: &[u8]) -> ParsedItems {
         if item_cost.is_some() || is_unsold {
             let name = String::from_utf8_lossy(item.key).trim().to_ascii_lowercase();
             if let Some(gold) = item_cost {
-                if is_unsold {
-                    parsed.costs.insert(name.clone(), gold);
-                    parsed.unsold.insert(name);
-                } else {
-                    parsed.costs.insert(name, gold);
-                }
-            } else {
+                parsed.costs.insert(name.clone(), gold);
+            }
+            if is_unsold {
                 parsed.unsold.insert(name);
             }
         }
@@ -178,48 +169,34 @@ impl GameTexts {
         let threads = std::thread::available_parallelism().map_or(4, usize::from).clamp(1, 8);
         let read_file = |path: &str, open: &OpenFiles| archive.read_keeping_open(path, open).ok().flatten().unwrap_or_default();
 
-        let (names, heroes, items_bytes, skills_bytes, neutrals_bytes) = if paths.len() >= 8 && threads > 1 {
-            let chunk_size = paths.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                let hero_handles: Vec<_> = paths
-                    .chunks(chunk_size)
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            let open = OpenFiles::default();
-                            chunk.iter().map(|path| read_file(path, &open)).collect::<Vec<Vec<u8>>>()
-                        })
+        let (names, heroes, items_bytes, skills_bytes, neutrals_bytes) = std::thread::scope(|scope| {
+            let hero_handles: Vec<_> = paths
+                .chunks(paths.len().div_ceil(threads).max(1))
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let open = OpenFiles::default();
+                        chunk.iter().map(|path| read_file(path, &open)).collect::<Vec<Vec<u8>>>()
                     })
-                    .collect();
+                })
+                .collect();
 
-                let open = OpenFiles::default();
-                let mut names = Names::parse(&read_file(&crate::catalog::names_file("abilities", language), &open));
-                if language != "english" {
-                    names.parse_into(&read_file(&crate::catalog::names_file("abilities", "english"), &open));
-                }
-                let items_bytes = read_file(ITEMS_FILE, &open);
-                let skills_bytes = read_file(SKILLS_FILE, &open);
-                let neutrals_bytes = read_file(NEUTRALS_FILE, &open);
-
-                let mut heroes = Vec::with_capacity(paths.len());
-                for handle in hero_handles {
-                    if let Ok(part) = handle.join() {
-                        heroes.extend(part);
-                    }
-                }
-                (names, heroes, items_bytes, skills_bytes, neutrals_bytes)
-            })
-        } else {
             let open = OpenFiles::default();
             let mut names = Names::parse(&read_file(&crate::catalog::names_file("abilities", language), &open));
             if language != "english" {
                 names.parse_into(&read_file(&crate::catalog::names_file("abilities", "english"), &open));
             }
-            let heroes: Vec<Vec<u8>> = paths.iter().map(|path| read_file(path, &open)).collect();
             let items_bytes = read_file(ITEMS_FILE, &open);
             let skills_bytes = read_file(SKILLS_FILE, &open);
             let neutrals_bytes = read_file(NEUTRALS_FILE, &open);
+
+            let mut heroes = Vec::with_capacity(paths.len());
+            for handle in hero_handles {
+                if let Ok(part) = handle.join() {
+                    heroes.extend(part);
+                }
+            }
             (names, heroes, items_bytes, skills_bytes, neutrals_bytes)
-        };
+        });
         GameTexts { neutral_tiers: neutral_tiers(&neutrals_bytes), ..GameTexts::from_files(names, &heroes, &items_bytes, &skills_bytes) }
     }
 
@@ -229,62 +206,45 @@ impl GameTexts {
             shared.take_in(Block::document(skills), "", None);
         }
         let threads = std::thread::available_parallelism().map_or(4, usize::from).clamp(1, 8);
-        let (talents, parsed) = if heroes.len() >= 16 && threads > 1 {
-            let chunk_size = heroes.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                let names_ref = &names;
-                let shared_ref = &shared;
-                let handles: Vec<_> = heroes
-                    .chunks(chunk_size)
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            let mut part = Vec::with_capacity(chunk.len());
-                            for file in chunk {
-                                part.extend(parse_hero_talents(file, names_ref, shared_ref));
-                            }
-                            part
-                        })
-                    })
-                    .collect();
-                let parsed = parse_items_file(items);
-                let mut talents = HashMap::with_capacity(heroes.len());
-                for handle in handles {
-                    if let Ok(entries) = handle.join() {
-                        for (hero, of_hero) in entries {
-                            talents.insert(hero, of_hero);
+        let (talents, parsed) = std::thread::scope(|scope| {
+            let names_ref = &names;
+            let shared_ref = &shared;
+            let handles: Vec<_> = heroes
+                .chunks(heroes.len().div_ceil(threads).max(1))
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut part = Vec::with_capacity(chunk.len());
+                        for file in chunk {
+                            part.extend(parse_hero_talents(file, names_ref, shared_ref));
                         }
+                        part
+                    })
+                })
+                .collect();
+            let parsed = parse_items_file(items);
+            let mut talents = HashMap::with_capacity(heroes.len());
+            for handle in handles {
+                if let Ok(entries) = handle.join() {
+                    for (hero, of_hero) in entries {
+                        talents.insert(hero, of_hero);
                     }
                 }
-                (talents, parsed)
-            })
-        } else {
-            let mut talents = HashMap::with_capacity(heroes.len());
-            for file in heroes {
-                for (hero, of_hero) in parse_hero_talents(file, &names, &shared) {
-                    talents.insert(hero, of_hero);
-                }
             }
-            (talents, parse_items_file(items))
-        };
+            (talents, parsed)
+        });
         GameTexts { names, talents, parts: parsed.parts, costs: parsed.costs, unsold: parsed.unsold, neutral_tiers: Vec::new() }
     }
 
     pub fn can_be_bought(&self, item: &str) -> bool {
-        if self.unsold.is_empty() {
-            return true;
-        }
         with_ascii_lower(item, |key| !self.unsold.contains(key))
     }
 
     pub fn item_cost(&self, item: &str) -> Option<u32> {
-        if self.costs.is_empty() {
-            return None;
-        }
         with_ascii_lower(item, |key| self.costs.get(key).copied())
     }
 
     pub fn item_name(&self, item: &str) -> String {
-        self.named(item).map_or_else(|| in_words(item.strip_prefix("item_").unwrap_or(item)), str::to_string)
+        self.named(item).map(plain).map_or_else(|| in_words(item.strip_prefix("item_").unwrap_or(item)), str::to_string)
     }
 
     pub fn skill_name(&self, skill: &str) -> String {
@@ -323,22 +283,8 @@ impl GameTexts {
         with_ascii_lower(hero, |key| self.talents.get(key).map_or(&[][..], Vec::as_slice))
     }
 
-    pub(super) fn has_recipes(&self) -> bool {
-        !self.parts.is_empty()
-    }
-
     pub(super) fn is_part_of_lower(&self, part_lower: &str, whole: &str) -> bool {
-        if self.parts.is_empty() {
-            return false;
-        }
         with_ascii_lower(whole, |whole_lower| self.is_part_within(part_lower, whole_lower, 6))
-    }
-
-    pub fn is_part_of(&self, part: &str, whole: &str) -> bool {
-        if self.parts.is_empty() {
-            return false;
-        }
-        with_ascii_lower(part, |part_lower| with_ascii_lower(whole, |whole_lower| self.is_part_within(part_lower, whole_lower, 6)))
     }
 
     fn is_part_within(&self, part: &str, whole: &str, steps: u8) -> bool {
@@ -393,11 +339,7 @@ impl TalentValues {
                         self.by_talent.entry(key).or_default().push((name.to_string(), value));
                     } else if let Some(owner) = owner {
                         let named = if key == "value" && name != "abilityvalues" { name.to_string() } else { key };
-                        if let Some(list) = self.by_talent.get_mut(owner) {
-                            list.push((named, value));
-                        } else {
-                            self.by_talent.insert(owner.to_string(), vec![(named, value)]);
-                        }
+                        self.by_talent.entry(owner.to_string()).or_default().push((named, value));
                     }
                 }
                 Value::Block(inner) => {

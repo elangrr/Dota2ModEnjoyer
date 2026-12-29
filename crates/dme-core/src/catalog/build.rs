@@ -1,13 +1,12 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::apply::{self, Pick};
+use crate::apply::{self, Pick, as_text as text, ends_with_ascii_ci};
 use crate::effects;
 use crate::engine::ITEMS_GAME;
 use crate::error::{Error, Result};
 use crate::hash::{self, FxBuildHasher, FxHashMap, FxHashSet};
-use crate::heroes::HeroFiles;
+use crate::heroes::{self, HeroFiles};
 use crate::items::{self, AttachedEffect, Item, ItemSet, ItemsGame, Style};
 use crate::kv;
 use crate::map_effect;
@@ -30,23 +29,20 @@ const NORMAL_MAP_PICTURE: &str = "econ/terrain/default_terrain";
 const EVENT_PASS: &[u8] = b"compendium";
 const EVENT_KEEPSAKES: [&str; 4] = ["emblem", "treasure_chest", "key", "bundle"];
 
-fn read_language_names(archive: &Archive, open: &OpenFiles, language: &str) -> Names {
+fn read_language_names(archive: &Archive, open: &OpenFiles, language: &str) -> (Names, Option<Error>) {
     let mut names = Names::default();
+    let mut unread = None;
     for file in NAME_FILES {
-        if let Ok(Some(bytes)) = archive.read_keeping_open(&names_file(file, language), open) {
-            names.parse_into(&bytes);
+        match heroes::read_text(archive, &names_file(file, language), open) {
+            Ok(bytes) => names.parse_into(&bytes.unwrap_or_default()),
+            Err(error) => unread = unread.or(Some(error)),
         }
     }
-    names
+    (names, unread)
 }
 
-pub fn read_names(archive: &Archive, language: &str) -> Names {
-    let open = OpenFiles::default();
-    let mut names = read_language_names(archive, &open, language);
-    if language != "english" {
-        names.extend(read_language_names(archive, &open, "english"));
-    }
-    names
+pub fn read_names(archive: &Archive) -> Names {
+    read_language_names(archive, &OpenFiles::default(), "english").0
 }
 
 fn lookup_name<'a>(names: &'a Names, english: Option<&'a Names>, token: &str) -> Option<&'a str> {
@@ -54,34 +50,30 @@ fn lookup_name<'a>(names: &'a Names, english: Option<&'a Names>, token: &str) ->
 }
 
 pub(super) fn load_in(archive: &Archive, language: &str, words: &dyn Words) -> Result<Catalog> {
-    let bytes = archive
-        .read(ITEMS_GAME)?
+    let bytes = heroes::read_text(archive, ITEMS_GAME, &OpenFiles::default())?
         .ok_or_else(|| Error::format("the game's archive", format!("{ITEMS_GAME} is missing")))?;
     let (game, names, english, hero_files) = std::thread::scope(|scope| -> Result<_> {
         let lang_handle = scope.spawn(|| {
             let open = OpenFiles::default();
-            let names = read_language_names(archive, &open, language);
-            let english = (language != "english").then(|| read_language_names(archive, &open, "english"));
-            (names, english)
+            let (names, unread) = read_language_names(archive, &open, language);
+            let (english, english_unread) = (language != "english").then(|| read_language_names(archive, &open, "english")).unzip();
+            (names, english, unread.or(english_unread.flatten()))
         });
-        let hero_files_handle = scope.spawn(|| HeroFiles::read(archive));
+        let hero_files_handle = scope.spawn(|| HeroFiles::read_all(archive));
         let game = ItemsGame::parse(&bytes)?;
-        let (names, english) = lang_handle
+        let (names, english, unread_names) = lang_handle
             .join()
             .map_err(|_| Error::format("the game's names", "reading localization files stopped unexpectedly"))?;
-        let hero_files = hero_files_handle
+        let (hero_files, unread_heroes) = hero_files_handle
             .join()
             .map_err(|_| Error::format("the heroes' files", "reading hero files stopped unexpectedly"))?;
+        unread_names.or(unread_heroes).map_or(Ok(()), Err)?;
         Ok((game, names, english, hero_files))
     })?;
     Ok(build_with_hero_files(&game, &names, english.as_ref(), archive, words, hero_files))
 }
 
-pub(super) fn build_in(game: &ItemsGame<'_>, names: &Names, english: Option<&Names>, archive: &Archive, words: &dyn Words) -> Catalog {
-    build_with_hero_files(game, names, english, archive, words, HeroFiles::read(archive))
-}
-
-fn build_with_hero_files(
+pub(super) fn build_with_hero_files(
     game: &ItemsGame<'_>,
     names: &Names,
     english: Option<&Names>,
@@ -101,10 +93,7 @@ fn build_with_hero_files(
             color: rarity.color.unwrap_or(NO_COLOR),
         })
         .collect();
-    let mut rarity_places: FxHashMap<String, usize> = FxHashMap::with_capacity_and_hasher(rarities.len(), FxBuildHasher);
-    for (place, rarity) in rarities.iter().enumerate() {
-        rarity_places.insert(rarity.id.clone(), place);
-    }
+    let rarity_places: FxHashMap<String, usize> = rarities.iter().enumerate().map(|(place, rarity)| (rarity.id.clone(), place)).collect();
 
     let named = |effect: &AttachedEffect<'_>| {
         let name = lookup_name(names, english, &format!("Attrib_Particle{}", effect.id))?;
@@ -129,14 +118,16 @@ fn build_with_hero_files(
     let hero_ids = game.heroes();
     let events: Vec<&Item<'_>> = game.items().iter().filter(|item| effects::is_pack(game, item)).collect();
 
-    let roots = collect_wholeness_roots(game, &hero_files, &hero_ids, &events, archive);
     let wholeness = Wholeness::new(archive);
+    let core_unread = wholeness.take_unread();
+    let roots = match core_unread {
+        None => collect_wholeness_roots(game, &hero_files, &hero_ids, &events, archive),
+        Some(_) => Vec::new(),
+    };
     let flags = wholeness.check_batch_with_skins(&roots);
-    let mut wholeness_map: FxHashMap<(String, Option<u32>), bool> = FxHashMap::with_capacity_and_hasher(roots.len(), FxBuildHasher);
-    for (root, ok) in roots.into_iter().zip(flags) {
-        wholeness_map.insert(root, ok);
-    }
+    let wholeness_map: FxHashMap<(String, Option<u32>), bool> = roots.into_iter().zip(flags).collect();
     let (lost_files, moved_files) = (wholeness.gone(), wholeness.stand_ins());
+    let unread = core_unread.or(wholeness.take_unread()).map(|error| error.to_string());
     drop(wholeness);
 
     let reader = Reader {
@@ -157,71 +148,56 @@ fn build_with_hero_files(
         hero: Hero,
         english: Vec<(String, String)>,
     }
-    let built_heroes: Vec<BuiltHero> = if hero_ids.len() < 8 {
-        hero_ids
-            .iter()
-            .enumerate()
-            .map(|(idx, &hero_id)| {
-                let mut english = Vec::new();
-                let hero = reader.hero(hero_id, &mut english);
-                BuiltHero { idx, hero, english }
-            })
-            .collect()
-    } else {
-        let workers = std::thread::available_parallelism()
-            .map_or(6, |n| n.get())
-            .clamp(2, 8)
-            .min(hero_ids.len());
-        let next = AtomicUsize::new(0);
-        let reader_ref = &reader;
-        let hero_ids_ref = &hero_ids;
-        let slots: Vec<Option<BuiltHero>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                let next_ref = &next;
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::new();
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(&hero_id) = hero_ids_ref.get(idx) else { break };
-                        let mut english = Vec::new();
-                        let hero = reader_ref.hero(hero_id, &mut english);
-                        out.push(BuiltHero { idx, hero, english });
-                    }
-                    out
-                }));
-            }
-            let mut slots: Vec<Option<BuiltHero>> = (0..hero_ids.len()).map(|_| None).collect();
-            for handle in handles {
-                if let Ok(part) = handle.join() {
-                    for built in part {
-                        let idx = built.idx;
-                        slots[idx] = Some(built);
-                    }
+    let workers = std::thread::available_parallelism()
+        .map_or(6, |n| n.get())
+        .clamp(2, 8)
+        .min(hero_ids.len());
+    let next = AtomicUsize::new(0);
+    let reader_ref = &reader;
+    let hero_ids_ref = &hero_ids;
+    let slots: Vec<Option<BuiltHero>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&hero_id) = hero_ids_ref.get(idx) else { break };
+                    let mut english = Vec::new();
+                    let hero = reader_ref.hero(hero_id, &mut english);
+                    out.push(BuiltHero { idx, hero, english });
+                }
+                out
+            }));
+        }
+        let mut slots: Vec<Option<BuiltHero>> = (0..hero_ids.len()).map(|_| None).collect();
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                for built in part {
+                    let idx = built.idx;
+                    slots[idx] = Some(built);
                 }
             }
-            slots
-        });
-        let mut indexed = Vec::with_capacity(hero_ids.len());
-        for (idx, slot) in slots.into_iter().enumerate() {
-            if let Some(built) = slot {
-                indexed.push(built);
-            } else {
-                let mut english = Vec::new();
-                let hero = reader.hero(hero_ids[idx], &mut english);
-                indexed.push(BuiltHero { idx, hero, english });
-            }
         }
-        indexed
-    };
+        slots
+    });
+    let mut built_heroes = Vec::with_capacity(hero_ids.len());
+    for (idx, slot) in slots.into_iter().enumerate() {
+        if let Some(built) = slot {
+            built_heroes.push(built);
+        } else {
+            let mut english = Vec::new();
+            let hero = reader.hero(hero_ids[idx], &mut english);
+            built_heroes.push(BuiltHero { idx, hero, english });
+        }
+    }
 
     let mut english_found: HashMap<String, String> = HashMap::new();
     let mut all_built = Vec::with_capacity(built_heroes.len());
     for BuiltHero { hero, english, .. } in built_heroes {
         all_built.push(hero);
-        for (k, v) in english {
-            english_found.insert(k, v);
-        }
+        english_found.extend(english);
     }
 
     let (mut heroes, mut plain_heroes): (Vec<Hero>, Vec<Hero>) = all_built
@@ -229,12 +205,6 @@ fn build_with_hero_files(
         .partition(|hero| !hero.slots.is_empty() || !hero.sets.is_empty());
     heroes.sort_by_cached_key(|hero| hero.name.to_lowercase());
     plain_heroes.sort_by_cached_key(|hero| hero.name.to_lowercase());
-    let mut every_hero: Vec<(String, String)> = heroes
-        .iter()
-        .chain(&plain_heroes)
-        .map(|hero| (hero.id.clone(), hero.name.clone()))
-        .collect();
-    every_hero.sort_by_cached_key(|(_, name)| name.to_lowercase());
 
     let mut world_english = Vec::new();
     let mut world: Vec<Slot> = Vec::new();
@@ -254,19 +224,17 @@ fn build_with_hero_files(
             world.extend(reader.preview(None, slot, &game.items_for(None, slot), &mut world_english));
         }
     }
-    for (k, v) in world_english {
-        english_found.insert(k, v);
-    }
+    english_found.extend(world_english);
 
     let mut catalog = Catalog {
         heroes,
-        every_hero,
         plain_heroes,
         world,
         rarities,
-        hero_effects: Arc::clone(reader.for_heroes.as_arc()),
+        hero_effects: reader.for_heroes.clone(),
         lost_files,
         moved_files,
+        unread,
         english: english_found,
         hero_index: HashMap::new(),
         all_hero_order: Vec::new(),
@@ -297,15 +265,7 @@ fn collect_wholeness_roots(
                 continue;
             }
             for item in game.items_for(Some(hero), slot) {
-                if !item_has_model(archive, item, slot) {
-                    continue;
-                }
-                if let Some(visuals) = item.visuals() {
-                    let blocks: Vec<kv::Pair<'_>> = visuals.pairs().collect();
-                    for target in whole_targets_for(item, &blocks, archive) {
-                        push_target(target);
-                    }
-                }
+                worn_targets(archive, item, slot).into_iter().for_each(&mut push_target);
             }
         }
         for known in hero_files.ability_slots(hero) {
@@ -324,15 +284,7 @@ fn collect_wholeness_roots(
             continue;
         }
         for item in game.items_for(None, slot) {
-            if !item_has_model(archive, item, slot) {
-                continue;
-            }
-            if let Some(visuals) = item.visuals() {
-                let blocks: Vec<kv::Pair<'_>> = visuals.pairs().collect();
-                for target in whole_targets_for(item, &blocks, archive) {
-                    push_target(target);
-                }
-            }
+            worn_targets(archive, item, slot).into_iter().for_each(&mut push_target);
         }
     }
 
@@ -354,6 +306,14 @@ fn collect_wholeness_roots(
     roots
 }
 
+fn worn_targets(archive: &Archive, item: &Item<'_>, slot: &str) -> Vec<(String, Option<u32>)> {
+    if !item_has_model(archive, item, slot) {
+        return Vec::new();
+    }
+    let blocks: Vec<kv::Pair<'_>> = item.visuals().into_iter().flat_map(|visuals| visuals.pairs()).collect();
+    whole_targets_for(item, &blocks, archive)
+}
+
 fn effects_blocks_for_wholeness<'a>(item: &Item<'a>, number: u32) -> Vec<kv::Pair<'a>> {
     let first = item.first_effects_style(number);
     if item.effects_picked(number, first).is_empty() {
@@ -365,6 +325,10 @@ fn effects_blocks_for_wholeness<'a>(item: &Item<'a>, number: u32) -> Vec<kv::Pai
     } else {
         styles.into_iter().flat_map(|style| item.effects_picked(number, style.index)).collect()
     }
+}
+
+fn plain_slot(id: impl Into<String>, default: Entry, name: String, items: Vec<Entry>) -> Slot {
+    Slot { id: id.into(), name, default, items, effects: Effects::default(), shared_with: Vec::new() }
 }
 
 struct Reader<'g, 'a> {
@@ -454,10 +418,7 @@ impl Reader<'_, '_> {
         }
         let name = self.words.preview(&self.slot_name(hero, slot));
         let items = entries.iter().map(|item| self.plain_entry(item, english)).collect();
-        Some(Slot {
-            id: format!("preview_{slot}"), default: self.nothing(&name, None), name, items,
-            effects: Effects::empty(), shared_with: Vec::new(),
-        })
+        Some(plain_slot(format!("preview_{slot}"), self.nothing(&name, None), name, items))
     }
 
     fn slot(&self, hero: Option<&str>, slot: &str, english_found: &mut Vec<(String, String)>) -> Option<Slot> {
@@ -489,10 +450,7 @@ impl Reader<'_, '_> {
             }
             items.sort_by_cached_key(|entry| entry.name.to_lowercase());
             let name = self.slot_name(hero, slot);
-            return Some(Slot {
-                id: slot.to_string(), default: self.nothing(&name, None), name, items,
-                effects: Effects::empty(), shared_with: Vec::new(),
-            });
+            return Some(plain_slot(slot, self.nothing(&name, None), name, items));
         };
         let shares = |other: &&str| {
             hero.is_some_and(|hero| !other.eq_ignore_ascii_case(hero))
@@ -524,20 +482,12 @@ impl Reader<'_, '_> {
             }
             _ => None,
         });
-        let default = Entry {
-            id: default.id.to_string(),
-            name: self.item_name(default, english_found),
-            picture: default_picture,
-            styles: Vec::new(),
-            rarity: None,
-            worn_in: None,
-            gaps: Vec::new(),
-        };
+        let default = Entry { id: default.id.to_string(), ..self.nothing(&self.item_name(default, english_found), default_picture) };
         let effects = match hero {
-            Some(_) if slot.eq_ignore_ascii_case(PERSONA_SELECTOR) => Effects::empty(),
+            Some(_) if slot.eq_ignore_ascii_case(PERSONA_SELECTOR) => Effects::default(),
             Some(_) => self.for_heroes.clone(),
             None if slot.eq_ignore_ascii_case(COURIER) => self.for_couriers.clone(),
-            None => Effects::empty(),
+            None => Effects::default(),
         };
         Some(Slot { id: slot.to_ascii_lowercase(), name: self.slot_name(hero, slot), default, items, effects, shared_with })
     }
@@ -561,22 +511,18 @@ impl Reader<'_, '_> {
         items.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.id.parse::<u64>().unwrap_or(u64::MAX)));
         let game_name = kind.item.and_then(|item| self.name(&format!("DOTA_Tooltip_ability_{item}"))).map(plain);
         let name = self.words.event_kind(kind, game_name);
-        Some(Slot { id: kind.slot(), name: name.clone(), default: self.nothing(&name, picture), items, effects: Effects::empty(), shared_with: Vec::new() })
+        Some(plain_slot(kind.slot(), self.nothing(&name, picture), name, items))
     }
 
     fn nothing(&self, name: &str, picture: Option<String>) -> Entry {
-        Entry { id: String::new(), name: name.to_string(), picture, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() }
+        Entry { id: String::new(), name: name.to_string(), picture, styles: Vec::new(), rarity: None, worn_in: None, persona: None, gaps: Vec::new() }
     }
 
     fn plain_entry(&self, item: &Item<'_>, english_found: &mut Vec<(String, String)>) -> Entry {
         Entry {
             id: item.id.to_string(),
-            name: self.item_name(item, english_found),
-            picture: self.item_picture(item),
-            styles: Vec::new(),
             rarity: self.rarity_of(item),
-            worn_in: None,
-            gaps: Vec::new(),
+            ..self.nothing(&self.item_name(item, english_found), self.item_picture(item))
         }
     }
 
@@ -597,14 +543,7 @@ impl Reader<'_, '_> {
         }
         items.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.id.parse::<u64>().unwrap_or(u64::MAX)));
         let name = self.general_name(effects::EMBLEM_SLOT).unwrap_or_else(|| title(effects::EMBLEM_SLOT));
-        Some(Slot {
-            id: effects::EMBLEM_SLOT.to_string(),
-            name,
-            default: self.nothing(&self.words.no_emblem(), None),
-            items,
-            effects: Effects::empty(),
-            shared_with: Vec::new(),
-        })
+        Some(plain_slot(effects::EMBLEM_SLOT, self.nothing(&self.words.no_emblem(), None), name, items))
     }
 
     fn trails_slot(&self, english_found: &mut Vec<(String, String)>) -> Option<Slot> {
@@ -644,14 +583,7 @@ impl Reader<'_, '_> {
         };
         let items: Vec<Entry> = trails::TRAILS.iter().filter(|trail| trail.is_there(self.archive)).map(entry).collect();
         let default = self.nothing(&self.words.no_trail(), self.picture(trails::DEFAULT_PICTURE));
-        (!items.is_empty()).then(|| Slot {
-            id: trails::SLOT.to_string(),
-            name: self.words.trails(),
-            default,
-            items,
-            effects: Effects::empty(),
-            shared_with: Vec::new(),
-        })
+        (!items.is_empty()).then(|| plain_slot(trails::SLOT, default, self.words.trails(), items))
     }
 
     fn trees_slot(&self) -> Option<Slot> {
@@ -661,14 +593,7 @@ impl Reader<'_, '_> {
         };
         let items: Vec<Entry> = trees::KINDS.iter().filter(|kind| kind.is_there(self.archive)).map(entry).collect();
         let default = self.nothing(&self.words.own_trees(), self.picture(NORMAL_MAP_PICTURE));
-        (!items.is_empty()).then(|| Slot {
-            id: trees::SLOT.to_string(),
-            name: self.words.trees(),
-            default,
-            items,
-            effects: Effects::empty(),
-            shared_with: Vec::new(),
-        })
+        (!items.is_empty()).then(|| plain_slot(trees::SLOT, default, self.words.trees(), items))
     }
 
     fn map_slot(&self, english_found: &mut Vec<(String, String)>) -> Option<Slot> {
@@ -692,14 +617,7 @@ impl Reader<'_, '_> {
         items.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.id.parse::<u64>().unwrap_or(u64::MAX)));
         let name = self.general_name(map_effect::SLOT).unwrap_or_else(|| title(map_effect::SLOT));
         let default = self.nothing(&self.words.map_as_it_is(), self.picture(NORMAL_MAP_PICTURE));
-        Some(Slot {
-            id: map_effect::SLOT.to_string(),
-            name,
-            default,
-            items,
-            effects: Effects::empty(),
-            shared_with: Vec::new(),
-        })
+        Some(plain_slot(map_effect::SLOT, default, name, items))
     }
 
     fn event_pictures(&self, events: &[&Item<'_>]) -> FxHashMap<String, String> {
@@ -720,14 +638,9 @@ impl Reader<'_, '_> {
             {
                 return true;
             }
-            item.block.block("bundle").is_some_and(|bundle| {
-                bundle.pairs().any(|pair| {
-                    pair.value.as_str().is_some_and(|v| v != b"0")
-                        && text(pair.key)
-                            .and_then(|name| self.game.item_named(name))
-                            .is_some_and(|piece| !piece.heroes.is_empty() && piece.has_prefab("wearable"))
-                })
-            })
+            item.bundle_pieces()
+                .filter_map(|name| self.game.item_named(name))
+                .any(|piece| !piece.heroes.is_empty() && piece.has_prefab("wearable"))
         };
         let event_fallback = |event_id: &str| match event_id {
             "event_id_winter_2025" => self.picture("events/seasonal/artwork/quartero_antique_winter"),
@@ -857,34 +770,18 @@ impl Reader<'_, '_> {
             Some(name) => plain(name).to_string(),
             None => title(ability.strip_prefix(items::hero_short_name(hero)).unwrap_or(ability)),
         };
-        let default = Entry {
-            id: String::new(),
-            name: ability_name.clone(),
-            picture: self.picture(&format!("spellicons/{ability}")),
-            styles: Vec::new(),
-            rarity: None,
-            worn_in: None,
-            gaps: Vec::new(),
-        };
-        Some(Slot {
-            id: slot.to_ascii_lowercase(),
-            name: self.words.effects_of(&ability_name, !effects.whose.is_empty()),
-            default,
-            items,
-            effects: Effects::empty(),
-            shared_with: Vec::new(),
-        })
+        let default = self.nothing(&ability_name, self.picture(&format!("spellicons/{ability}")));
+        Some(plain_slot(slot.to_ascii_lowercase(), default, self.words.effects_of(&ability_name, !effects.whose.is_empty()), items))
     }
 
     fn effects_entry(&self, hero: &str, item: &Item<'_>, number: u32, english_found: &mut Vec<(String, String)>) -> Option<Entry> {
-        if item.effects_picked(number, item.first_effects_style(number)).is_empty() {
+        let blocks = effects_blocks_for_wholeness(item, number);
+        if blocks.is_empty() {
             return None;
         }
         let picture = self.item_picture(item);
         let styles: Vec<StyleEntry> = item.effects_styles(number).iter().map(|style| self.style_look(item, style, picture.as_deref())).collect();
         let styles = if styles.len() == 1 && styles[0].index == 0 { Vec::new() } else { styles };
-        let indexes: Vec<u32> = if styles.is_empty() { vec![item.first_effects_style(number)] } else { styles.iter().map(|style| style.index).collect() };
-        let blocks: Vec<kv::Pair<'_>> = indexes.into_iter().flat_map(|index| item.effects_picked(number, index)).collect();
         Some(Entry {
             id: item.id.to_string(),
             name: self.item_name(item, english_found),
@@ -892,6 +789,7 @@ impl Reader<'_, '_> {
             styles,
             rarity: self.rarity_of(item),
             worn_in: self.game.slot(item).map(|slot| self.slot_name(Some(hero), &slot)),
+            persona: None,
             gaps: self.gaps(item, &blocks),
         })
     }
@@ -988,6 +886,7 @@ impl Reader<'_, '_> {
             styles: if styles.len() > 1 { styles } else { Vec::new() },
             rarity: self.rarity_of(item),
             worn_in: None,
+            persona: if slot.eq_ignore_ascii_case(PERSONA_SELECTOR) { item.persona_number() } else { None },
             gaps: self.gaps(item, &blocks),
         })
     }
@@ -1077,17 +976,7 @@ impl Reader<'_, '_> {
 }
 
 fn archive_contains_compiled(archive: &Archive, path: &str) -> bool {
-    const STACK_LEN: usize = 320;
-    let total = path.len() + 2;
-    if total <= STACK_LEN {
-        let mut buf = [0u8; STACK_LEN];
-        buf[..path.len()].copy_from_slice(path.as_bytes());
-        buf[path.len()..total].copy_from_slice(b"_c");
-        let compiled = std::str::from_utf8(&buf[..total]).expect("valid UTF-8 plus ASCII _c");
-        archive.contains(compiled)
-    } else {
-        archive.contains(&format!("{path}_c"))
-    }
+    resource::with_compiled(path, |compiled| archive.contains(compiled))
 }
 
 fn item_has_model(archive: &Archive, item: &Item<'_>, slot: &str) -> bool {
@@ -1111,7 +1000,7 @@ fn item_has_model(archive: &Archive, item: &Item<'_>, slot: &str) -> bool {
                     || kind.eq_ignore_ascii_case(b"entity_clientside_model");
                 if is_world_model {
                     if let Some(model) = block.str("modifier").and_then(text)
-                        && ends_with_ascii_ci(model, ".vmdl")
+                        && ends_with_ascii_ci(model.as_bytes(), b".vmdl")
                     {
                         model_declared += 1;
                         if archive_contains_compiled(archive, model) {
@@ -1133,7 +1022,7 @@ fn item_has_model(archive: &Archive, item: &Item<'_>, slot: &str) -> bool {
                     && let Some(modifier) = block.str("modifier").and_then(text)
                 {
                     ls_declared += 1;
-                    if loading_screen_exists(archive, modifier) {
+                    if loading_screen_resolved_path(archive, modifier).is_some() {
                         ls_present += 1;
                     }
                 }
@@ -1155,7 +1044,7 @@ fn item_has_model(archive: &Archive, item: &Item<'_>, slot: &str) -> bool {
                 continue;
             }
             if let Some(modifier) = block.str("modifier").and_then(text)
-                && (ends_with_ascii_ci(modifier, ".vmdl") || ends_with_ascii_ci(modifier, ".vpcf"))
+                && (ends_with_ascii_ci(modifier.as_bytes(), b".vmdl") || ends_with_ascii_ci(modifier.as_bytes(), b".vpcf"))
             {
                 declared += 1;
                 let norm = resource::normal_cow(modifier);
@@ -1171,11 +1060,6 @@ fn item_has_model(archive: &Archive, item: &Item<'_>, slot: &str) -> bool {
         }
     }
     true
-}
-
-#[inline]
-fn ends_with_ascii_ci(text: &str, suffix: &str) -> bool {
-    text.len() >= suffix.len() && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 fn versus_screen_compiled_path(modifier: &str) -> String {
@@ -1208,31 +1092,15 @@ fn loading_screen_resolved_path(archive: &Archive, modifier: &str) -> Option<Str
         let under = format!("panorama/images/{candidate}");
         archive.contains(&under).then_some(under)
     };
+    const SOURCES: [&str; 4] = ["tga", "png", "psd", "jpg"];
+    let from_any = |stem: &str| SOURCES.iter().find_map(|source| find(&format!("{stem}_{source}.vtex_c")));
     if let Some(stem) = base.strip_suffix(".vtex") {
-        find(&format!("{base}_c"))
-            .or_else(|| find(&format!("{stem}_tga.vtex_c")))
-            .or_else(|| find(&format!("{stem}_png.vtex_c")))
-            .or_else(|| find(&format!("{stem}_psd.vtex_c")))
-            .or_else(|| find(&format!("{stem}_jpg.vtex_c")))
-    } else if let Some(stem) = base.strip_suffix(".png") {
-        find(&format!("{stem}_png.vtex_c"))
-    } else if let Some(stem) = base.strip_suffix(".tga") {
-        find(&format!("{stem}_tga.vtex_c"))
-    } else if let Some(stem) = base.strip_suffix(".psd") {
-        find(&format!("{stem}_psd.vtex_c"))
-    } else if let Some(stem) = base.strip_suffix(".jpg") {
-        find(&format!("{stem}_jpg.vtex_c"))
+        find(&format!("{base}_c")).or_else(|| from_any(stem))
+    } else if let Some((stem, source)) = base.rsplit_once('.').filter(|(_, source)| SOURCES.contains(source)) {
+        find(&format!("{stem}_{source}.vtex_c"))
     } else {
-        find(&format!("{base}.vtex_c"))
-            .or_else(|| find(&format!("{base}_tga.vtex_c")))
-            .or_else(|| find(&format!("{base}_png.vtex_c")))
-            .or_else(|| find(&format!("{base}_psd.vtex_c")))
-            .or_else(|| find(&format!("{base}_jpg.vtex_c")))
+        find(&format!("{base}.vtex_c")).or_else(|| from_any(base))
     }
-}
-
-fn loading_screen_exists(archive: &Archive, modifier: &str) -> bool {
-    loading_screen_resolved_path(archive, modifier).is_some()
 }
 
 fn bundle_set_slug(raw: &str) -> String {
@@ -1342,10 +1210,6 @@ fn whole_file_of<'a>(pair: &kv::Pair<'a>) -> Option<&'a str> {
     Some(modifier)
 }
 
-fn text(bytes: &[u8]) -> Option<&str> {
-    std::str::from_utf8(bytes).ok()
-}
-
 fn file_of<'a>(pair: &kv::Pair<'a>) -> Option<&'a str> {
     pair.value.as_block().and_then(|block| block.str("modifier")).and_then(text)
 }
@@ -1377,7 +1241,7 @@ pub(super) fn list_place(slot: &str) -> (Group, bool) {
     (Group::of(slot), !slot.eq_ignore_ascii_case(PERSONA_SELECTOR))
 }
 
-pub(super) fn plain(name: &str) -> &str {
+pub(crate) fn plain(name: &str) -> &str {
     name.strip_prefix("#|").and_then(|rest| rest.split_once("|#")).map_or(name, |(_, name)| name).trim()
 }
 

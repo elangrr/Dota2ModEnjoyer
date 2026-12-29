@@ -57,10 +57,6 @@ impl Manifest {
         serde_json::to_string_pretty(self).expect("a manifest is plain data") + "\n"
     }
 
-    pub fn is_newer_than(&self, version: &str) -> bool {
-        is_newer(&self.version, version)
-    }
-
     pub fn check_file(&self, file: &[u8]) -> Result<()> {
         if file.len() as u64 == self.size && sha256_hex(file).eq_ignore_ascii_case(self.sha256.trim()) {
             Ok(())
@@ -289,17 +285,16 @@ mod tests {
 
     #[test]
     fn a_version_is_newer_by_its_numbers() {
-        let offers = |offered: &str, has: &str| Manifest { version: offered.to_string(), ..release() }.is_newer_than(has);
-        assert!(offers("0.2.0", "0.1.0"));
-        assert!(offers("0.10.0", "0.9.9"), "by number, not by letter");
-        assert!(offers("1.0", "0.99.99"));
-        assert!(offers("0.1.0.1", "0.1.0"));
-        assert!(offers("v0.2.0", "0.1.9"));
-        assert!(!offers("0.1.0", "0.1.0"), "the same version is no news");
-        assert!(!offers("0.1", "0.1.0") && !offers("0.1.0", "0.1"));
-        assert!(!offers("0.2.2.0.0", "0.2.2") && !offers("0.2.2", "0.2.2.0.0"), "however many numbers are missing");
-        assert!(!offers("0.1.0", "0.2.0"), "an older one is not put in the place of a newer one");
-        assert!(offers("0.0.1", "what is this"), "a version that cannot be read is older than any");
+        assert!(is_newer("0.2.0", "0.1.0"));
+        assert!(is_newer("0.10.0", "0.9.9"), "by number, not by letter");
+        assert!(is_newer("1.0", "0.99.99"));
+        assert!(is_newer("0.1.0.1", "0.1.0"));
+        assert!(is_newer("v0.2.0", "0.1.9"));
+        assert!(!is_newer("0.1.0", "0.1.0"), "the same version is no news");
+        assert!(!is_newer("0.1", "0.1.0") && !is_newer("0.1.0", "0.1"));
+        assert!(!is_newer("0.2.2.0.0", "0.2.2") && !is_newer("0.2.2", "0.2.2.0.0"), "however many numbers are missing");
+        assert!(!is_newer("0.1.0", "0.2.0"), "an older one is not put in the place of a newer one");
+        assert!(is_newer("0.0.1", "what is this"), "a version that cannot be read is older than any");
         assert_eq!(numbers(" v1.20.3 "), Some(vec![1, 20, 3]));
         assert!(is_newer("0.2.3", "0.2.2") && !is_newer("0.2.2", "0.2.3") && !is_newer("0.2.3", "0.2.3"));
         assert!(is_version("0.2.3") && is_version("v1") && !is_version("") && !is_version("0.2.x"));
@@ -446,17 +441,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn install_and_rollback_wait_when_another_program_briefly_holds_a_file() {
-        use std::os::windows::fs::OpenOptionsExt;
+        use crate::fsutil::tests::hold;
         use std::time::Duration;
-
-        const FILE_SHARE_READ: u32 = 1;
-        let hold = |path: &Path, ms: u64| {
-            let file = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(ms));
-                drop(file);
-            })
-        };
 
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("Dota2ModEnjoyer.exe");
@@ -465,14 +451,14 @@ mod tests {
         fs::write(&app, b"version one").unwrap();
         fs::write(&incoming, b"stale download").unwrap();
 
-        let held = hold(&incoming, 350);
+        let held = hold(&incoming, Duration::from_millis(350));
         install(&app, b"version two").unwrap();
         held.join().unwrap();
         assert_eq!(fs::read(&app).unwrap(), b"version two");
         assert_eq!(fs::read(&outgoing).unwrap(), b"version one");
 
         fs::remove_file(&app).unwrap();
-        let held = hold(&outgoing, 350);
+        let held = hold(&outgoing, Duration::from_millis(350));
         rollback_outgoing(&outgoing, &app).unwrap();
         held.join().unwrap();
         assert_eq!(fs::read(&app).unwrap(), b"version one");

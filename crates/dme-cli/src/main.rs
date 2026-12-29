@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use dme_core::apply::{self, EffectsFor, Pick, SetPicks};
 use dme_core::dota::DotaInstall;
 use dme_core::effects;
-use dme_core::engine::{self, Engine, ITEMS_GAME, ModState, Ready};
+use dme_core::engine::{self, ApplyOptions, Engine, Guides, ITEMS_GAME, ModState, Ready};
 use dme_core::heroes::HeroFiles;
 use dme_core::items::{self, Item, ItemSet, ItemsGame, Style};
 use dme_core::loadout::{self, Loadout};
@@ -65,7 +65,7 @@ enum Command {
         /// The hero's slot, such as weapon. Left out for a world slot.
         slot: Option<String>,
     },
-    /// Show the picked items in the game. This replaces whatever was applied before.
+    /// Show the picked items in the game. This replaces the picks applied before.
     ///
     /// A pick is written in one of three ways:
     ///
@@ -193,11 +193,8 @@ struct GameData {
 
 impl GameData {
     fn load(dota: &DotaInstall) -> Result<GameData> {
-        let archive = Archive::open(&dota.game_archive())?;
-        let items_game = archive
-            .read(ITEMS_GAME)?
-            .with_context(|| format!("{ITEMS_GAME} is not in the game's archive"))?;
-        let names = catalog::read_names(&archive, "english");
+        let (archive, items_game) = open_game_archive_and_items(dota)?;
+        let names = catalog::read_names(&archive);
         let heroes = HeroFiles::read(&archive);
         Ok(GameData { archive, items_game, names, heroes })
     }
@@ -216,16 +213,24 @@ impl GameData {
         token.and_then(|token| self.names.get(token)).or(item.name).unwrap_or(item.id)
     }
 
-    fn style_names(&self, item: &Item<'_>) -> Vec<String> {
-        item.styles_to_choose().iter().map(|style| self.style_name(style)).collect()
-    }
-
     fn style_name(&self, style: &Style<'_>) -> String {
         match style.name_token.and_then(|token| self.names.get(token)) {
             Some(name) => name.to_string(),
             None => format!("style {}", style.index),
         }
     }
+}
+
+fn read_items_game_from(archive: &Archive, label: &str) -> Result<Vec<u8>> {
+    archive
+        .read(ITEMS_GAME)?
+        .with_context(|| format!("{ITEMS_GAME} is not in {label}"))
+}
+
+fn open_game_archive_and_items(dota: &DotaInstall) -> Result<(Archive, Vec<u8>)> {
+    let archive = Archive::open(&dota.game_archive())?;
+    let bytes = read_items_game_from(&archive, "the game's archive")?;
+    Ok((archive, bytes))
 }
 
 struct Place {
@@ -375,6 +380,8 @@ fn status(engine: &Engine) -> Result<()> {
         let how = if status.state.is_half_undone() { "half of" } else { "all but the package of" };
         let then = if !saved.is_empty() {
             "The app, while it is open, puts the picks back in by itself once Dota is closed and Steam is done; `dme play` puts them back now, and starts Dota."
+        } else if !status.shop_builds_tag.is_empty() {
+            "No picks are in use, but in-game shop builds were in. The app, while it is open, may put them back by itself once Dota is closed and Steam is done; `dme restore` puts the game back to normal now."
         } else if status.state.is_half_undone() {
             "No picks are in use, so the app, while it is open, puts the game back to normal by itself once Dota is closed and Steam is done; so does `dme restore`."
         } else {
@@ -679,7 +686,8 @@ fn apply(engine: &Engine, wanted: &[String]) -> Result<()> {
     let mut saved = Loadout::from_picks(picks.clone());
     let picks = saved.picks().to_vec();
     let effects_for = engine.loadout()?.effects_for().clone();
-    let applied = engine.apply_for_with_archive(&picks, &effects_for, Some(&data.archive))?;
+    let options = ApplyOptions { effects_for: effects_for.clone(), archive: Some(&data.archive), ..ApplyOptions::default() };
+    let (applied, guides) = engine.apply_keeping_guides(&picks, options)?;
     saved.set_effects_for(effects_for);
     saved.save(&engine.loadout_file())?;
 
@@ -708,6 +716,7 @@ fn apply(engine: &Engine, wanted: &[String]) -> Result<()> {
         }
     }
     say_if_nobody_gets_them(&picks, saved.effects_for());
+    say_what_became_of(guides);
     println!(
         "\nWrote the mod package ({:.1} MB) and set the game up to load it.",
         applied.package_len as f64 / 1_048_576.0
@@ -719,8 +728,7 @@ fn apply(engine: &Engine, wanted: &[String]) -> Result<()> {
 fn change_summary(game: &ItemsGame<'_>, data: &GameData, pick: &Pick, change: &apply::Change) -> String {
     let is_hero_effect = change.hero.is_some() && change.slot.eq_ignore_ascii_case(apply::HERO_EFFECT_SLOT);
     let is_trail = change.hero.is_none() && change.slot.eq_ignore_ascii_case(trails::SLOT);
-    let is_trees = change.hero.is_none() && change.slot.eq_ignore_ascii_case(trees::SLOT);
-    let item = if is_hero_effect || is_trail || is_trees { None } else { game.item(&change.item_id) };
+    let item = if is_hero_effect || is_trail { None } else { game.item(&change.item_id) };
     let name = if is_hero_effect {
         change
             .item_id
@@ -739,7 +747,7 @@ fn change_summary(game: &ItemsGame<'_>, data: &GameData, pick: &Pick, change: &a
     } else {
         match effects::kind_of(&change.slot).filter(|_| change.hero.is_none()) {
             Some(kind) => item.filter(|item| effects::variants(item, kind).len() > 1).map(|_| level_name(change.style)),
-            None => item.filter(|_| change.style > 0).and_then(|item| data.style_names(item).into_iter().nth(change.style as usize)),
+            None => item.filter(|_| change.style > 0).and_then(|item| item.styles_to_choose().get(change.style as usize).map(|style| data.style_name(style))),
         }
     };
     let style = style.map(|name| format!(" ({name})")).unwrap_or_default();
@@ -789,18 +797,28 @@ fn effects_for_words(effects_for: &EffectsFor) -> String {
     }
 }
 
+fn say_what_became_of(guides: Guides) {
+    match guides {
+        Guides::NoneThere => {}
+        Guides::Kept => println!("The in-game shop builds stay in the game."),
+        Guides::TakenOut => println!("note: the in-game shop builds were taken out, for what was in the game was from before an update or changed since. The app puts new ones in at its next Play, if they are turned on there."),
+    }
+}
+
 fn play(engine: &Engine, start: bool, options: &launch::LaunchOptions) -> Result<()> {
     let mut saved = engine.loadout()?;
     let was_put_away = saved.is_put_away();
     if was_put_away {
         saved.bring_back();
     }
-    let ready = engine.make_ready(saved.picks(), saved.effects_for())?;
+    let wanted = ApplyOptions { effects_for: saved.effects_for().clone(), ..ApplyOptions::default() };
+    let (ready, guides) = engine.make_ready_keeping_guides(saved.picks(), wanted)?;
     if was_put_away {
         saved.save(&engine.loadout_file())?;
         println!("Brought back the picks you had put away.");
     }
     match ready {
+        Ready::Already | Ready::Applied(_) if saved.is_empty() => println!("You have no picks. Pick something with: dme apply"),
         Ready::Already => println!("Your {} picks are in the game already.", saved.len()),
         Ready::Applied(applied) => println!(
             "Put your {} picks in the game ({:.1} MB written).",
@@ -809,6 +827,7 @@ fn play(engine: &Engine, start: bool, options: &launch::LaunchOptions) -> Result
         ),
         Ready::Normal(_) => println!("You have no picks, so Dota 2 is as Valve ships it. Pick something with: dme apply"),
     }
+    say_what_became_of(guides);
     say_if_nobody_gets_them(saved.picks(), saved.effects_for());
     if !start {
         return Ok(());
@@ -866,25 +885,9 @@ fn read_pick(game: &ItemsGame<'_>, data: &GameData, text: &str) -> Result<SetPic
                 bail!("name a Prismatic colour only once (either :colour or ,color=...)");
             }
             let trail = find_trail(trail_text)?;
-            let chosen_style = if let Some(n) = style {
-                if n > 0 && !trail.is_colorable() {
-                    bail!("{} has a fixed colour and does not take Prismatic colours", trail.name);
-                }
-                if !trail.has_style(n) {
-                    bail!(
-                        "there is no Prismatic colour {n} (use 0 for default, or 1..={}). See them with: dme items trail",
-                        trails::PRISMATIC_COLORS.len()
-                    );
-                }
-                n
-            } else if let Some(raw_color) = named_color.or(color) {
-                let n = parse_prismatic_color(raw_color)?;
-                if n > 0 && !trail.is_colorable() {
-                    bail!("{} has a fixed colour and does not take Prismatic colours", trail.name);
-                }
-                n
-            } else {
-                trails::canonical_legacy(trail_text).map_or(0, |(_, legacy_style)| legacy_style)
+            let chosen_style = match chosen_color(style, named_color.or(color), trail.is_colorable(), trail.name)? {
+                Some(n) => n,
+                None => trails::canonical_legacy(trail_text).map_or(0, |(_, legacy_style)| legacy_style),
             };
             return Ok(SetPicks {
                 picks: vec![Pick::world(trails::SLOT, trail.id).styled(chosen_style)],
@@ -919,30 +922,8 @@ fn read_pick(game: &ItemsGame<'_>, data: &GameData, text: &str) -> Result<SetPic
             if named_color.is_some() && color.is_some() {
                 bail!("name a Prismatic colour only once (either :colour or ,color=...)");
             }
-            let attached = game
-                .attached_effect(id)
-                .with_context(|| format!("there is no effect numbered {id}. See the effects with: dme effects"))?;
-            let colorable = trails::is_colorable_attached_effect(attached);
-            let chosen_style = if let Some(n) = style {
-                if n > 0 && !colorable {
-                    bail!("effect {id} has a fixed colour and does not take Prismatic colours");
-                }
-                if n > 0 && trails::prismatic_color(n).is_none() {
-                    bail!(
-                        "there is no Prismatic colour {n} (use 0 for default, or 1..={}). See them with: dme items trail",
-                        trails::PRISMATIC_COLORS.len()
-                    );
-                }
-                n
-            } else if let Some(raw_color) = named_color.or(color) {
-                let n = parse_prismatic_color(raw_color)?;
-                if n > 0 && !colorable {
-                    bail!("effect {id} has a fixed colour and does not take Prismatic colours");
-                }
-                n
-            } else {
-                0
-            };
+            let colorable = game.attached_effect(id).is_some_and(trails::is_colorable_attached_effect);
+            let chosen_style = chosen_color(style, named_color.or(color), colorable, &format!("effect {id}"))?.unwrap_or(0);
             let pick = Pick { hero: place.hero, slot: place.slot, item: id.to_string(), style: chosen_style, effect: None };
             return Ok(SetPicks { picks: vec![pick], skipped: Vec::new() });
         }
@@ -1028,6 +1009,24 @@ fn split_gem(what: &str) -> (&str, Option<&str>, Option<&str>) {
         rest = before;
     }
     (rest.trim(), effect, color)
+}
+
+fn chosen_color(style: Option<u32>, named: Option<&str>, colorable: bool, what: &str) -> Result<Option<u32>> {
+    let number = match (style, named) {
+        (Some(number), _) => number,
+        (None, Some(name)) => parse_prismatic_color(name)?,
+        (None, None) => return Ok(None),
+    };
+    if number > 0 && !colorable {
+        bail!("{what} has a fixed colour and does not take Prismatic colours");
+    }
+    if number > 0 && trails::prismatic_color(number).is_none() {
+        bail!(
+            "there is no Prismatic colour {number} (use 0 for default, or 1..={}). See them with: dme items trail",
+            trails::PRISMATIC_COLORS.len()
+        );
+    }
+    Ok(Some(number))
 }
 
 fn parse_prismatic_color(raw: &str) -> Result<u32> {
@@ -1186,20 +1185,18 @@ fn find_item<'g, 'a>(game: &'g ItemsGame<'a>, data: &'a GameData, place: &Place,
 }
 
 fn path_exists(path: &std::path::Path) -> bool {
-    match dme_core::fsutil::read(path) {
-        Ok(_) => true,
-        Err(dme_core::Error::Io { source, .. }) => source.kind() != std::io::ErrorKind::NotFound,
-        Err(_) => true,
-    }
+    dme_core::fsutil::long_path(path).try_exists().unwrap_or(true)
 }
 
 fn restore(engine: &Engine, forget: bool) -> Result<()> {
     let saved = engine.loadout();
     let restored = engine.restore()?;
+    let say_notes = || restored.notes.iter().for_each(|note| println!("Note: {note}"));
     let mut saved = match saved {
         Ok(saved) => saved,
         Err(error) => {
             eprintln!("Restore completed without changing your saved picks. {error}");
+            say_notes();
             return Ok(());
         }
     };
@@ -1224,9 +1221,7 @@ fn restore(engine: &Engine, forget: bool) -> Result<()> {
     if restored.package_removed {
         println!("Removed {}.", engine.dota.mod_dir().display());
     }
-    for note in &restored.notes {
-        println!("Note: {note}");
-    }
+    say_notes();
     if !nothing && restored.notes.is_empty() {
         println!("Dota 2 is back to normal.");
     }
@@ -1431,6 +1426,26 @@ mod tests {
         assert!(read_pick(&game, &data, "axe.hero_effect=15:1,color=pyroclastic").is_err());
         assert!(read_pick(&game, &data, "axe.hero_effect=15,effect=826").is_err());
         assert!(!Place::new(&game, Some("axe"), apply::HERO_EFFECT_SLOT).unwrap().takes_an_effect());
+
+        for (text, style) in [("trail=tb_cyan:0", 0), ("trail=tb_cyan,color=default", 0), ("trail=tb_cyan:5", 5), ("trail=tb_crimson:Midas Gold", 3)] {
+            assert_eq!(read_pick(&game, &data, text).unwrap().picks, [Pick::world(trails::SLOT, "tb_footprints").styled(style)], "{text}");
+        }
+        let fixed = "has a fixed colour and does not take Prismatic colours";
+        let unknown = "there is no Prismatic colour 17 (use 0 for default, or 1..=16). See them with: dme items trail";
+        for (text, wanted) in [
+            ("trail=hellfire:1", format!("Hellfire Footprints {fixed}")),
+            ("trail=hellfire:17", format!("Hellfire Footprints {fixed}")),
+            ("trail=hellfire:pyroclastic", format!("Hellfire Footprints {fixed}")),
+            ("trail=hellfire,color=17", unknown.to_string()),
+            ("trail=ethereal_flame:17", unknown.to_string()),
+            ("axe.hero_effect=826:1", format!("effect 826 {fixed}")),
+            ("axe.hero_effect=826:17", format!("effect 826 {fixed}")),
+            ("axe.hero_effect=826,color=pyroclastic", format!("effect 826 {fixed}")),
+            ("axe.hero_effect=826,color=17", unknown.to_string()),
+            ("axe.hero_effect=15:17", unknown.to_string()),
+        ] {
+            assert_eq!(read_pick(&game, &data, text).err().unwrap().to_string(), wanted, "{text}");
+        }
 
         let trail_change = apply::Change {
             hero: None,

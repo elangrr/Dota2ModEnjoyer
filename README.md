@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/394fc5d16299585d7e738de1d64362cb5d0cbfa35b68757cf6fc8ea25d770146"><img src="https://img.shields.io/badge/VirusTotal-1%20of%2069%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 1 of 69 scanners flag it" height="40"></a><!-- /virustotal -->
+  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/a23d203e86e370d39c517c108e7213a04684cf7143aeae2462476193bc98c891"><img src="https://img.shields.io/badge/VirusTotal-1%20of%2070%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 1 of 70 scanners flag it" height="40"></a><!-- /virustotal -->
   &nbsp;
   <a href="#support-us"><img src="assets/buttons/donate.svg" alt="Support us" height="40"></a>
 </p>
@@ -27,7 +27,9 @@
 
 To prepare the game without starting it, open **My picks** and choose **Check and apply**.
 It checks and installs the current selection. The page also shows what you added, changed or
-removed since the last install.
+removed since the last install. Before **Play** or **Check and apply**, the app checks your
+picks for conflicts or Dota update changes and opens a review screen with one-click fixes when
+anything needs attention.
 
 If Dota crashes or a mod looks wrong, open **Help → Check my setup**. The file check reads
 Dota’s archive index and item database, your mod package and your saved choices. **Rebuild
@@ -35,8 +37,10 @@ mods** installs a fresh copy without starting Dota. Steam can check the rest of 
 
 Use **Test a loadout** to try normal Dota or leave out World, hero picks or shop guides.
 Your picks and presets stay saved. **Use Play in the app to put your picks back** before
-your next game. Starting from Steam alone keeps the test setup. Mark the result as **Worked**
-or **Crashed** when you return. **My picks → History** lets you recover earlier selections.
+your next game. Starting from Steam alone keeps the test setup. Mark any test or regular Play
+run as **Worked** or **Crashed** when you return: marking a crash compares it against the
+closest working run on the same Dota build and suggests what to test next. **My picks →
+History** lets you recover earlier selections or your latest working setup.
 
 The first time, Windows may say "Windows protected your PC", because the file is not signed with
 a paid certificate. Click **More info**, then **Run anyway**.
@@ -83,10 +87,15 @@ change it at the top of Settings.
   flags, low-end PC mode, startup page, minimize after Play, auto-mend, and folder or cache tools).
 
 In a small window, click **Rarity** to filter sets or the current color name to change a
-hero effect's color. Just type to search for heroes, items, sets and World slots. **My
-picks** lists everything you picked.
-There you can save your picks as a preset, and **Share** copies a short code that a friend
-pastes under **Use a code** to get the same look.
+hero effect's color. Click the magnifying glass or right-click any set or item tile (or
+left-click a **view only** item) to preview larger artwork, compare two styles side by side,
+switch styles or Prismatic colors with the Left and Right arrow keys, inspect individual set
+pieces, and stage special effects before equipping. Just type to search for heroes, items,
+sets and World slots. **My picks** lists everything you picked.
+There you can save your picks — including which heroes get your World effects — as a preset,
+click a preset to preview what it would change before using, replacing, renaming or forgetting
+it, and press **Share** to copy a short code that a friend pastes under **Use a code** to get
+the same look.
 
 ## Draft and builds
 
@@ -131,8 +140,9 @@ build** on the Draft page opens your own hero's.
 Both pages work with Dota closed and never read your game. Their numbers are added up from
 millions of public matches by [STRATZ](https://stratz.com), and what pros buy comes from
 [OpenDota](https://www.opendota.com). The app downloads them from this project's GitHub page
-when you open the pages, and they are made new every week. A build is a place to start from,
-and the match you are in decides what is right.
+when you open the pages, and they are made new every week. While **In-game shop** is on, it also
+downloads the builds when it starts. A build is a place to start from, and the match you are in
+decides what is right.
 
 ## Updates
 
@@ -170,7 +180,8 @@ copies the same text.
 ## Questions
 
 **Does it collect any data?** No. It only asks GitHub whether a new version is out and, when
-you open Draft or Builds, for the numbers of those pages.
+you open Draft or Builds, for the numbers of those pages. While **In-game shop** is on, it asks
+for the builds when it starts too.
 
 **Can I get banned?** Nobody can promise that you cannot. The app never touches the running game
 and gives no advantage in a match.
@@ -199,6 +210,7 @@ link opens the full result for that file. A release that Microsoft's scanner fla
 
 | Version | The app | The command-line tool |
 |---|---|---|
+| 1.4.0 | [1 of 70 scanners flag it](https://www.virustotal.com/gui/file/a23d203e86e370d39c517c108e7213a04684cf7143aeae2462476193bc98c891) | [0 of 70 scanners flag it](https://www.virustotal.com/gui/file/5e7785e81d9afd9007892171b5340df6dc21b92c1f91abb0ba5badba7a5fbc6d) |
 | 1.3.1 | [1 of 69 scanners flag it](https://www.virustotal.com/gui/file/394fc5d16299585d7e738de1d64362cb5d0cbfa35b68757cf6fc8ea25d770146) | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/3fd1a30d7e9148bb1a7e8cfda3b737a4032f3626788277ef46ad6fbedd0de387) |
 | 1.3.0 | [2 of 70 scanners flag it](https://www.virustotal.com/gui/file/33d688677e7811f0dc8012d4557127f44d6980d168af902f8bbb8dfa011c3224) | [0 of 67 scanners flag it](https://www.virustotal.com/gui/file/5128eec80899f8e2aec8a6e03a9c89c9443f4ac075869152404ba98f34935bec) |
 | 1.2.1 | [1 of 70 scanners flag it](https://www.virustotal.com/gui/file/ac779ac7ba9b5ec8dcf17160037bd23e20cdd2496dda4fffcce5a17733706703) | [0 of 66 scanners flag it](https://www.virustotal.com/gui/file/59fb7667639fa2d72db9b4e7f18454d1db33020e16d5ff737b46eb3d3aaf590a) |

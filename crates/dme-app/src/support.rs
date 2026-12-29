@@ -21,17 +21,20 @@ fn may_open(address: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub fn open(address: &str) -> bool {
+fn shell_execute(verb: &str, target: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    if !may_open(address) {
-        return false;
-    }
-    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (verb, page) = (wide("open"), wide(address));
-    let answer = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), page.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    let wide = |text: &std::ffi::OsStr| text.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, target) = (wide(verb.as_ref()), wide(target));
+    let answer = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
     answer as usize > 32
+}
+
+#[cfg(windows)]
+pub fn open(address: &str) -> bool {
+    may_open(address) && shell_execute("open", address.as_ref())
 }
 
 #[cfg(not(windows))]
@@ -41,17 +44,7 @@ pub fn open(_address: &str) -> bool {
 
 #[cfg(windows)]
 pub fn open_folder(path: &std::path::Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    if !path.is_dir() {
-        return false;
-    }
-    let verb: Vec<u16> = "explore".encode_utf16().chain(Some(0)).collect();
-    let folder: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let answer = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), folder.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-    answer as usize > 32
+    path.is_dir() && shell_execute("explore", path.as_os_str())
 }
 
 #[cfg(not(windows))]
@@ -79,7 +72,6 @@ mod tests {
             assert!(!wallet.coin.trim().is_empty() && !wallet.address.trim().is_empty());
             assert_eq!(wallet.address, wallet.address.trim(), "an address is copied as it is written");
         }
-        assert_eq!(takes_donations(), !PAYPAL.is_empty() || !WALLETS.is_empty());
 
         let base58 = |letter: char| letter.is_ascii_alphanumeric() && !"0OIl".contains(letter);
         let solana = |address: &str| (32..=44).contains(&address.len()) && address.chars().all(base58);

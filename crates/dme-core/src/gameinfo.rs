@@ -115,12 +115,7 @@ fn word(text: &str) -> String {
     } else {
         let mut out = String::with_capacity(text.len() + 2);
         out.push('"');
-        for ch in text.chars() {
-            if matches!(ch, '"' | '\\') {
-                out.push('\\');
-            }
-            out.push(ch);
-        }
+        kv::escape_into(&mut out, text);
         out.push('"');
         out
     }

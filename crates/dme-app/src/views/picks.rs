@@ -2,16 +2,16 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dme_core::apply::{HERO_EFFECT_SLOT, Pick};
+use dme_core::apply::{self, EffectsFor, HERO_EFFECT_SLOT, Pick};
 use dme_core::catalog::{Catalog, Hero};
 use dme_core::loadout::Loadout;
 use dme_core::trails;
 use eframe::egui::{self, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use super::loadout::{ROW_HEIGHT, Row, RowLook, clear_cross, effect_color, effect_in_words, gaps_note, in_words, row_with_effect, trail_color};
-use super::{FNV_OFFSET, Open, catalog_fingerprint, dim, fnv1a_bytes, fnv1a_u64, hash_picks, hero_index, rarity, title_bar};
+use super::{CatalogStamp, FNV_OFFSET, Open, dim, fnv1a_bytes, fnv1a_u64, hash_picks, hash_strings, hero_name_of, rarity, title_bar};
 use crate::pictures::Pictures;
-use crate::presets::{LONGEST_NAME, Preset};
+use crate::presets::{LONGEST_NAME, Preset, Presets, place_of, same_scope, settled_scope};
 use crate::theme;
 
 const PICK_WIDTH: f32 = 300.0;
@@ -22,6 +22,8 @@ pub struct Answer {
     pub changed: bool,
     pub open: Option<Open>,
     pub save: bool,
+    pub replace_preset: Option<usize>,
+    pub rename_preset: Option<(usize, String)>,
     pub use_preset: Option<usize>,
     pub forget_preset: Option<usize>,
     pub share: bool,
@@ -31,18 +33,69 @@ pub struct Answer {
     pub history: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CatalogStamp {
-    fingerprint: u64,
-    lang: &'static str,
+#[derive(Debug, Default)]
+pub struct PresetBar {
+    pub name: String,
+    pub open: Option<usize>,
+    pub asked: Option<Asked>,
 }
 
-impl CatalogStamp {
-    fn of(catalog: &Catalog) -> CatalogStamp {
-        CatalogStamp {
-            fingerprint: catalog_fingerprint(catalog),
-            lang: crate::lang::current().code,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Name { typed: String, opened: bool },
+    Replace,
+    Forget,
+}
+
+impl PresetBar {
+    pub fn close(&mut self) {
+        (self.open, self.asked) = (None, None);
+    }
+
+    fn ask(&mut self, place: usize, asked: Asked) {
+        (self.open, self.asked) = (Some(place), Some(asked));
+    }
+}
+
+#[derive(Debug)]
+struct SettledPreset {
+    picks: Vec<Pick>,
+    gone: usize,
+    scope_gone: usize,
+    effects_for: Option<EffectsFor>,
+    whose: String,
+    who: Option<String>,
+}
+
+impl SettledPreset {
+    fn of(catalog: &Catalog, preset: &Preset) -> SettledPreset {
+        let (picked, gone) = crate::app::settled_picks(catalog, &preset.picks, &EffectsFor::default());
+        let picks = picked.picks().to_vec();
+        let scope = preset.effects_for.as_ref().map(|scope| settled_scope(catalog, scope));
+        let scope_gone = scope.as_ref().map_or(0, |(_, gone)| *gone);
+        let who = scope.as_ref().map(|(scope, gone)| {
+            let who = match scope {
+                EffectsFor::Every => tr!(PresetScopeEvery).to_string(),
+                EffectsFor::Picked => tr!(PresetScopePicked).to_string(),
+                EffectsFor::These(heroes) if heroes.is_empty() => tr!(PresetScopeNobody).to_string(),
+                EffectsFor::These(heroes) => heroes.iter().map(|hero| hero_name_of(catalog, hero)).collect::<Vec<_>>().join(", "),
+            };
+            if *gone == 0 { who } else { tr!(PresetScopeGone, who, count = gone) }
+        });
+        let mut owners: Vec<(Option<&str>, usize)> = Vec::new();
+        for owner in picks.iter().map(|pick| pick.hero.as_deref().map(|hero| hero_name_of(catalog, hero))) {
+            match owners.iter_mut().find(|(known, _)| *known == owner) {
+                Some((_, count)) => *count += 1,
+                None => owners.push((owner, 1)),
+            }
         }
+        owners.sort_unstable();
+        let whose = owners.iter().map(|(owner, count)| tr!(CodeOwner, who = owner.unwrap_or(tr!(CodeWorld)), count)).collect::<Vec<_>>().join(", ");
+        SettledPreset { gone, scope_gone, effects_for: scope.map(|(scope, _)| scope), whose, who, picks }
+    }
+
+    fn reaches_nobody(&self) -> bool {
+        self.effects_for.as_ref().is_some_and(|scope| apply::reach_nobody(&self.picks, scope))
     }
 }
 
@@ -50,18 +103,28 @@ impl CatalogStamp {
 struct SettledPresets {
     catalog: CatalogStamp,
     presets_hash: u64,
-    settled: Vec<Vec<Pick>>,
+    settled: Vec<SettledPreset>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PresetChanges {
+    picks: (usize, usize, usize),
+    scope: bool,
+}
+
+impl PresetChanges {
+    fn none(&self) -> bool {
+        self.picks == (0, 0, 0) && !self.scope
+    }
 }
 
 #[derive(Debug)]
 struct PicksCache {
-    catalog: CatalogStamp,
-    presets_hash: u64,
-    loadout_hash: u64,
+    loadout_hash: (u64, u64),
     applied_hash: u64,
     delta: (usize, usize, usize),
     settled: Arc<SettledPresets>,
-    preset_worn: Vec<bool>,
+    preset_changes: Vec<PresetChanges>,
     groups: Vec<(Option<usize>, Vec<Pick>)>,
 }
 
@@ -75,8 +138,17 @@ fn hash_presets(presets: &[Preset]) -> u64 {
     for preset in presets {
         fnv1a_bytes(&mut hash, preset.name.as_bytes());
         fnv1a_u64(&mut hash, hash_picks(&preset.picks));
+        fnv1a_u64(&mut hash, preset.effects_for.as_ref().map_or(0, hash_scope));
     }
     hash
+}
+
+fn hash_scope(effects_for: &EffectsFor) -> u64 {
+    match effects_for {
+        EffectsFor::Every => 1,
+        EffectsFor::Picked => 2,
+        EffectsFor::These(heroes) => hash_strings(heroes),
+    }
 }
 
 fn group_active_picks(catalog: &Catalog, loadout: &Loadout) -> Vec<(Option<usize>, Vec<Pick>)> {
@@ -86,7 +158,7 @@ fn group_active_picks(catalog: &Catalog, loadout: &Loadout) -> Vec<(Option<usize
         match pick.hero.as_deref() {
             None => world.push(pick.clone()),
             Some(hero_id) => {
-                if let Some(index) = hero_index(catalog, hero_id) {
+                if let Some((true, index)) = catalog.lookup_hero_ref(hero_id) {
                     by_hero.entry(index).or_default().push(pick.clone());
                 }
             }
@@ -121,11 +193,11 @@ fn changes_since(applied: &[Pick], current: &[Pick]) -> (usize, usize, usize) {
 fn refresh_cache(existing: Option<Arc<PicksCache>>, catalog: &Catalog, presets: &[Preset], loadout: &Loadout, applied: &[Pick]) -> Arc<PicksCache> {
     let stamp = CatalogStamp::of(catalog);
     let presets_hash = hash_presets(presets);
-    let loadout_hash = hash_picks(loadout.picks());
+    let loadout_hash = (hash_picks(loadout.picks()), hash_scope(loadout.effects_for()));
     let applied_hash = hash_picks(applied);
     if let Some(cached) = &existing
-        && cached.catalog == stamp
-        && cached.presets_hash == presets_hash
+        && cached.settled.catalog == stamp
+        && cached.settled.presets_hash == presets_hash
         && cached.loadout_hash == loadout_hash
         && cached.applied_hash == applied_hash
     {
@@ -136,23 +208,24 @@ fn refresh_cache(existing: Option<Arc<PicksCache>>, catalog: &Catalog, presets: 
         _ => Arc::new(SettledPresets {
             catalog: stamp,
             presets_hash,
-            settled: presets.iter().map(|preset| preset.picks.iter().filter_map(|pick| catalog.settled(pick)).collect()).collect(),
+            settled: presets.iter().map(|preset| SettledPreset::of(catalog, preset)).collect(),
         }),
     };
     let active = loadout.picks();
-    let preset_worn = settled
-        .settled
-        .iter()
-        .map(|settled| !active.is_empty() && !settled.is_empty() && dme_core::loadout::same_picks(active, settled))
-        .collect();
+    let scope = settled_scope(catalog, loadout.effects_for()).0;
+    let changes = |preset: &SettledPreset| PresetChanges {
+        picks: changes_since(active, &preset.picks),
+        scope: preset.effects_for.as_ref().is_some_and(|other| !same_scope(other, &scope)),
+    };
+    let preset_changes = settled.settled.iter().map(changes).collect();
     let groups = group_active_picks(catalog, loadout);
-    Arc::new(PicksCache { catalog: stamp, presets_hash, loadout_hash, applied_hash, delta: changes_since(applied, active), settled, preset_worn, groups })
+    Arc::new(PicksCache { loadout_hash, applied_hash, delta: changes_since(applied, active), settled, preset_changes, groups })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn show(
-    ui: &mut Ui, catalog: &Catalog, loadout: &mut Loadout, pictures: &mut Pictures, presets: &[Preset],
-    name: &mut String, game: Option<&crate::worker::GameState>, can_apply: bool,
+    ui: &mut Ui, catalog: &Catalog, loadout: &mut Loadout, pictures: &mut Pictures, presets: &Presets,
+    bar: &mut PresetBar, game: Option<&crate::worker::GameState>, can_apply: bool,
 ) -> Answer {
     let mut answer = Answer::default();
     let mut clear_all = false;
@@ -170,7 +243,7 @@ pub fn show(
     }
 
     let existing = ui.data(|data| data.get_temp::<Arc<PicksCache>>(picks_cache_id()));
-    let cache = refresh_cache(existing.clone(), catalog, presets, loadout, game.map_or(&[], |g| g.applied.as_slice()));
+    let cache = refresh_cache(existing.clone(), catalog, presets.all(), loadout, game.map_or(&[], |g| g.applied.as_slice()));
     if existing.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, &cache)) {
         ui.data_mut(|data| data.insert_temp(picks_cache_id(), Arc::clone(&cache)));
     }
@@ -195,7 +268,8 @@ pub fn show(
             });
         }
     }
-    preset_bar(ui, presets, &cache.preset_worn, name, loadout, &mut answer);
+    preset_bar(ui, presets.all(), &cache.preset_changes, bar, loadout, &mut answer);
+    preset_card(ui, presets, &cache, bar, loadout, &mut answer);
 
     if loadout.is_empty() {
         ui.add_space((ui.available_height() * 0.2).max(0.0));
@@ -218,7 +292,7 @@ pub fn show(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(owner.map_or(tr!(TheWorld), |hero| hero.name.as_str())).size(17.0).strong());
-                ui.label(dim(count(picks.len())).small());
+                ui.label(dim(tr!(PickCount, count = picks.len())).small());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(14.0);
                     let hint = if owner.is_some() { tr!(ResetHeroHint) } else { tr!(ResetWorldHint) };
@@ -261,7 +335,7 @@ pub fn show(
                             })
                             .inner;
                         if said.cleared {
-                            loadout.clear(id, &pick.slot);
+                            loadout.take_off(id, &pick.slot);
                             answer.changed = true;
                         }
                         if said.clicked {
@@ -281,60 +355,226 @@ fn preset_input_width(hint_text_width: f32, bar_wide: f32) -> f32 {
     (hint_text_width + PRESET_INPUT_PAD).clamp(210.0, 290.0).min((bar_wide - 140.0).max(160.0))
 }
 
-fn preset_bar(ui: &mut Ui, presets: &[Preset], preset_worn: &[bool], name: &mut String, loadout: &Loadout, answer: &mut Answer) {
+const CHIPS_HIGH: f32 = 112.0;
+
+fn preset_bar(ui: &mut Ui, presets: &[Preset], changes: &[PresetChanges], bar: &mut PresetBar, loadout: &Loadout, answer: &mut Answer) {
     let bar_wide = ui.available_width().max(0.0);
+    let max_chip_wide = (bar_wide - 16.0).max(120.0);
+    if !presets.is_empty() {
+        egui::ScrollArea::vertical().id_salt("presets").max_height(CHIPS_HIGH).auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.label(dim(tr!(Presets)));
+                for (place, preset) in presets.iter().enumerate() {
+                    let worn = !loadout.is_empty() && changes.get(place).is_some_and(PresetChanges::none);
+                    let said = preset_chip(ui, &preset.name, preset.picks.len(), worn, bar.open == Some(place), max_chip_wide);
+                    if said.clicked {
+                        let opens = bar.open != Some(place);
+                        bar.close();
+                        bar.open = opens.then_some(place);
+                    }
+                    if said.forgotten {
+                        bar.ask(place, Asked::Forget);
+                    }
+                    if said.shared {
+                        answer.share_preset = Some(place);
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        ui.label(dim(tr!(Presets)));
-        for (place, preset) in presets.iter().enumerate() {
-            let worn = preset_worn.get(place).copied().unwrap_or(false);
-            let said = preset_chip(ui, &preset.name, preset.picks.len(), worn);
-            if said.used && !worn {
-                answer.use_preset = Some(place);
-            }
-            if said.forgotten {
-                answer.forget_preset = Some(place);
-            }
-            if said.shared {
-                answer.share_preset = Some(place);
-            }
-        }
         if presets.is_empty() {
+            ui.label(dim(tr!(Presets)));
             ui.label(dim(tr!(NoneYet)).small());
+            ui.add_space(10.0);
         }
-        ui.add_space(10.0);
         let can_save = !loadout.is_empty();
         let hint = if can_save { tr!(PresetNameHint) } else { tr!(PickFirst) };
         let hint_text_w = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(theme::BODY), theme::text_dim()).size().x;
         let input_wide = preset_input_width(hint_text_w, bar_wide);
-        let typed = ui.add_enabled(can_save, egui::TextEdit::singleline(name).hint_text(hint).char_limit(LONGEST_NAME).desired_width(input_wide));
+        let typed = ui.add_enabled(can_save, egui::TextEdit::singleline(&mut bar.name).hint_text(hint).char_limit(LONGEST_NAME).desired_width(input_wide));
         let entered = typed.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let save = ui.add_enabled(can_save && !name.trim().is_empty(), egui::Button::new(tr!(SaveAsPreset)));
-        let known = presets.iter().any(|preset| preset.name.eq_ignore_ascii_case(name.trim()));
-        let save = save.on_hover_text(if known { tr!(KeepReplace) } else { tr!(KeepNew) });
-        answer.save = can_save && !name.trim().is_empty() && (save.clicked() || entered);
+        let named = can_save && !bar.name.trim().is_empty();
+        let save = ui.add_enabled(named, egui::Button::new(tr!(SaveAsPreset)));
+        let known = place_of(presets, &bar.name);
+        let save = save.on_hover_text(if known.is_some() { tr!(KeepReplace) } else { tr!(KeepNew) });
+        if named && (save.clicked() || entered) {
+            match known {
+                Some(place) => bar.ask(place, Asked::Replace),
+                None => answer.save = true,
+            }
+        }
     });
     ui.add_space(6.0);
 }
 
+fn preset_card(ui: &mut Ui, presets: &Presets, cache: &PicksCache, bar: &mut PresetBar, loadout: &Loadout, answer: &mut Answer) {
+    let Some(place) = bar.open else { return };
+    let (Some(preset), Some(settled), Some(changes)) = (presets.all().get(place), cache.settled.settled.get(place), cache.preset_changes.get(place)) else {
+        return bar.close();
+    };
+    if bar.asked == Some(Asked::Replace) && loadout.is_empty() {
+        bar.asked = None;
+    }
+    let name = preset.name.as_str();
+    let nothing = settled.picks.is_empty();
+    let worn = !loadout.is_empty() && changes.none();
+    let escaped = !ui.ctx().memory(|memory| memory.top_modal_layer().is_some())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let line = |ui: &mut Ui, text: String| ui.add(egui::Label::new(dim(text)).truncate());
+    let warning = |ui: &mut Ui, text: String| ui.label(RichText::new(text).color(theme::warn()));
+    let mut close = false;
+    let high = (ui.available_height() * 0.75).max(120.0);
+    egui::ScrollArea::vertical().id_salt("preset card").max_height(high).auto_shrink([false, true]).show(ui, |ui| {
+        let frame = egui::Frame::new().fill(theme::card()).stroke(Stroke::new(1.0, theme::line())).corner_radius(CornerRadius::same(10));
+        frame.inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let narrow_header = worn && ui.available_width() < 460.0;
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = ui.button(tr!(Close)).clicked();
+                    if worn && !narrow_header {
+                        ui.label(RichText::new(tr!(PresetWorn)).color(theme::accent_text()));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(name).size(17.0).strong()).truncate()));
+                });
+            });
+            if narrow_header {
+                ui.label(RichText::new(tr!(PresetWorn)).color(theme::accent_text()));
+            }
+            if nothing {
+                warning(ui, tr!(PresetNothingInGame, name));
+            } else {
+                line(ui, tr!(PresetHas, count = settled.picks.len(), whose = settled.whose));
+                if settled.gone > 0 {
+                    warning(ui, tr!(PresetGone, count = settled.gone));
+                }
+                match &settled.who {
+                    Some(who) if settled.reaches_nobody() => warning(ui, tr!(PresetScope, who)),
+                    Some(who) => line(ui, tr!(PresetScope, who)),
+                    None => ui.label(dim(tr!(PresetScopeKept))),
+                };
+                let (added, changed, removed) = changes.picks;
+                if added + changed + removed > 0 {
+                    ui.label(RichText::new(tr!(PresetChanges, added, changed, removed)).color(theme::accent_text()));
+                }
+                if changes.scope {
+                    ui.label(RichText::new(tr!(PresetScopeChanges)).color(theme::accent_text()));
+                }
+                if loadout.is_put_away() {
+                    warning(ui, tr!(PresetAwayGoes).to_string());
+                }
+            }
+            ui.add_space(3.0);
+            let mut cancelled = false;
+            match &mut bar.asked {
+                None => {
+                    ui.horizontal_wrapped(|ui| {
+                        let pick = egui::Button::new(RichText::new(tr!(UsePreset)).color(Color32::WHITE).strong()).fill(theme::calm());
+                        if ui.add_enabled(!worn && !nothing, pick).on_hover_text(tr!(UsePresetHint)).clicked() {
+                            answer.use_preset = Some(place);
+                        }
+                        let same = worn && settled.gone == 0 && settled.scope_gone == 0 && preset.effects_for.is_some();
+                        let replace = ui.add_enabled(!loadout.is_empty() && !same, egui::Button::new(tr!(ReplacePreset))).on_hover_text(tr!(ReplacePresetHint));
+                        if replace.on_disabled_hover_text(if same { tr!(PresetWorn) } else { tr!(PickFirst) }).clicked() {
+                            bar.asked = Some(Asked::Replace);
+                        }
+                        if ui.button(tr!(RenamePreset)).clicked() {
+                            bar.asked = Some(Asked::Name { typed: name.to_string(), opened: true });
+                        }
+                        if ui.button(tr!(Share)).on_hover_text(tr!(ShareHint)).clicked() {
+                            answer.share_preset = Some(place);
+                        }
+                        if ui.button(tr!(ForgetPreset)).on_hover_text(tr!(ForgetPresetHint)).clicked() {
+                            bar.asked = Some(Asked::Forget);
+                        }
+                    });
+                }
+                Some(Asked::Name { typed, opened }) => {
+                    ui.horizontal_wrapped(|ui| {
+                        let wide = ui.available_width().clamp(120.0, 240.0);
+                        let edit = ui.add(egui::TextEdit::singleline(typed).char_limit(LONGEST_NAME).desired_width(wide));
+                        if std::mem::take(opened) {
+                            edit.request_focus();
+                        }
+                        let entered = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        let taken = presets.is_taken(place, typed);
+                        let can = !taken && !typed.trim().is_empty();
+                        if (ui.add_enabled(can, egui::Button::new(tr!(RenameYes))).clicked() || entered) && can {
+                            answer.rename_preset = Some((place, typed.clone()));
+                        }
+                        cancelled = ui.button(tr!(KeepAsItIs)).clicked();
+                        if taken {
+                            warning(ui, tr!(NameTaken).to_string());
+                        }
+                    });
+                }
+                Some(asked @ (Asked::Replace | Asked::Forget)) => {
+                    let replace = *asked == Asked::Replace;
+                    ui.label(if replace { tr!(ReplaceAsk, count = loadout.len(), name) } else { tr!(ForgetAsk, name) });
+                    ui.horizontal_wrapped(|ui| {
+                        let yes = if replace { tr!(ReplaceYes) } else { tr!(ForgetPreset) };
+                        if ui.add_enabled(!replace || !loadout.is_empty(), egui::Button::new(yes)).clicked() {
+                            *(if replace { &mut answer.replace_preset } else { &mut answer.forget_preset }) = Some(place);
+                        }
+                        cancelled = ui.button(tr!(KeepAsItIs)).clicked();
+                    });
+                }
+            }
+            if cancelled {
+                bar.asked = None;
+            }
+        });
+    });
+    ui.add_space(6.0);
+    if escaped {
+        if bar.asked.is_some() {
+            bar.asked = None;
+        } else {
+            close = true;
+        }
+    }
+    if close {
+        bar.close();
+    }
+}
+
 struct ChipAnswer {
-    used: bool,
+    clicked: bool,
     forgotten: bool,
     shared: bool,
 }
 
-fn preset_chip(ui: &mut Ui, name: &str, picks: usize, worn: bool) -> ChipAnswer {
+fn preset_chip(ui: &mut Ui, name: &str, picks: usize, worn: bool, open: bool, max_wide: f32) -> ChipAnswer {
     const CROSS: f32 = 24.0;
-    let text = ui.painter().layout_no_wrap(format!("{name}  ·  {picks}"), FontId::proportional(13.5), theme::text());
-    let (rect, response) = ui.allocate_exact_size(vec2(text.size().x + 22.0 + CROSS, 28.0), Sense::click());
+    let font = FontId::proportional(13.5);
+    let max_text = (max_wide - 22.0 - CROSS).max(48.0);
+    let suffix = format!("  ·  {picks}");
+    let full = ui.painter().layout_no_wrap(format!("{name}{suffix}"), font.clone(), theme::text());
+    let (elided, name_galley, suffix_galley, text_w) = if full.size().x <= max_text {
+        let w = full.size().x;
+        (false, full, None, w)
+    } else {
+        let tail = ui.painter().layout_no_wrap(suffix, font.clone(), theme::text());
+        let name_max = (max_text - tail.size().x).max(24.0);
+        let head = super::widgets::ellipsized_galley(ui.painter(), name, font, theme::text(), name_max, 1);
+        let w = head.size().x + tail.size().x;
+        (head.elided, head, Some(tail), w)
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2((text_w + 22.0 + CROSS).min(max_wide), 28.0), Sense::click());
     let cross = egui::Rect::from_center_size(pos2(rect.right() - CROSS / 2.0 - 3.0, rect.center().y), vec2(20.0, 20.0));
     let cross_id = response.id.with("forget");
     let on_cross_hover = ui.rect_contains_pointer(cross);
     if ui.is_rect_visible(rect) {
         let (fill, line, ink) = if worn {
             (theme::card_picked(), theme::accent(), theme::text())
-        } else if response.hovered() || on_cross_hover {
-            (theme::card_hover(), theme::line(), theme::text())
+        } else if open || response.hovered() || on_cross_hover {
+            (theme::card_hover(), if open { theme::text_dim() } else { theme::line() }, theme::text())
         } else {
             (theme::card(), theme::line(), theme::text_dim())
         };
@@ -342,14 +582,20 @@ fn preset_chip(ui: &mut Ui, name: &str, picks: usize, worn: bool) -> ChipAnswer 
         let round = CornerRadius::same(14);
         painter.rect_filled(rect, round, fill);
         painter.rect_stroke(rect, round, Stroke::new(1.0, line), StrokeKind::Inside);
-        painter.galley_with_override_text_color(pos2(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, ink);
+        let left = rect.left() + 12.0;
+        let name_w = name_galley.size().x;
+        painter.galley_with_override_text_color(pos2(left, rect.center().y - name_galley.size().y / 2.0), name_galley, ink);
+        if let Some(tail) = suffix_galley {
+            painter.galley_with_override_text_color(pos2(left + name_w, rect.center().y - tail.size().y / 2.0), tail, ink);
+        }
     }
     let on_cross = clear_cross(ui, cross, cross_id, 3.5, 1.4, Color32::from_gray(120), tr!(ForgetPresetHint));
     let mut forgotten = on_cross.clicked();
-    let used = response.clicked() && !forgotten;
+    let clicked = response.clicked() && !forgotten;
     let hint = if worn { tr!(PresetWorn) } else { tr!(PresetPick) };
+    let hint = if elided { Cow::Owned(format!("{name}\n{hint}")) } else { Cow::Borrowed(hint) };
     let mut shared = false;
-    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).context_menu(|ui| {
+    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint.as_ref()).context_menu(|ui| {
         if ui.button(tr!(SharePreset)).on_hover_text(tr!(ShareHint)).clicked() {
             shared = true;
             ui.close();
@@ -359,7 +605,7 @@ fn preset_chip(ui: &mut Ui, name: &str, picks: usize, worn: bool) -> ChipAnswer 
             ui.close();
         }
     });
-    ChipAnswer { used, forgotten, shared }
+    ChipAnswer { clicked, forgotten, shared }
 }
 
 struct PickDisplay<'a> {
@@ -421,14 +667,11 @@ fn pick_display<'a>(catalog: &'a Catalog, owner: Option<&'a Hero>, pick: &'a Pic
     }
 }
 
-fn count(picks: usize) -> String {
-    tr!(PickCount, count = picks)
-}
-
 #[cfg(test)]
 mod tests {
     use dme_core::catalog::{Entry, Hero, Slot};
 
+    use super::super::tests::page_frame;
     use super::*;
 
     #[test]
@@ -441,14 +684,8 @@ mod tests {
     }
 
     #[test]
-    fn the_picks_of_an_owner_are_counted_in_words() {
-        assert_eq!(count(1), "1 pick");
-        assert_eq!(count(4), "4 picks");
-    }
-
-    #[test]
     fn picks_cache_groups_world_then_heroes_and_reuses_settled_presets() {
-        let entry = |id: &str| Entry { id: id.to_string(), name: id.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, gaps: Vec::new() };
+        let entry = |id: &str| Entry { id: id.to_string(), name: id.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, persona: None, gaps: Vec::new() };
         let slot = |id: &str, items: &[&str]| Slot { id: id.to_string(), name: id.to_string(), default: entry("0"), items: items.iter().map(|i| entry(i)).collect(), effects: Default::default(), shared_with: Vec::new() };
         let hero = |id: &str, name: &str| Hero { id: id.to_string(), name: name.to_string(), aliases: Vec::new(), attribute: None, picture: None, sets: Vec::new(), slots: vec![slot("weapon", &["1", "2"])] };
         let mut catalog = Catalog {
@@ -458,21 +695,71 @@ mod tests {
         };
         catalog.rebuild_indexes();
 
-        let presets = [Preset { name: "Ranked".to_string(), picks: vec![Pick::hero("npc_dota_hero_axe", "weapon", "1"), Pick::world("courier", "9")] }];
+        let mut presets = [Preset { name: "Ranked".to_string(), picks: vec![Pick::hero("npc_dota_hero_axe", "weapon", "1"), Pick::world("courier", "9")], effects_for: None }];
         let mut loadout = Loadout::from_picks([Pick::hero("npc_dota_hero_lina", "weapon", "2"), Pick::world("courier", "9"), Pick::hero("npc_dota_hero_axe", "weapon", "1")]);
 
         let first = refresh_cache(None, &catalog, &presets, &loadout, &[]);
         let second = refresh_cache(Some(Arc::clone(&first)), &catalog, &presets, &loadout, &[]);
         assert!(Arc::ptr_eq(&first, &second), "unchanged state reuses the entire cache");
         assert_eq!(first.groups.iter().map(|(owner, _)| *owner).collect::<Vec<_>>(), [None, Some(0), Some(1)], "world first, then hero grid order");
-        assert_eq!(first.preset_worn, [false]);
+        assert_eq!(first.preset_changes, [PresetChanges { picks: (0, 0, 1), scope: false }]);
 
         loadout.clear(Some("npc_dota_hero_lina"), "weapon");
         let third = refresh_cache(Some(Arc::clone(&first)), &catalog, &presets, &loadout, &[]);
         assert!(!Arc::ptr_eq(&first, &third));
         assert!(Arc::ptr_eq(&first.settled, &third.settled), "loadout edit reuses settled presets");
-        assert_eq!(third.preset_worn, [true]);
+        assert!(third.preset_changes[0].none());
         assert_eq!(third.groups.iter().map(|(owner, _)| *owner).collect::<Vec<_>>(), [None, Some(0)]);
+
+        loadout.set_effects_for(EffectsFor::Every);
+        let fourth = refresh_cache(Some(Arc::clone(&third)), &catalog, &presets, &loadout, &[]);
+        assert!(fourth.preset_changes[0].none() && Arc::ptr_eq(&third.settled, &fourth.settled), "this one does not");
+        presets[0].effects_for = Some(EffectsFor::Picked);
+        let fifth = refresh_cache(Some(Arc::clone(&fourth)), &catalog, &presets, &loadout, &[]);
+        assert_eq!(fifth.preset_changes, [PresetChanges { picks: (0, 0, 0), scope: true }]);
+        loadout.set_effects_for(EffectsFor::Picked);
+        assert!(refresh_cache(Some(fifth), &catalog, &presets, &loadout, &[]).preset_changes[0].none());
+    }
+
+    #[test]
+    fn a_preset_says_whose_picks_it_has_who_gets_the_effects_and_what_is_gone() {
+        let entry = |id: &str| Entry { id: id.to_string(), name: id.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, persona: None, gaps: Vec::new() };
+        let slot = |id: &str| Slot { id: id.to_string(), name: id.to_string(), default: entry("0"), items: vec![entry("1")], effects: Default::default(), shared_with: Vec::new() };
+        let hero = |id: &str, name: &str, slots| Hero { id: format!("npc_dota_hero_{id}"), name: name.to_string(), aliases: Vec::new(), attribute: None, picture: None, sets: Vec::new(), slots };
+        let mut catalog = Catalog {
+            heroes: vec![hero("zuus", "Zeus", vec![slot("head")]), hero("axe", "Axe", vec![slot("head"), slot("weapon")])],
+            plain_heroes: vec![hero("kez", "Kez", Vec::new())],
+            world: vec![slot("emblem")],
+            ..Catalog::default()
+        };
+        catalog.rebuild_indexes();
+        let picks = vec![
+            Pick::hero("npc_dota_hero_zuus", "head", "1"),
+            Pick::hero("npc_dota_hero_axe", "head", "1"),
+            Pick::hero("npc_dota_hero_axe", "weapon", "1"),
+            Pick::hero("npc_dota_hero_axe", "belt", "1"),
+            Pick::world("emblem", "1"),
+        ];
+        let these = |heroes: &[&str]| Some(EffectsFor::These(heroes.iter().map(|hero| format!("npc_dota_hero_{hero}")).collect()));
+        let of = |picks: &[Pick], effects_for| SettledPreset::of(&catalog, &Preset { name: "x".to_string(), picks: picks.to_vec(), effects_for });
+        let whole = of(&picks, None);
+        assert_eq!((whole.whose.as_str(), whole.picks.len(), whole.gone), ("the world (1), Axe (2), Zeus (1)", 4, 1));
+        assert_eq!((whole.who.as_deref(), whole.reaches_nobody()), (None, false));
+        for (scope, who, nobody) in [
+            (Some(EffectsFor::Every), "every hero", false),
+            (Some(EffectsFor::Picked), "the heroes it has picks for", false),
+            (these(&["kez", "axe"]), "Kez, Axe", false),
+            (these(&["axe", "gone"]), "Axe (1 more is not in your game)", false),
+            (these(&["gone", "lost"]), "no hero (2 more are not in your game)", true),
+            (these(&[]), "no hero", true),
+        ] {
+            let settled = of(&picks, scope);
+            assert_eq!((settled.who.as_deref(), settled.reaches_nobody()), (Some(who), nobody));
+        }
+        assert!(of(&picks[4..], Some(EffectsFor::Picked)).reaches_nobody(), "no hero has a pick in it");
+        assert_eq!(of(&picks[4..], Some(EffectsFor::Picked)).who.as_deref(), Some("the heroes it has picks for"), "selected scope stays distinct from an empty hero list");
+        assert_eq!(of(&picks, these(&["axe", "gone"])).scope_gone, 1);
+        assert!(!of(&picks[..1], these(&[])).reaches_nobody(), "it has no effects to give");
     }
 
     #[test]
@@ -520,6 +807,38 @@ mod tests {
     }
 
     #[test]
+    fn the_tip_of_the_save_button_says_whether_the_name_as_it_is_kept_is_there_already() {
+        let presets = [Preset { name: "Ranked look".to_string(), picks: vec![Pick::world("courier", "1")], effects_for: None }];
+        let mut loadout = Loadout::default();
+        loadout.set(presets[0].picks[0].clone());
+        for (typed, there) in [("Ranked look", true), ("  ranked   LOOK ", true), ("Rankedlook", false), ("Ranked look 2", false)] {
+            let ctx = egui::Context::default();
+            let drawn = |time: f64, events: Vec<egui::Event>, texts: &[&str]| {
+                let screen_rect = Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 600.0)));
+                let input = egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() };
+                let mut bar = PresetBar { name: typed.to_string(), ..PresetBar::default() };
+                let mut output = ctx.run_ui(input, |ui| preset_bar(ui, &presets, &[], &mut bar, &loadout, &mut Answer::default()));
+                output.textures_delta.clear();
+                let at = |text: &&str| {
+                    output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(said) if said.galley.text() == *text => Some(said.visual_bounding_rect().center()),
+                        _ => None,
+                    })
+                };
+                texts.iter().map(at).collect::<Vec<_>>()
+            };
+            let button = drawn(0.0, Vec::new(), &[tr!(SaveAsPreset)])[0].expect("the button is there");
+            drawn(1.0, vec![egui::Event::PointerMoved(button)], &[]);
+            let mut said = [false, false];
+            for time in 2..6 {
+                let tips = drawn(f64::from(time), Vec::new(), &[tr!(KeepReplace), tr!(KeepNew)]);
+                said = [said[0] || tips[0].is_some(), said[1] || tips[1].is_some()];
+            }
+            assert_eq!(said, [there, !there], "{typed:?}");
+        }
+    }
+
+    #[test]
     fn preset_input_width_fits_all_localized_hints_without_clipping() {
         assert_eq!(preset_input_width(220.0, 300.0), 160.0);
         assert_eq!(preset_input_width(100.0, 1172.0), 210.0);
@@ -539,24 +858,96 @@ mod tests {
 
         for bar_wide in [652.0_f32, 1172.0] {
             let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(bar_wide, 560.0));
-            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let mut out_frame = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    for &(code, hint) in &hints {
-                        let hint_w = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(theme::BODY), theme::text_dim()).size().x;
-                        let desired = preset_input_width(hint_w, bar_wide);
-                        let mut text = String::new();
-                        let out = egui::TextEdit::singleline(&mut text).hint_text(hint).char_limit(LONGEST_NAME).desired_width(desired).show(ui);
-                        assert!(
-                            out.text_clip_rect.width() >= hint_w - 0.5,
-                            "hint {hint:?} ({code}) clipped at bar_wide={bar_wide}: hint_w={hint_w} clip={} desired={desired} box_w={}",
-                            out.text_clip_rect.width(),
-                            out.response.rect.width(),
-                        );
-                    }
-                });
+            page_frame(&ctx, screen, Vec::new(), |ui| {
+                for &(code, hint) in &hints {
+                    let hint_w = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(theme::BODY), theme::text_dim()).size().x;
+                    let desired = preset_input_width(hint_w, bar_wide);
+                    let mut text = String::new();
+                    let out = egui::TextEdit::singleline(&mut text).hint_text(hint).char_limit(LONGEST_NAME).desired_width(desired).show(ui);
+                    assert!(
+                        out.text_clip_rect.width() >= hint_w - 0.5,
+                        "hint {hint:?} ({code}) clipped at bar_wide={bar_wide}: hint_w={hint_w} clip={} desired={desired} box_w={}",
+                        out.text_clip_rect.width(),
+                        out.response.rect.width(),
+                    );
+                }
             });
-            out_frame.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn long_preset_names_stay_within_narrow_bar_and_card_flows_protect_against_accidents() {
+        let entry = |id: &str| Entry { id: id.to_string(), name: id.to_string(), picture: None, styles: Vec::new(), rarity: None, worn_in: None, persona: None, gaps: Vec::new() };
+        let slot = |id: &str| Slot { id: id.to_string(), name: id.to_string(), default: entry("0"), items: vec![entry("1")], effects: Default::default(), shared_with: Vec::new() };
+        let hero = |id: &str, name: &str| Hero { id: format!("npc_dota_hero_{id}"), name: name.to_string(), aliases: Vec::new(), attribute: None, picture: None, sets: Vec::new(), slots: vec![slot("head")] };
+        let mut catalog = Catalog { heroes: vec![hero("axe", "Axe")], world: vec![slot("emblem")], ..Catalog::default() };
+        catalog.rebuild_indexes();
+
+        let long_latin = "W".repeat(LONGEST_NAME);
+        let long_cyrillic = "Щ".repeat(LONGEST_NAME);
+        let mut presets = Presets::default();
+        presets.keep(&long_latin, &[Pick::hero("npc_dota_hero_axe", "head", "1")], Some(&EffectsFor::These(vec!["npc_dota_hero_axe".to_string(), "npc_dota_hero_gone".to_string()])));
+        presets.keep(&long_cyrillic, &[Pick::world("emblem", "1")], Some(&EffectsFor::Picked));
+
+        let mut loadout = Loadout::from_picks([Pick::hero("npc_dota_hero_axe", "head", "1")]);
+        loadout.set_effects_for(EffectsFor::These(vec!["npc_dota_hero_axe".to_string()]));
+        let cache = refresh_cache(None, &catalog, presets.all(), &loadout, &[]);
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        theme::apply(&ctx, theme::Theme::Night);
+        let narrow = vec2(420.0, 560.0);
+        let mut bar = PresetBar { name: long_latin.clone(), open: Some(0), asked: None };
+        let mut answer = Answer::default();
+        let mut time = 0.0;
+        let mut run = |events: Vec<egui::Event>, bar: &mut PresetBar, answer: &mut Answer| {
+            time += 0.5;
+            let screen_rect = Some(egui::Rect::from_min_size(pos2(0.0, 0.0), narrow));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |ui| {
+                preset_bar(ui, presets.all(), &cache.preset_changes, bar, &loadout, answer);
+                preset_card(ui, &presets, &cache, bar, &loadout, answer);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let find_text = |out: &egui::FullOutput, wanted: &str| {
+            out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(said) if said.galley.text() == wanted => Some(said.visual_bounding_rect().center()),
+                _ => None,
+            })
+        };
+        let output = run(Vec::new(), &mut bar, &mut answer);
+        assert!(answer.use_preset.is_none() && answer.replace_preset.is_none() && answer.forget_preset.is_none());
+        for clipped in &output.shapes {
+            let bounds = clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect);
+            if bounds.is_positive() {
+                assert!(bounds.right() <= narrow.x + 2.0, "overflowed narrow layout: {bounds:?}");
+            }
+        }
+        assert!(find_text(&output, "  ·  1").is_some(), "ellipsized chip keeps its pick count");
+        let click = |pos: egui::Pos2| {
+            let btn = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            [vec![egui::Event::PointerMoved(pos)], vec![btn(true)], vec![btn(false)]]
+        };
+        let replace_pos = find_text(&output, tr!(ReplacePreset)).expect("replace button shown");
+        for ev in click(replace_pos) {
+            run(ev, &mut bar, &mut answer);
+        }
+        assert_eq!(bar.asked, Some(Asked::Replace), "Replace asks before overwriting");
+        assert!(answer.replace_preset.is_none());
+
+        let esc = vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        run(esc.clone(), &mut bar, &mut answer);
+        assert_eq!((bar.open, bar.asked.clone()), (Some(0), None));
+        run(esc, &mut bar, &mut answer);
+        assert_eq!((bar.open, bar.asked.clone()), (None, None));
+
+        let save_out = run(Vec::new(), &mut bar, &mut answer);
+        let save_pos = find_text(&save_out, tr!(SaveAsPreset)).expect("save button shown");
+        for ev in click(save_pos) {
+            run(ev, &mut bar, &mut answer);
+        }
+        assert!(!answer.save);
+        assert_eq!((bar.open, bar.asked.clone()), (Some(0), Some(Asked::Replace)));
     }
 }

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::time::Duration;
 
 use dme_core::update;
@@ -8,10 +7,6 @@ const TRIAL_STEP: Duration = if cfg!(test) { Duration::from_millis(1) } else { D
 
 pub(crate) fn try_spawn(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     std::thread::Builder::new().name(name.to_string()).spawn(work).map(|_| ())
-}
-
-pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
-    try_spawn(name, work).is_ok()
 }
 
 pub(crate) fn fetch(address: &str, limit: usize, testing: bool) -> Result<Vec<u8>, String> {
@@ -29,7 +24,7 @@ pub(crate) fn fetch_counting(address: &str, limit: usize, testing: bool, mut com
             }
         });
     }
-    let file = std::fs::read(PathBuf::from(address)).map_err(|error| format!("{address} could not be read: {error}"))?;
+    let file = std::fs::read(address).map_err(|error| format!("{address} could not be read: {error}"))?;
     if file.len() > limit {
         return Err(too_large(limit));
     }

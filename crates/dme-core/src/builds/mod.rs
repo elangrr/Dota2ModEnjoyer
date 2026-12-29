@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use crate::draft::{Rank, Role};
+use crate::draft::{Rank, Role, read_file};
 use crate::error::{Error, Result};
 use crate::hash::with_ascii_lower;
 
@@ -173,9 +173,6 @@ impl Build {
     }
 
     fn goes_on(&self, part: &Bought, texts: &GameTexts) -> bool {
-        if !texts.has_recipes() {
-            return false;
-        }
         let min_matches = GOES_ON_SHARE * part.matches as f64;
         with_ascii_lower(&part.item, |part_lower| {
             self.items.iter().any(|whole| whole.matches as f64 >= min_matches && texts.is_part_of_lower(part_lower, &whole.item))
@@ -193,11 +190,6 @@ impl Build {
 
 pub fn win_rate(matches: u64, wins: u64) -> Option<f32> {
     (matches > 0).then(|| (wins as f64 / matches as f64 * 100.0) as f32)
-}
-
-#[derive(Deserialize)]
-struct Header {
-    format: u32,
 }
 
 #[derive(Deserialize)]
@@ -306,18 +298,7 @@ pub struct Builds {
 impl Builds {
     pub fn parse(bytes: &[u8]) -> Result<Builds> {
         let wrong = |detail: &str| Error::format(WHAT, detail);
-        let file: File = match serde_json::from_slice(bytes) {
-            Ok(file) => file,
-            Err(error) => {
-                if serde_json::from_slice::<Header>(bytes).is_ok_and(|header| header.format != FORMAT) {
-                    return Err(wrong("they are of a shape this version of the app does not read"));
-                }
-                return Err(wrong(&error.to_string()));
-            }
-        };
-        if file.format != FORMAT {
-            return Err(wrong("they are of a shape this version of the app does not read"));
-        }
+        let file: File = read_file(bytes, WHAT, FORMAT, |file: &File| file.format)?;
         let named = |names: &[String], entry: &[u64], numbers: usize| -> Result<String> {
             let name = (entry.len() == numbers + 1).then(|| names.get(entry[0] as usize)).flatten();
             name.cloned().ok_or_else(|| wrong("a build names something its lists do not have"))
@@ -432,11 +413,6 @@ impl Builds {
         Some((chosen, Some(chosen.role)))
     }
 
-    pub fn times_against(&self, enemy: &str, item: &str) -> Option<f32> {
-        let items = with_ascii_lower(enemy, |key| self.against.get(key))?;
-        items.get(item).copied().filter(|times| *times > 1.0)
-    }
-
     pub fn bought_against(&self, item: &str) -> Vec<(&str, f32)> {
         let mut against: Vec<(&str, f32)> = self.against.iter().filter_map(|(enemy, items)| Some((enemy.as_str(), *items.get(item)?))).filter(|(_, times)| *times > 1.0).collect();
         against.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
@@ -451,17 +427,13 @@ impl Builds {
     pub(crate) fn pro_core_with(&self, hero: &str, role: Role, core: &[&Bought], texts: &GameTexts) -> Vec<&ProItem> {
         let Some(pro) = self.pro_build(hero, role) else { return Vec::new() };
         let most: Vec<&ProItem> = pro.items.iter().filter(|pro| pro.share >= PRO_CORE_SHARE && texts.can_be_bought(&pro.item)).collect();
-        let has_recipes = texts.has_recipes();
         most.iter()
             .copied()
             .filter(|pro| {
                 with_ascii_lower(&pro.item, |pro_lower| {
-                    let in_core = core.iter().any(|item| item.item.eq_ignore_ascii_case(pro_lower) || (has_recipes && texts.is_part_of_lower(pro_lower, &item.item)));
+                    let in_core = core.iter().any(|item| item.item.eq_ignore_ascii_case(pro_lower) || texts.is_part_of_lower(pro_lower, &item.item));
                     if in_core {
                         return false;
-                    }
-                    if !has_recipes {
-                        return true;
                     }
                     let min_share = GOES_ON_SHARE as f32 * pro.share;
                     !most.iter().any(|whole| whole.share >= min_share && texts.is_part_of_lower(pro_lower, &whole.item))
@@ -471,29 +443,19 @@ impl Builds {
     }
 
     pub fn pro_core(&self, hero: &str, build: &Build, texts: &GameTexts) -> Vec<&ProItem> {
-        if self.pro_build(hero, build.role).is_none() {
-            return Vec::new();
-        }
         let core = build.core(texts);
         self.pro_core_with(hero, build.role, &core, texts)
     }
 
     pub(crate) fn others_with<'b>(&self, build: &'b Build, non_core: &[&'b Bought], pro_core: &[&ProItem], enemies: &[&str]) -> Vec<Other<'b>> {
         let by_pros = |item: &Bought| pro_core.iter().any(|pro| pro.item.eq_ignore_ascii_case(&item.item));
-        let enemy_tables: Vec<(&str, &HashMap<String, f32>)> = if enemies.is_empty() {
-            Vec::new()
-        } else {
-            enemies.iter().filter_map(|&enemy| Some((enemy, with_ascii_lower(enemy, |key| self.against.get(key))?))).collect()
-        };
+        let enemy_tables: Vec<(&str, &HashMap<String, f32>)> = enemies.iter().filter_map(|&enemy| Some((enemy, with_ascii_lower(enemy, |key| self.against.get(key))?))).collect();
         let mut others: Vec<Other<'b>> = non_core
             .iter()
             .copied()
             .filter(|item| !by_pros(item))
             .map(|item| {
                 let usual = build.share(item.matches);
-                if enemy_tables.is_empty() {
-                    return Other { item, share: usual, against: Vec::new() };
-                }
                 let mut against: Vec<(String, f32)> = enemy_tables
                     .iter()
                     .filter_map(|&(enemy, table)| {
@@ -503,14 +465,12 @@ impl Builds {
                     .collect();
                 against.sort_by(|a, b| b.1.total_cmp(&a.1));
                 let more: f32 = against.iter().map(|(_, times)| times).product();
-                let share = if against.is_empty() || usual <= 0.0 || !usual.is_finite() || usual >= MOST_SHARE {
+                let share = if against.is_empty() || usual <= 0.0 || usual >= MOST_SHARE {
                     usual
                 } else {
                     let odds = usual / (100.0 - usual) * more;
                     if odds == f32::INFINITY {
                         MOST_SHARE
-                    } else if !odds.is_finite() || odds <= 0.0 {
-                        usual
                     } else {
                         (100.0 * (odds / (1.0 + odds))).min(MOST_SHARE)
                     }

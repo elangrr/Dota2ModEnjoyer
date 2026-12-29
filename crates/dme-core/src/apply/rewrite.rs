@@ -4,6 +4,7 @@ use std::ops::Range;
 use crate::effects;
 use crate::error::{Error, Result};
 use crate::items::{self, AttachedEffect, Item};
+pub(crate) use crate::items::{as_str as as_text, number_of as parse_number};
 use crate::kv::{Block, Pair, Value};
 use crate::resource;
 
@@ -46,35 +47,17 @@ pub(super) fn is_stripped_visual(block: Block<'_>) -> bool {
         && block.str("asset").is_some_and(|asset| ends_with_ascii_ci(asset.trim_ascii(), b".vmdl"))
 }
 
+type Comparison = fn(&u32, &u32) -> bool;
+const COMPARISONS: &[(&str, Comparison)] = &[("==", u32::eq), ("!=", u32::ne), (">=", u32::ge), ("<=", u32::le), (">", u32::gt), ("<", u32::lt)];
+
 fn eval_arcana_rule(rule: &[u8], active_level: u32) -> Option<bool> {
     let text = std::str::from_utf8(rule).ok()?.trim();
     let rest = text
         .get(.."arcana_level".len())
         .filter(|head| head.eq_ignore_ascii_case("arcana_level"))
         .map(|_| text["arcana_level".len()..].trim_start())?;
-    let (op, rhs) = if let Some(r) = rest.strip_prefix("==") {
-        ("==", r)
-    } else if let Some(r) = rest.strip_prefix("!=") {
-        ("!=", r)
-    } else if let Some(r) = rest.strip_prefix(">=") {
-        (">=", r)
-    } else if let Some(r) = rest.strip_prefix("<=") {
-        ("<=", r)
-    } else if let Some(r) = rest.strip_prefix('>') {
-        (">", r)
-    } else {
-        ("<", rest.strip_prefix('<')?)
-    };
-    let rhs: u32 = rhs.trim().parse().ok()?;
-    Some(match op {
-        "==" => active_level == rhs,
-        "!=" => active_level != rhs,
-        ">=" => active_level >= rhs,
-        "<=" => active_level <= rhs,
-        ">" => active_level > rhs,
-        "<" => active_level < rhs,
-        _ => unreachable!(),
-    })
+    let (compare, rhs) = COMPARISONS.iter().find_map(|(sign, compare)| Some((compare, rest.strip_prefix(sign)?)))?;
+    Some(compare(&active_level, &rhs.trim().parse().ok()?))
 }
 
 fn resolved_arcana_auto_style(item: &Item<'_>, active_level: u32) -> Option<u32> {
@@ -392,11 +375,7 @@ fn effects_of_states(src: &[u8], layout: &Layout<'_>, item: &Item<'_>, number: u
             continue;
         }
         taken.push(mine);
-        let text = match pair.value.as_block().filter(|block| block.get("style").is_some()) {
-            Some(block) => without_key(src, pair, block, "style"),
-            None => src[pair.start..pair.end].to_vec(),
-        };
-        incoming.push(Visual::new(pair, text));
+        incoming.push(Visual::new(pair, written_without(src, pair, "style")));
     }
     let states = (go_through && theirs.is_none()).then(|| states_pair(layout, item));
     (incoming, states)
@@ -419,25 +398,12 @@ fn rule_text(rule: Option<&[u8]>) -> Vec<u8> {
 fn states_pair(layout: &Layout<'_>, item: &Item<'_>) -> Visual {
     let line = [layout.newline, &layout.pair_indent, b"\t".as_slice()].concat();
     let inner = [line.as_slice(), b"\t"].concat();
-    let mut text = b"\"styles\"".to_vec();
-    text.extend_from_slice(&line);
-    text.push(b'{');
-    for style in item.styles() {
-        text.extend_from_slice(&inner);
-        text.extend_from_slice(format!("\"{}\"", style.index).as_bytes());
-        text.extend_from_slice(&inner);
-        text.push(b'{');
-        if let Some(rule) = style.block.str(items::AUTO_STYLE_RULE) {
-            text.extend_from_slice(&inner);
-            text.push(b'\t');
-            text.extend_from_slice(&string_pair(items::AUTO_STYLE_RULE, rule));
-        }
-        text.extend_from_slice(&inner);
-        text.push(b'}');
-    }
-    text.extend_from_slice(&line);
-    text.push(b'}');
-    Visual::made(text)
+    let state = |style: &items::Style<'_>| {
+        let rule = style.block.str(items::AUTO_STYLE_RULE).map(|rule| string_pair(items::AUTO_STYLE_RULE, rule));
+        block_pair(&style.index.to_string(), &inner, rule.as_slice())
+    };
+    let states: Vec<Vec<u8>> = item.styles().iter().map(state).collect();
+    Visual::made(block_pair("styles", &line, &states))
 }
 
 pub(super) fn gem_blocks(layout: &Layout<'_>, visuals: &Visuals, effect: &AttachedEffect<'_>) -> Vec<Visual> {
@@ -457,24 +423,13 @@ pub(crate) fn trail_blocks(
 ) -> Vec<Visual> {
     let alias_norm = resource::normal(alias_system);
     let orig_norm = resource::normal(orig_system);
+    let creates = |visual: &Visual, wanted: &str| {
+        visual.creates && visual.system.as_deref().and_then(as_text).is_some_and(|known| resource::normal_cow(known) == wanted)
+    };
     if orig_norm != alias_norm {
-        existing.shown.retain(|visual| {
-            !(visual.creates
-                && visual
-                    .system
-                    .as_deref()
-                    .and_then(as_text)
-                    .is_some_and(|known| resource::normal_cow(known).as_ref() == orig_norm))
-        });
+        existing.shown.retain(|visual| !creates(visual, &orig_norm));
     }
-    let already_creates_alias = existing.shown.iter().any(|visual| {
-        visual.creates
-            && visual
-                .system
-                .as_deref()
-                .and_then(as_text)
-                .is_some_and(|known| resource::normal_cow(known).as_ref() == alias_norm)
-    });
+    let already_creates_alias = existing.shown.iter().any(|visual| creates(visual, &alias_norm));
     let mut out = Vec::with_capacity(3);
     if !already_creates_alias {
         out.push(made_block(layout, &[("type", CREATES), ("modifier", alias_system.as_bytes())]));
@@ -509,7 +464,7 @@ pub(super) fn event_visuals(src: &[u8], layout: &Layout<'_>, blocks: &[Pair<'_>]
         let text = if effects::is_synthetic_pair(pair) {
             format_event_block(layout, pair, None)
         } else {
-            for_everybody(src, pair)
+            written_without(src, pair, "criteria")
         };
         out.push(Visual::new(pair, text));
         if let Some(block) = pair.value.as_block()
@@ -524,18 +479,7 @@ pub(super) fn event_visuals(src: &[u8], layout: &Layout<'_>, blocks: &[Pair<'_>]
 
 pub(super) fn event_texts(src: &[u8], blocks: &[Pair<'_>]) -> Vec<Vec<u8>> {
     let default_layout = Layout { newline: b"\n", pair_indent: b"\t\t\t".to_vec(), closing_indent: b"\t\t" };
-    let mut out = Vec::with_capacity(blocks.len());
-    for pair in blocks {
-        let pair_src = effects::pair_source(src, pair);
-        out.push(for_everybody(pair_src, pair));
-        if let Some(block) = pair.value.as_block()
-            && let Some(mirror) = effects::mirrored_asset(block)
-            && !blocks_target_asset(blocks, mirror)
-        {
-            out.push(format_event_block(&default_layout, pair, Some(mirror)));
-        }
-    }
-    out
+    event_visuals(src, &default_layout, blocks).into_iter().map(|visual| visual.text).collect()
 }
 
 fn blocks_target_asset(blocks: &[Pair<'_>], wanted: &str) -> bool {
@@ -570,9 +514,9 @@ fn format_event_block(layout: &Layout<'_>, pair: &Pair<'_>, override_asset: Opti
     made_pair(layout, "asset_modifier", &fields)
 }
 
-fn for_everybody(src: &[u8], pair: &Pair<'_>) -> Vec<u8> {
-    match pair.value.as_block().filter(|block| block.get("criteria").is_some()) {
-        Some(block) => without_key(src, pair, block, "criteria"),
+pub(super) fn written_without(src: &[u8], pair: &Pair<'_>, key: &str) -> Vec<u8> {
+    match pair.value.as_block().filter(|block| block.get(key).is_some()) {
+        Some(block) => without_key(src, pair, block, key),
         None => src[pair.start..pair.end].to_vec(),
     }
 }
@@ -583,17 +527,8 @@ pub(super) fn made_block(layout: &Layout<'_>, fields: &[(&str, &[u8])]) -> Visua
 
 fn made_pair(layout: &Layout<'_>, key: &str, fields: &[(&str, &[u8])]) -> Vec<u8> {
     let line = [layout.newline, &layout.pair_indent, b"\t".as_slice()].concat();
-    let mut text = [b"\"", key.as_bytes(), b"\""].concat();
-    text.extend_from_slice(&line);
-    text.push(b'{');
-    for (key, value) in fields {
-        text.extend_from_slice(&line);
-        text.push(b'\t');
-        text.extend_from_slice(&string_pair(key, value));
-    }
-    text.extend_from_slice(&line);
-    text.push(b'}');
-    text
+    let fields: Vec<Vec<u8>> = fields.iter().map(|(key, value)| string_pair(key, value)).collect();
+    block_pair(key, &line, &fields)
 }
 
 pub(super) fn put_in_sockets<'a>(src: &'a [u8], default: Block<'a>, parts: &mut Vec<Part<'a>>, held: &[Vec<u8>]) -> usize {
@@ -618,6 +553,28 @@ pub(super) fn put_in_sockets<'a>(src: &'a [u8], default: Block<'a>, parts: &mut 
     held.len()
 }
 
+fn arcana_level_in(visuals: Block<'_>, style: Option<u32>, active_level: u32) -> Option<u32> {
+    let applies = |pair: &Pair<'_>, block: Block<'_>| {
+        style.is_none_or(|style| !is(pair.key, "styles") && block.str("style").and_then(parse_number).is_none_or(|s| s == style))
+    };
+    let blocks = visuals.pairs().filter_map(|pair| pair.value.as_block().filter(|&block| !is_stripped_visual(block) && applies(&pair, block)));
+    chosen_arcana_level(blocks, active_level)
+}
+
+fn shown_effect<'a>(src: &'a [u8], pair: &Pair<'_>, effect: Block<'_>, style: Option<u32>, chosen: Option<u32>) -> Option<Cow<'a, [u8]>> {
+    let mark = |key| effect.str(key).and_then(parse_number);
+    let (for_style, for_level) = (style.and(mark("style")), mark("required_arcana_level"));
+    if (for_style.is_some() && for_style != style) || (for_level.is_some() && for_level != chosen) {
+        return None;
+    }
+    Some(match (for_style.is_some(), for_level.is_some()) {
+        (true, true) => Cow::Owned(without_keys(src, pair, effect, &["style", "required_arcana_level"])),
+        (true, false) => Cow::Owned(without_key(src, pair, effect, "style")),
+        (false, true) => Cow::Owned(without_key(src, pair, effect, "required_arcana_level")),
+        (false, false) => Cow::Borrowed(&src[pair.start..pair.end]),
+    })
+}
+
 struct Baked<'a> {
     visuals: Vec<u8>,
     model: Option<&'a [u8]>,
@@ -634,17 +591,7 @@ fn bake_style<'a>(src: &'a [u8], item: &Item<'a>, style: u32, arcana_level: u32)
         .find_map(|pair| Some((pair, pair.value.as_block().filter(|_| is(pair.key, "visuals"))?)))
         .ok_or_else(no_style)?;
 
-    let chosen_arcana = chosen_arcana_level(
-        visuals.pairs().filter_map(|p| {
-            let block = p.value.as_block()?;
-            if is(p.key, "styles") || is_stripped_visual(block) {
-                return None;
-            }
-            block.str("style").and_then(parse_number).is_none_or(|s| s == style).then_some(block)
-        }),
-        arcana_level,
-    );
-
+    let chosen_arcana = arcana_level_in(visuals, Some(style), arcana_level);
     let skin = chosen.str("skin");
     let entity_scale_flying = chosen.str("entity_scale_flying");
     let body_groups = chosen.block("body_groups");
@@ -670,24 +617,7 @@ fn bake_style<'a>(src: &'a [u8], item: &Item<'a>, style: u32, arcana_level: u32)
                 }
             }
             Value::Block(effect) if is_stripped_visual(effect) => {}
-            Value::Block(effect) => {
-                let for_style = effect.str("style").and_then(parse_number);
-                if for_style.is_some_and(|s| s != style) {
-                    continue;
-                }
-                let req_arcana = effect.str("required_arcana_level").and_then(parse_number);
-                if let Some(req) = req_arcana
-                    && chosen_arcana != Some(req)
-                {
-                    continue;
-                }
-                match (for_style.is_some(), req_arcana.is_some()) {
-                    (true, true) => parts.push(Cow::Owned(without_keys(src, &pair, effect, &["style", "required_arcana_level"]))),
-                    (true, false) => parts.push(Cow::Owned(without_key(src, &pair, effect, "style"))),
-                    (false, true) => parts.push(Cow::Owned(without_key(src, &pair, effect, "required_arcana_level"))),
-                    (false, false) => parts.push(as_written),
-                }
-            }
+            Value::Block(effect) => parts.extend(shown_effect(src, &pair, effect, Some(style), chosen_arcana)),
             Value::Str(_) if is(pair.key, SKIP_MODEL_COMBINE) => {
                 if !skip_written {
                     parts.push(Cow::Owned(string_pair(SKIP_MODEL_COMBINE, b"1")));
@@ -750,53 +680,19 @@ fn sanitize_visuals_pair(src: &[u8], pair: &Pair<'_>, visuals: Block<'_>, auto_s
             .is_some_and(|t| t.eq_ignore_ascii_case(b"hero_model_change"))
     });
     let malformed_styles = if !auto_style && !has_hero_model_change { visuals.block("styles") } else { None };
-    let strip_malformed = malformed_styles.is_some();
+    let style = malformed_styles.map(|_| 0);
     let style_zero_skin = malformed_styles.and_then(|styles| styles.block("0")).and_then(|s0| s0.str("skin"));
 
-    let chosen_arcana = chosen_arcana_level(
-        visuals.pairs().filter_map(|inner| {
-            let block = inner.value.as_block()?;
-            if (strip_malformed && is(inner.key, "styles")) || is_stripped_visual(block) {
-                return None;
-            }
-            if strip_malformed && block.str("style").and_then(parse_number).is_some_and(|s| s != 0) {
-                return None;
-            }
-            Some(block)
-        }),
-        arcana_level,
-    );
+    let chosen_arcana = arcana_level_in(visuals, style, arcana_level);
 
     let mut parts: Vec<Cow<'_, [u8]>> = Vec::new();
     let mut skip_written = false;
     let mut skin_written = false;
     for inner in visuals.pairs() {
         match inner.value {
-            Value::Block(_) if strip_malformed && is(inner.key, "styles") => {}
+            Value::Block(_) if style.is_some() && is(inner.key, "styles") => {}
             Value::Block(effect) if is_stripped_visual(effect) => {}
-            Value::Block(effect) => {
-                let style_zero = if strip_malformed {
-                    match effect.str("style").and_then(parse_number) {
-                        None => false,
-                        Some(0) => true,
-                        Some(_) => continue,
-                    }
-                } else {
-                    false
-                };
-                let req_arcana = effect.str("required_arcana_level").and_then(parse_number);
-                if let Some(req) = req_arcana
-                    && chosen_arcana != Some(req)
-                {
-                    continue;
-                }
-                match (style_zero, req_arcana.is_some()) {
-                    (true, true) => parts.push(Cow::Owned(without_keys(src, &inner, effect, &["style", "required_arcana_level"]))),
-                    (true, false) => parts.push(Cow::Owned(without_key(src, &inner, effect, "style"))),
-                    (false, true) => parts.push(Cow::Owned(without_key(src, &inner, effect, "required_arcana_level"))),
-                    (false, false) => parts.push(Cow::Borrowed(&src[inner.start..inner.end])),
-                }
-            }
+            Value::Block(effect) => parts.extend(shown_effect(src, &inner, effect, style, chosen_arcana)),
             Value::Str(_) if is(inner.key, SKIP_MODEL_COMBINE) => {
                 if !skip_written {
                     parts.push(Cow::Owned(string_pair(SKIP_MODEL_COMBINE, b"1")));
@@ -852,12 +748,7 @@ pub(super) fn with_skip_model_combine(src: &[u8], item_block: Block<'_>) -> Opti
         if skip_count == 0 {
             new_parts.insert(0, Cow::Owned(string_pair(SKIP_MODEL_COMBINE, b"1")));
         }
-        let new_vis = rewrite_pair(src, &vis_pair, vis_block, &new_parts);
-        let mut out = Vec::with_capacity((item_block.end() - item_block.start()) + new_vis.len());
-        out.extend_from_slice(&src[item_block.start()..vis_pair.start]);
-        out.extend_from_slice(&new_vis);
-        out.extend_from_slice(&src[vis_pair.end..item_block.end()]);
-        return Some(out);
+        return Some(with_pair(src, item_block, &vis_pair, vis_block, &new_parts));
     }
 
     let mut parts: Vec<Cow<'_, [u8]>> = item_block.pairs().map(|pair| Cow::Borrowed(&src[pair.start..pair.end])).collect();
@@ -885,18 +776,17 @@ pub(super) fn with_particle_create(src: &[u8], item_block: Block<'_>, system: &s
         }
         let mut new_parts: Vec<Cow<'_, [u8]>> = vis_block.pairs().map(|inner| Cow::Borrowed(&src[inner.start..inner.end])).collect();
         new_parts.push(Cow::Owned(entry));
-        let new_vis = rewrite_pair(src, &vis_pair, vis_block, &new_parts);
-        let mut out = Vec::with_capacity((item_block.end() - item_block.start()) + new_vis.len());
-        out.extend_from_slice(&src[item_block.start()..vis_pair.start]);
-        out.extend_from_slice(&new_vis);
-        out.extend_from_slice(&src[vis_pair.end..item_block.end()]);
-        return Some(out);
+        return Some(with_pair(src, item_block, &vis_pair, vis_block, &new_parts));
     }
 
     let mut parts: Vec<Cow<'_, [u8]>> = item_block.pairs().map(|pair| Cow::Borrowed(&src[pair.start..pair.end])).collect();
     let vis_entries = [Cow::Owned(entry)];
     parts.push(Cow::Owned(new_block_pair(src, item_block, "visuals", &vis_entries)));
     Some(write_block(src, item_block, &parts))
+}
+
+fn with_pair(src: &[u8], item_block: Block<'_>, pair: &Pair<'_>, block: Block<'_>, parts: &[Cow<'_, [u8]>]) -> Vec<u8> {
+    [&src[item_block.start()..pair.start], &rewrite_pair(src, pair, block, parts), &src[pair.end..item_block.end()]].concat()
 }
 
 pub(super) fn without_key(src: &[u8], pair: &Pair<'_>, effect: Block<'_>, key: &str) -> Vec<u8> {
@@ -968,14 +858,17 @@ pub(super) fn write_block(src: &[u8], block: Block<'_>, parts: &[Cow<'_, [u8]>])
 
 fn new_block_pair(src: &[u8], within: Block<'_>, key: &str, parts: &[Cow<'_, [u8]>]) -> Vec<u8> {
     let layout = Layout::of(src, within);
-    let line = [layout.newline, &layout.pair_indent].concat();
-    let mut text = [b"\"", key.as_bytes(), b"\"", &line, b"{"].concat();
+    block_pair(key, &[layout.newline, &layout.pair_indent].concat(), parts)
+}
+
+fn block_pair(key: &str, line: &[u8], parts: &[impl AsRef<[u8]>]) -> Vec<u8> {
+    let mut text = [b"\"", key.as_bytes(), b"\"", line, b"{"].concat();
     for part in parts {
-        text.extend_from_slice(&line);
+        text.extend_from_slice(line);
         text.push(b'\t');
-        text.extend_from_slice(part);
+        text.extend_from_slice(part.as_ref());
     }
-    text.extend_from_slice(&line);
+    text.extend_from_slice(line);
     text.push(b'}');
     text
 }
@@ -992,16 +885,8 @@ pub(super) fn listed(list: &[&str], key: &[u8]) -> bool {
     list.iter().any(|known| is(key, known))
 }
 
-pub(super) fn parse_number(text: &[u8]) -> Option<u32> {
-    std::str::from_utf8(text).ok()?.trim().parse().ok()
-}
-
-pub(crate) fn as_text(bytes: &[u8]) -> Option<&str> {
-    std::str::from_utf8(bytes).ok()
-}
-
 #[inline]
-pub(super) fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
+pub(crate) fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
     bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 

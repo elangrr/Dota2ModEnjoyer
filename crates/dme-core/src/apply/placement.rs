@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::bodies::{self, RewriteCtx};
@@ -12,7 +12,7 @@ use crate::resource;
 use super::rewrite::{
     as_text, is, parse_number, referenced_files, replace_key, rewrite_pair, splice, string_pair, with_particle_create, with_skip_model_combine, without_key,
 };
-use super::{AMBIENT_SLOT, Expected, HERO_BASE, ItemEdit, PERSONA_SELECTOR, Patched, Prepared, carries_an_emblem};
+use super::{AMBIENT_SLOT, Expected, HERO_BASE, ItemEdit, PERSONA_SELECTOR, Prepared, carries_an_emblem};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placed {
@@ -40,6 +40,10 @@ struct HeroItemPlacement {
     stripped_vis: bool,
 }
 
+fn index_by_id(edits: &[ItemEdit]) -> FxHashMap<&str, usize> {
+    edits.iter().enumerate().map(|(i, edit)| (edit.id.as_str(), i)).collect()
+}
+
 impl Prepared {
     pub fn place_models_and_bodies(
         &mut self,
@@ -48,12 +52,7 @@ impl Prepared {
         unit_model: &dyn Fn(&str) -> Option<String>,
         exists: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<Placed>> {
-        let rewritten_by_id: FxHashMap<&str, usize> = self
-            .edits
-            .iter()
-            .enumerate()
-            .map(|(i, edit)| (edit.id.as_str(), i))
-            .collect();
+        let rewritten_by_id = index_by_id(&self.edits);
 
         let mut model_swaps: ModelSwaps = FxHashMap::default();
         for own in before.hero_default_item_iter() {
@@ -64,10 +63,6 @@ impl Prepared {
             collect_model_swaps(own.heroes.as_slice(), visuals, &mut model_swaps);
         }
 
-        struct ItemPatch {
-            idx: usize,
-            result: HeroItemPlacement,
-        }
         let mut state = ModelPlacementState {
             shared: &self.shared,
             exists,
@@ -75,7 +70,7 @@ impl Prepared {
             placed: Vec::new(),
             places: Vec::new(),
         };
-        let mut item_patches: Vec<ItemPatch> = Vec::new();
+        let mut item_patches: Vec<(usize, HeroItemPlacement)> = Vec::new();
         let mut refit_untouched_ids: FxHashSet<&str> = FxHashSet::default();
 
         for own in before.hero_default_item_iter() {
@@ -113,18 +108,18 @@ impl Prepared {
             if let Some(idx) = edit_idx
                 && !result.edits.is_empty()
             {
-                item_patches.push(ItemPatch { idx, result });
+                item_patches.push((idx, result));
             }
         }
 
-        for patch in item_patches {
-            self.edits[patch.idx].content = splice(&self.edits[patch.idx].content, patch.result.edits)?;
-            if let Some(model) = patch.result.reverted_model {
-                self.expected[patch.idx].model = Some(model);
+        for (idx, placement) in item_patches {
+            self.edits[idx].content = splice(&self.edits[idx].content, placement.edits)?;
+            if let Some(model) = placement.reverted_model {
+                self.expected[idx].model = Some(model);
             }
-            if patch.result.stripped_vis {
-                self.expected[patch.idx].blocks = None;
-                self.expected[patch.idx].marked.clear();
+            if placement.stripped_vis {
+                self.expected[idx].blocks = None;
+                self.expected[idx].marked.clear();
             }
         }
         self.placed = state.placed;
@@ -139,15 +134,12 @@ impl Prepared {
         let mut body_swapped_heroes: FxHashSet<String> = self.persona_heroes.clone();
         let edit_priority = |id: &str| -> u8 {
             if self.persona_base_ids.contains(id) {
-                2
-            } else if let Some(own) = before.item(id) {
-                match before.slot(own).as_deref() {
-                    Some(HERO_BASE) => 0,
-                    Some(PERSONA_SELECTOR) => 2,
-                    _ => 1,
-                }
-            } else {
-                1
+                return 2;
+            }
+            match before.item(id).and_then(|own| before.slot(own)).as_deref() {
+                Some(HERO_BASE) => 0,
+                Some(PERSONA_SELECTOR) => 2,
+                _ => 1,
             }
         };
         let mut edit_order: Vec<usize> = (0..self.edits.len()).collect();
@@ -162,9 +154,6 @@ impl Prepared {
         };
         for idx in edit_order {
             let Some(own) = before.item(&self.edits[idx].id) else { continue };
-            if !own.is_default() && !before.is_base(own) {
-                continue;
-            }
             let src = self.edits[idx].content.as_slice();
             let rewritten_block = Block::document(src);
             let own_vis = own.visuals().map(|b| before.src_slice(b));
@@ -210,10 +199,6 @@ impl Prepared {
         let by_source = bodies::build_by_source(&claimed, &bodies_placed);
         if !by_source.is_empty() {
             for edit in &mut self.edits {
-                let Some(own) = before.item(&edit.id) else { continue };
-                if !own.is_default() && !before.is_base(own) {
-                    continue;
-                }
                 if let Some(updated) = rewrite_item_asset_refs(&edit.content, &by_source)? {
                     edit.content = updated;
                 }
@@ -226,32 +211,27 @@ impl Prepared {
             .chain(&bodies_placed)
             .map(|entry| resource::normal(&entry.at))
             .collect();
-        let mut touched_heroes: Vec<&str> = Vec::new();
-        let mut seen_touched: FxHashSet<String> = FxHashSet::default();
+        let mut touched_heroes: BTreeMap<String, &str> = BTreeMap::new();
         for edit in &self.edits {
             let Some(own) = before.item(&edit.id) else { continue };
             for &hero in &own.heroes {
-                let lower = hero.to_ascii_lowercase();
-                if seen_touched.insert(lower) {
-                    touched_heroes.push(hero);
-                }
+                touched_heroes.entry(hero.to_ascii_lowercase()).or_insert(hero);
             }
         }
         let mut hero_body_models: FxHashMap<String, Option<String>> = FxHashMap::default();
         if !placed_targets.is_empty() {
-            for &hero in &touched_heroes {
-                let lower = hero.to_ascii_lowercase();
-                if body_swapped_heroes.contains(&lower) {
+            for (lower, hero) in &touched_heroes {
+                if body_swapped_heroes.contains(lower) {
                     continue;
                 }
                 let body = hero_model(hero).map(|path| resource::normal(&path));
                 if body.as_deref().is_some_and(|path| placed_targets.contains(path)) {
                     body_swapped_heroes.insert(lower.clone());
                 }
-                hero_body_models.insert(lower, body);
+                hero_body_models.insert(lower.clone(), body);
             }
             let check_tiny = !body_swapped_heroes.contains("npc_dota_hero_tiny")
-                && (seen_touched.contains("npc_dota_hero_tiny")
+                && (touched_heroes.contains_key("npc_dota_hero_tiny")
                     || placed_targets.iter().any(|target| target.starts_with("models/heroes/tiny/")));
             if check_tiny {
                 for variant in [
@@ -270,8 +250,6 @@ impl Prepared {
             }
         }
 
-        self.preload_models.clear();
-        self.preload_particles.clear();
         let mut unplaced_by_hero: FxHashMap<String, Vec<String>> = FxHashMap::default();
         for edit in &self.edits {
             let Some(own) = before.item(&edit.id) else { continue };
@@ -346,7 +324,6 @@ impl Prepared {
                                 content: updated,
                             });
                             self.expected.push(Expected {
-                                id: carrier.id.to_string(),
                                 hero: Some(hero.clone()),
                                 slot: carrier_slot.to_string(),
                                 model: carrier.model.map(str::to_string),
@@ -356,13 +333,11 @@ impl Prepared {
                             });
                         }
                     }
-                    self.preload_particles.push((hero.clone(), vpcf, models.clone()));
+                    self.preload_particles.push((hero, vpcf, models));
                 }
-                self.preload_models.push((hero, models));
             }
         }
 
-        self.skip_combine_edits.clear();
         if !body_swapped_heroes.is_empty() {
             for (idx, edit) in self.edits.iter_mut().enumerate() {
                 let Some(own) = before.item(&edit.id) else { continue };
@@ -378,9 +353,8 @@ impl Prepared {
         }
         if !body_swapped_heroes.is_empty() || !refit_untouched_ids.is_empty() || !by_source.is_empty() {
             let edited_ids: FxHashSet<&str> = self.edits.iter().map(|edit| edit.id.as_str()).collect();
-            let edited_ranges: FxHashSet<usize> = self.edits.iter().map(|edit| edit.range.start).collect();
             for item in before.items() {
-                if edited_ids.contains(item.id) || edited_ranges.contains(&item.block.start()) {
+                if edited_ids.contains(item.id) {
                     continue;
                 }
                 let is_refit = refit_untouched_ids.contains(item.id);
@@ -414,28 +388,11 @@ impl Prepared {
             }
         }
 
-        let final_edit_by_id: FxHashMap<&str, usize> = self
-            .edits
-            .iter()
-            .enumerate()
-            .map(|(i, edit)| (edit.id.as_str(), i))
-            .collect();
-        let skip_edit_by_id: FxHashMap<&str, usize> = self
-            .skip_combine_edits
-            .iter()
-            .enumerate()
-            .map(|(i, edit)| (edit.id.as_str(), i))
-            .collect();
-        self.bodygroups.clear();
-        self.hero_skins.clear();
-        let mut sorted_touched: Vec<(String, &str)> = touched_heroes
-            .into_iter()
-            .map(|hero| (hero.to_ascii_lowercase(), hero))
-            .collect();
-        sorted_touched.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (hero_lower, hero_raw) in sorted_touched {
-            let mut untouched_defs: Vec<&Item<'_>> = Vec::new();
-            let mut edited_defs: Vec<(u8, usize, &Item<'_>)> = Vec::new();
+        let final_edit_by_id = index_by_id(&self.edits);
+        let skip_edit_by_id = index_by_id(&self.skip_combine_edits);
+        for (hero_lower, hero_raw) in touched_heroes {
+            let mut raw_bgv: Vec<(String, String, u32)> = Vec::new();
+            let mut edited_defs: Vec<(u8, usize, usize)> = Vec::new();
             for (slot, default) in before.hero_slots(hero_raw) {
                 if !items::persona_of(slot).is_empty()
                     || self.dead_defaults.contains(default.id)
@@ -444,29 +401,20 @@ impl Prepared {
                     continue;
                 }
                 if let Some(&idx) = final_edit_by_id.get(default.id) {
-                    edited_defs.push((edit_priority(default.id), self.edits[idx].range.start, default));
+                    edited_defs.push((edit_priority(default.id), self.edits[idx].range.start, idx));
                 } else {
-                    untouched_defs.push(default);
+                    let bytes = match skip_edit_by_id.get(default.id) {
+                        Some(&idx) => self.skip_combine_edits[idx].content.as_slice(),
+                        None => before.src_slice(default.block),
+                    };
+                    collect_bodygroup_blocks(bytes, &mut raw_bgv);
                 }
             }
-            edited_defs.sort_unstable_by_key(|&(prio, start, _)| (prio, start));
+            edited_defs.sort_unstable();
 
-            let mut raw_bgv: Vec<(String, String, u32)> = Vec::new();
             let mut active_skin: Option<u32> = None;
-            let read_item_bytes = |default: &Item<'_>| -> &[u8] {
-                if let Some(&idx) = final_edit_by_id.get(default.id) {
-                    self.edits[idx].content.as_slice()
-                } else if let Some(&idx) = skip_edit_by_id.get(default.id) {
-                    self.skip_combine_edits[idx].content.as_slice()
-                } else {
-                    before.src_slice(default.block)
-                }
-            };
-            for default in untouched_defs {
-                collect_bodygroup_blocks(read_item_bytes(default), &mut raw_bgv);
-            }
-            for (_, _, default) in edited_defs {
-                let bytes = read_item_bytes(default);
+            for (_, _, idx) in edited_defs {
+                let bytes = self.edits[idx].content.as_slice();
                 collect_bodygroup_blocks(bytes, &mut raw_bgv);
                 if let Some(skin) = active_hero_skin_in(bytes) {
                     active_skin = Some(skin);
@@ -503,6 +451,8 @@ impl Prepared {
                 || (change.hero.is_some()
                     && (items::effects_slot(&change.slot).is_some()
                         || change.slot.eq_ignore_ascii_case(super::HERO_EFFECT_SLOT)))
+                || (items::supplementary(change.hero.as_deref(), &change.slot)
+                    && before.default_item(change.hero.as_deref(), &change.slot).is_none())
             {
                 continue;
             }
@@ -572,16 +522,15 @@ fn select_preload_carrier<'g, 'a>(
     best.map(|(_, slot, default)| (slot, default))
 }
 
+fn first_style_blocks<'a>(visuals: Block<'a>, kind: &'static str) -> impl Iterator<Item = Block<'a>> {
+    visuals.pairs().filter_map(|pair| pair.value.as_block()).filter(move |block| {
+        block.str("type").is_some_and(|t| is(t.trim_ascii(), kind)) && block.str("style").and_then(parse_number).is_none_or(|s| s == 0)
+    })
+}
+
 fn collect_bodygroup_blocks(item_bytes: &[u8], out: &mut Vec<(String, String, u32)>) {
     let Some(visuals) = Block::document(item_bytes).block("visuals") else { return };
-    for pair in visuals.pairs() {
-        let Some(block) = pair.value.as_block() else { continue };
-        if !block.str("type").is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"bodygroup_visibility")) {
-            continue;
-        }
-        if !block.str("style").and_then(parse_number).is_none_or(|s| s == 0) {
-            continue;
-        }
+    for block in first_style_blocks(visuals, "bodygroup_visibility") {
         let Some(asset) = block.str("asset").and_then(as_text).map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -594,32 +543,14 @@ fn collect_bodygroup_blocks(item_bytes: &[u8], out: &mut Vec<(String, String, u3
 }
 
 fn active_hero_skin_in(item_bytes: &[u8]) -> Option<u32> {
-    let visuals = Block::document(item_bytes).block("visuals")?;
-    let mut found = None;
-    for pair in visuals.pairs() {
-        let Some(block) = pair.value.as_block() else { continue };
-        if !block.str("type").is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"model_skin")) {
-            continue;
-        }
-        if block.str("asset").is_some() || block.str("criteria").is_some() {
-            continue;
-        }
-        if !block.str("style").and_then(parse_number).is_none_or(|s| s == 0) {
-            continue;
-        }
-        if let Some(skin) = block.str("skin").and_then(parse_number)
-            && skin > 0
-        {
-            found = Some(skin);
-        }
-    }
-    found
+    first_style_blocks(Block::document(item_bytes).block("visuals")?, "model_skin")
+        .filter(|block| block.str("asset").is_none() && block.str("criteria").is_none())
+        .filter_map(|block| block.str("skin").and_then(parse_number))
+        .filter(|&skin| skin > 0)
+        .last()
 }
 
 fn rewrite_item_asset_refs(src: &[u8], by_source: &FxHashMap<String, String>) -> Result<Option<Vec<u8>>> {
-    if by_source.is_empty() {
-        return Ok(None);
-    }
     let block = Block::document(src);
     let Some(vis_pair) = block.pairs().find(|pair| is(pair.key, "visuals")) else {
         return Ok(None);
@@ -631,108 +562,6 @@ fn rewrite_item_asset_refs(src: &[u8], by_source: &FxHashMap<String, String>) ->
         return Ok(None);
     };
     splice(src, vec![(vis_pair.start..vis_pair.end, updated)]).map(Some)
-}
-
-#[cfg(test)]
-pub(crate) fn ensure_skip_combine_for_heroes(before: &ItemsGame<'_>, patched: &mut Patched, heroes: &FxHashSet<String>) -> Result<()> {
-    if heroes.is_empty() {
-        return Ok(());
-    }
-    let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
-    {
-        let after = ItemsGame::parse_fast(&patched.bytes)?;
-        for item in after.items() {
-            let matches_hero = (item.is_default() || item.has_prefab("wearable") || item.model.is_some())
-                && item.heroes.iter().any(|h| hash::with_ascii_lower(h, |l| heroes.contains(l)));
-            if !matches_hero {
-                continue;
-            }
-            let slice = &patched.bytes[item.block.start()..item.block.end()];
-            if let Some(content) = with_skip_model_combine(slice, Block::document(slice)) {
-                edits.push((item.block.start()..item.block.end(), content));
-            }
-        }
-    }
-    if !edits.is_empty() {
-        let bytes = splice(&patched.bytes, edits)?;
-        let after = ItemsGame::parse_fast(&bytes)?;
-        if after.items().len() != before.items().len() || after.raw_sets_len() != before.raw_sets_len() {
-            return Err(Error::format("the edited item database", "the number of items or sets changed while adding skip_model_combine"));
-        }
-        patched.bytes = bytes;
-    }
-    Ok(())
-}
-
-pub fn place_models(before: &ItemsGame<'_>, patched: &mut Patched, exists: &dyn Fn(&str) -> bool) -> Result<()> {
-    place_models_with(before, patched, &|_, _| true, exists)
-}
-
-pub fn place_models_with(
-    before: &ItemsGame<'_>,
-    patched: &mut Patched,
-    live: &dyn Fn(&str, &str) -> bool,
-    exists: &dyn Fn(&str) -> bool,
-) -> Result<()> {
-    let (shared, _) = shared_and_dead_defaults(before, live);
-    let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
-    let mut state = ModelPlacementState {
-        shared: &shared,
-        exists,
-        placed_set: FxHashSet::default(),
-        placed: Vec::new(),
-        places: Vec::new(),
-    };
-    {
-        let after = ItemsGame::parse_fast(&patched.bytes)?;
-        let mut model_swaps: ModelSwaps = FxHashMap::default();
-        for item in after.hero_default_item_iter() {
-            collect_model_swaps(item.heroes.as_slice(), item.visuals(), &mut model_swaps);
-        }
-        for own in before.hero_default_item_iter() {
-            let Some(rewritten) = after.item(own.id) else { continue };
-            let hero_map = own
-                .heroes
-                .first()
-                .and_then(|hero| hash::with_ascii_lower(hero, |lower| model_swaps.get(lower)));
-            let is_edited = before.src_slice(own.block) != &patched.bytes[rewritten.block.start()..rewritten.block.end()];
-            if !is_edited && hero_map.is_none() {
-                continue;
-            }
-            let result = place_hero_item(
-                before,
-                own,
-                &patched.bytes,
-                rewritten.block,
-                rewritten.visuals(),
-                is_edited,
-                patched.bare.contains(own.id),
-                hero_map,
-                &mut state,
-            )?;
-            edits.extend(result.edits);
-        }
-    }
-    if edits.is_empty() && state.placed.is_empty() {
-        return Ok(());
-    }
-    if !edits.is_empty() {
-        let bytes = splice(&patched.bytes, edits)?;
-        let wrong = |detail: String| Error::format("the edited item database", detail);
-        let after = ItemsGame::parse_fast(&bytes)?;
-        if after.items().len() != before.items().len() || after.raw_sets_len() != before.raw_sets_len() {
-            return Err(wrong("the number of items or sets changed as models were put in place".to_string()));
-        }
-        for (id, key) in &state.places {
-            let expected = before.item(id).and_then(|item| item.block.str(key));
-            if after.item(id).and_then(|item| item.block.str(key)) != expected {
-                return Err(wrong(format!("item {id} does not name its default model after placement")));
-            }
-        }
-        patched.bytes = bytes;
-    }
-    patched.placed = state.placed;
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -970,15 +799,7 @@ fn reconcile_hero_visuals(
 
 fn collect_model_swaps(heroes: &[&str], visuals: Option<Block<'_>>, by_hero: &mut ModelSwaps) {
     let Some(visuals) = visuals else { return };
-    let mut swaps = Vec::new();
-    for pair in visuals.pairs() {
-        let Some(b) = pair.value.as_block() else { continue };
-        if b.str("type").is_some_and(|t| t.eq_ignore_ascii_case(b"model"))
-            && b.str("style").and_then(parse_number).is_none_or(|s| s == 0)
-        {
-            swaps.push(b);
-        }
-    }
+    let swaps: Vec<Block<'_>> = first_style_blocks(visuals, "model").collect();
     if swaps.is_empty() {
         return;
     }
@@ -1038,17 +859,7 @@ pub(super) fn shared_and_dead_defaults(
         let mut seen_keys = [false; 4];
         for pair in item.block.pairs() {
             let Some(raw) = pair.value.as_str() else { continue };
-            let slot = if !seen_keys[0] && is(pair.key, MODEL_KEYS[0]) {
-                0
-            } else if !seen_keys[1] && is(pair.key, MODEL_KEYS[1]) {
-                1
-            } else if !seen_keys[2] && is(pair.key, MODEL_KEYS[2]) {
-                2
-            } else if !seen_keys[3] && is(pair.key, MODEL_KEYS[3]) {
-                3
-            } else {
-                continue;
-            };
+            let Some(slot) = MODEL_KEYS.iter().position(|key| is(pair.key, key)).filter(|&slot| !seen_keys[slot]) else { continue };
             seen_keys[slot] = true;
             if let Some(model) = as_text(raw) {
                 let norm = resource::normal(model);

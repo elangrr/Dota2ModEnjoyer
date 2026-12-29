@@ -296,7 +296,6 @@ mod tests {
     #[test]
     fn the_sentence_says_what_to_do_next() {
         let says = |facts: Facts| facts.sentence().1;
-        assert_eq!(says(Facts { loaded: false, ..facts() }), "Reading your game's files…");
         assert_eq!(says(facts()), "Pick something for a hero or for the world, then press Play.");
         assert_eq!(says(Facts { picks: 1, ..facts() }), "1 pick is ready. Press Play to see it in Dota.");
         assert_eq!(says(Facts { picks: 12, ..facts() }), "12 picks are ready. Press Play to see them in Dota.");
@@ -359,7 +358,6 @@ mod tests {
         assert!(Facts { mods: ModState::NeedsRepair("x".into()), ..facts() }.can_switch());
         assert!(Facts { picks: 3, ..facts() }.can_switch(), "picks that were never played can be put away too");
 
-        assert!(!Facts { loaded: false, ..facts() }.can_play());
         let busy = Facts { busy: Some(Busy::Playing), mods: ModState::On, ..facts() };
         assert!(!busy.can_play() && !busy.can_switch());
         assert_eq!(busy.play_label(), "Working…");

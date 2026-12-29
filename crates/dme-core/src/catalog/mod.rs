@@ -4,20 +4,17 @@ mod cache;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-use crate::apply::Pick;
+use crate::apply::{PERSONA_SELECTOR, Pick};
 use crate::dota::DotaInstall;
 use crate::effects;
 use crate::error::Result;
 use crate::hash;
-use crate::heroes::Attribute;
+use crate::heroes::{Attribute, HeroFiles};
 use crate::items::{self, ItemsGame};
 use crate::map_effect;
 use crate::names::Names;
@@ -25,62 +22,42 @@ use crate::trails;
 use crate::trees;
 use crate::vpk::Archive;
 
+pub(crate) use build::plain;
 pub use build::read_names;
 pub use cache::clear_cache;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default)]
 pub struct Catalog {
     pub heroes: Vec<Hero>,
-    pub every_hero: Vec<(String, String)>,
     pub plain_heroes: Vec<Hero>,
     pub world: Vec<Slot>,
     pub rarities: Vec<Rarity>,
-    #[serde(default, serialize_with = "serialize_arc_effects", deserialize_with = "deserialize_arc_effects")]
-    pub hero_effects: Arc<[Effect]>,
+    pub hero_effects: Effects,
     pub lost_files: Vec<String>,
     pub moved_files: Vec<(String, String)>,
+    pub unread: Option<String>,
     pub english: HashMap<String, String>,
     #[doc(hidden)]
-    #[serde(skip)]
     pub hero_index: HashMap<String, (bool, usize)>,
     #[doc(hidden)]
-    #[serde(skip)]
     pub all_hero_order: Vec<(bool, usize)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Effect {
     pub id: u32,
     pub name: String,
     pub for_couriers: bool,
-    #[serde(default)]
     pub colorable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_color: Option<[u8; 3]>,
 }
 
-#[repr(transparent)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Effects(Arc<[Effect]>);
 
 impl Effects {
-    pub fn empty() -> Self {
-        static EMPTY: OnceLock<Arc<[Effect]>> = OnceLock::new();
-        Self(Arc::clone(EMPTY.get_or_init(|| Arc::from([]))))
-    }
-
-    pub fn as_arc(&self) -> &Arc<[Effect]> {
-        &self.0
-    }
-
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Default for Effects {
-    fn default() -> Self {
-        Self::empty()
     }
 }
 
@@ -89,20 +66,6 @@ impl Deref for Effects {
 
     #[inline]
     fn deref(&self) -> &[Effect] {
-        &self.0
-    }
-}
-
-impl AsRef<[Effect]> for Effects {
-    #[inline]
-    fn as_ref(&self) -> &[Effect] {
-        &self.0
-    }
-}
-
-impl Borrow<[Effect]> for Effects {
-    #[inline]
-    fn borrow(&self) -> &[Effect] {
         &self.0
     }
 }
@@ -117,94 +80,19 @@ impl<'a> IntoIterator for &'a Effects {
     }
 }
 
-impl From<Arc<[Effect]>> for Effects {
-    fn from(arc: Arc<[Effect]>) -> Self {
-        Self(arc)
-    }
-}
-
 impl From<Vec<Effect>> for Effects {
     fn from(vec: Vec<Effect>) -> Self {
-        if vec.is_empty() {
-            Self::empty()
-        } else {
-            Self(Arc::from(vec))
-        }
+        Self(Arc::from(vec))
     }
 }
 
-impl From<&[Effect]> for Effects {
-    fn from(slice: &[Effect]) -> Self {
-        if slice.is_empty() {
-            Self::empty()
-        } else {
-            Self(Arc::from(slice))
-        }
-    }
-}
-
-impl<const N: usize> From<[Effect; N]> for Effects {
-    fn from(array: [Effect; N]) -> Self {
-        if N == 0 {
-            Self::empty()
-        } else {
-            Self(Arc::from(array))
-        }
-    }
-}
-
-impl PartialEq<[Effect]> for Effects {
-    fn eq(&self, other: &[Effect]) -> bool {
-        self.0.as_ref() == other
-    }
-}
-
-impl PartialEq<&[Effect]> for Effects {
-    fn eq(&self, other: &&[Effect]) -> bool {
-        self.0.as_ref() == *other
-    }
-}
-
-impl PartialEq<Vec<Effect>> for Effects {
-    fn eq(&self, other: &Vec<Effect>) -> bool {
-        self.0.as_ref() == other.as_slice()
-    }
-}
-
-impl<const N: usize> PartialEq<[Effect; N]> for Effects {
-    fn eq(&self, other: &[Effect; N]) -> bool {
-        self.0.as_ref() == other.as_slice()
-    }
-}
-
-impl Serialize for Effects {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        self.0.as_ref().serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Effects {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        Vec::<Effect>::deserialize(deserializer).map(Self::from)
-    }
-}
-
-fn serialize_arc_effects<S: Serializer>(effects: &Arc<[Effect]>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-    effects.as_ref().serialize(serializer)
-}
-
-fn deserialize_arc_effects<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Arc<[Effect]>, D::Error> {
-    Vec::<Effect>::deserialize(deserializer).map(Arc::from)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gap {
     Files,
-    ArcanaLevel,
     Checkered,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rarity {
     pub id: String,
     pub name: String,
@@ -213,7 +101,7 @@ pub struct Rarity {
 
 pub const NO_COLOR: [u8; 3] = [0xb0, 0xb0, 0xb0];
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Hero {
     pub id: String,
     pub name: String,
@@ -229,40 +117,8 @@ impl Hero {
         if wanted.is_empty() {
             return Some(0);
         }
-        if wanted.is_ascii() {
-            let name_fits = ascii_fits(&self.name, wanted, false);
-            if name_fits == Some(0) {
-                return Some(0);
-            }
-            let mut best = name_fits;
-            for alias in &self.aliases {
-                let rank = if alias.is_ascii() {
-                    ascii_fits(alias, wanted, true)
-                } else {
-                    unicode_fits(alias, wanted, true)
-                };
-                if let Some(rank) = rank {
-                    best = Some(best.map_or(rank, |prev| prev.min(rank)));
-                    if best == Some(0) {
-                        return Some(0);
-                    }
-                }
-            }
-            return best;
-        }
-        let mut best = unicode_fits(&self.name, wanted, false);
-        if best == Some(0) {
-            return Some(0);
-        }
-        for alias in &self.aliases {
-            if let Some(rank) = unicode_fits(alias, wanted, true) {
-                best = Some(best.map_or(rank, |prev| prev.min(rank)));
-                if best == Some(0) {
-                    return Some(0);
-                }
-            }
-        }
-        best
+        let aliases = self.aliases.iter().filter_map(|alias| ascii_fits(alias, wanted, true));
+        ascii_fits(&self.name, wanted, false).into_iter().chain(aliases).min()
     }
 }
 
@@ -307,7 +163,7 @@ fn unicode_fits(text: &str, wanted: &str, exact_is_zero: bool) -> Option<u8> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Set {
     pub key: String,
     pub name: String,
@@ -316,7 +172,7 @@ pub struct Set {
     pub rarity: Option<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Slot {
     pub id: String,
     pub name: String,
@@ -326,13 +182,13 @@ pub struct Slot {
     pub shared_with: Vec<Sharer>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sharer {
     pub id: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -340,15 +196,15 @@ pub struct Entry {
     pub styles: Vec<StyleEntry>,
     pub rarity: Option<usize>,
     pub worn_in: Option<String>,
+    pub persona: Option<u32>,
     pub gaps: Vec<Gap>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyleEntry {
     pub index: u32,
     pub name: String,
     pub picture: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
 }
 
@@ -433,7 +289,7 @@ impl Catalog {
         }
 
         let catalog = Catalog::load_in(archive, language, words)?;
-        if let (Some(path), Some(stamp)) = (cache_file, stamp) {
+        if let (Some(path), Some(stamp), None) = (cache_file, stamp, &catalog.unread) {
             cache::write_cached(&path, cache_dir, &build, language, stamp, &catalog);
         }
         Ok(catalog)
@@ -444,7 +300,7 @@ impl Catalog {
     }
 
     pub fn build_in(game: &ItemsGame<'_>, names: &Names, english: Option<&Names>, archive: &Archive, words: &dyn Words) -> Catalog {
-        build::build_in(game, names, english, archive, words)
+        build::build_with_hero_files(game, names, english, archive, words, HeroFiles::read(archive))
     }
 
     pub fn rebuild_indexes(&mut self) {
@@ -466,7 +322,7 @@ impl Catalog {
         self.all_hero_order = all_hero_order;
     }
 
-    fn lookup_hero_ref(&self, id: &str) -> Option<(bool, usize)> {
+    pub fn lookup_hero_ref(&self, id: &str) -> Option<(bool, usize)> {
         hash::with_ascii_lower(id, |lower| self.hero_index.get(lower).copied())
     }
 
@@ -489,10 +345,6 @@ impl Catalog {
             };
         }
         self.hero(id).or_else(|| self.plain_heroes.iter().find(|hero| hero.id.eq_ignore_ascii_case(id)))
-    }
-
-    pub fn hero_by_id(&self, id: &str) -> Option<&Hero> {
-        self.any_hero(id)
     }
 
     pub fn all_heroes(&self) -> Vec<&Hero> {
@@ -634,8 +486,6 @@ impl Group {
         }
     }
 }
-
-pub(super) const PERSONA_SELECTOR: &str = "persona_selector";
 
 impl Entry {
     pub fn has_style(&self, index: u32) -> bool {

@@ -16,61 +16,37 @@ pub fn named(rarities: &[Rarity], place: Option<usize>) -> Option<(&str, Color32
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RarityMask {
-    low: u64,
-    high: Vec<usize>,
-}
+pub struct RarityMask(u64);
 
 impl RarityMask {
     pub fn insert(&mut self, place: usize) {
         if place < 64 {
-            self.low |= 1u64 << place;
-        } else if let Err(at) = self.high.binary_search(&place) {
-            self.high.insert(at, place);
+            self.0 |= 1u64 << place;
         }
     }
 
     pub fn contains(&self, place: usize) -> bool {
-        if place < 64 { (self.low & (1u64 << place)) != 0 } else { self.high.binary_search(&place).is_ok() }
+        place < 64 && (self.0 & (1u64 << place)) != 0
     }
 
     pub fn is_empty(&self) -> bool {
-        self.low == 0 && self.high.is_empty()
-    }
-
-    pub fn from_set(set: &BTreeSet<usize>) -> RarityMask {
-        let mut mask = RarityMask::default();
-        for &place in set {
-            mask.insert(place);
-        }
-        mask
+        self.0 == 0
     }
 
     pub fn union(&self, other: &RarityMask) -> RarityMask {
-        let mut merged = RarityMask { low: self.low | other.low, high: Vec::new() };
-        if !self.high.is_empty() || !other.high.is_empty() {
-            merged.high.reserve(self.high.len() + other.high.len());
-            merged.high.extend_from_slice(&self.high);
-            for &place in &other.high {
-                if let Err(at) = merged.high.binary_search(&place) {
-                    merged.high.insert(at, place);
-                }
-            }
-        }
-        merged
+        RarityMask(self.0 | other.0)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        let mut bits = self.low;
-        let low_iter = std::iter::from_fn(move || {
+        let mut bits = self.0;
+        std::iter::from_fn(move || {
             if bits == 0 {
                 return None;
             }
             let place = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             Some(place)
-        });
-        low_iter.chain(self.high.iter().copied())
+        })
     }
 }
 
@@ -84,17 +60,12 @@ impl FromIterator<usize> for RarityMask {
     }
 }
 
-#[cfg(test)]
-pub fn wanted(asked: &BTreeSet<usize>, place: Option<usize>) -> bool {
-    asked.is_empty() || place.is_some_and(|place| asked.contains(&place))
-}
-
 pub fn wanted_mask(asked: &RarityMask, place: Option<usize>) -> bool {
     asked.is_empty() || place.is_some_and(|place| asked.contains(place))
 }
 
 pub fn chips(ui: &mut Ui, rarities: &[Rarity], present: &RarityMask, asked: &mut BTreeSet<usize>) {
-    let asked_mask = RarityMask::from_set(asked);
+    let asked_mask: RarityMask = asked.iter().copied().collect();
     let shown = present.union(&asked_mask);
     if shown.iter().filter(|&place| place < rarities.len()).take(2).count() < 2 && asked.is_empty() {
         return;
@@ -152,20 +123,6 @@ mod tests {
     }
 
     #[test]
-    fn everything_is_shown_until_a_rarity_is_asked_for() {
-        let mut asked = BTreeSet::new();
-        assert!(wanted(&asked, Some(0)) && wanted(&asked, Some(2)) && wanted(&asked, None));
-
-        asked.insert(2);
-        assert!(wanted(&asked, Some(2)));
-        assert!(!wanted(&asked, Some(1)));
-        assert!(!wanted(&asked, None), "what has no rarity is not of the rarity asked for");
-
-        asked.insert(1);
-        assert!(wanted(&asked, Some(1)) && wanted(&asked, Some(2)) && !wanted(&asked, Some(0)), "several can be asked for");
-    }
-
-    #[test]
     fn a_rarity_has_the_colour_the_game_gives_it() {
         let rarities = rarities();
         assert_eq!(color(&rarities, Some(1)), Some(Color32::from_rgb(0x88, 0x47, 0xff)));
@@ -174,13 +131,15 @@ mod tests {
     }
 
     #[test]
-    fn rarity_bitmask_handles_low_and_overflow_indices_in_order() {
-        let a: RarityMask = [3, 0, 63, 70, 64, 70].into_iter().collect();
-        let b: RarityMask = [1, 63, 65].into_iter().collect();
-        assert_eq!(a.iter().collect::<Vec<_>>(), [0, 3, 63, 64, 70]);
-        assert_eq!(a.union(&b).iter().collect::<Vec<_>>(), [0, 1, 3, 63, 64, 65, 70]);
-        assert!(wanted_mask(&RarityMask::default(), None));
-        assert!(wanted_mask(&a, Some(0)) && wanted_mask(&a, Some(70)));
-        assert!(!wanted_mask(&a, Some(1)) && !wanted_mask(&a, None));
+    fn everything_is_shown_until_a_rarity_is_asked_for() {
+        let a: RarityMask = [3, 0, 63, 3, 64].into_iter().collect();
+        let b: RarityMask = [1, 63].into_iter().collect();
+        assert_eq!(a.iter().collect::<Vec<_>>(), [0, 3, 63], "in order, once each, and nothing past the last place there is room for");
+        assert_eq!(a.union(&b).iter().collect::<Vec<_>>(), [0, 1, 3, 63]);
+        let nothing_asked = RarityMask::default();
+        assert!(wanted_mask(&nothing_asked, Some(0)) && wanted_mask(&nothing_asked, Some(64)) && wanted_mask(&nothing_asked, None));
+        assert!(wanted_mask(&a, Some(0)) && wanted_mask(&a, Some(63)), "several can be asked for");
+        assert!(!wanted_mask(&a, Some(1)) && !wanted_mask(&a, Some(64)));
+        assert!(!wanted_mask(&a, None), "what has no rarity is not of the rarity asked for");
     }
 }

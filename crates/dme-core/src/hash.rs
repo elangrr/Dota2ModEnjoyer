@@ -136,25 +136,6 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 
-#[derive(Default)]
-pub struct StreamingMd5(Md5);
-
-impl StreamingMd5 {
-    pub fn new() -> Self {
-        Self(Md5::new())
-    }
-
-    pub fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-
-    pub fn finalize_reset(&mut self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&self.0.finalize_reset());
-        out
-    }
-}
-
 pub fn sha1_hex(data: &[u8]) -> String {
     hex_upper(&Sha1::digest(data))
 }
@@ -194,14 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn fx_hash_map_and_fnv1a_lower_work_consistently() {
-        let mut map: FxHashMap<String, usize> = FxHashMap::default();
-        map.insert("alpha".to_string(), 1);
-        map.insert("beta_longer_key_12345".to_string(), 2);
-        assert_eq!(map.get("alpha"), Some(&1));
-        assert_eq!(map.get("beta_longer_key_12345"), Some(&2));
-        assert_eq!(map.get("missing"), None);
-
+    fn fnv1a_lower_is_the_same_however_a_path_is_spelled_and_fed() {
         assert_eq!(fnv1a_lower(b"Models\\Axe/Weapon.VMDL"), fnv1a_lower(b"models/axe/weapon.vmdl"));
         assert_eq!(
             fnv1a_lower_feed(fnv1a_lower_byte(fnv1a_lower(b"models/axe"), b'/'), b"weapon.vmdl"),

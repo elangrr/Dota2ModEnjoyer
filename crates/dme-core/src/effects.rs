@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::apply::Pick;
 use crate::error::{Error, Result};
 use crate::items::{Item, ItemsGame};
@@ -174,20 +176,20 @@ pub(crate) fn is_synthetic_pair(pair: &Pair<'_>) -> bool {
     TI10_TELEPORT_START_LVL1_KV.as_ptr_range().contains(&pair.key.as_ptr())
 }
 
-pub(crate) fn pair_source<'a>(vanilla: &'a [u8], pair: &Pair<'a>) -> &'a [u8] {
-    if is_synthetic_pair(pair) { &TI10_TELEPORT_START_LVL1_KV } else { vanilla }
-}
-
-pub(crate) fn mirrored_asset(block: Block<'_>) -> Option<&'static str> {
+fn particle_paths(block: Block<'_>) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
     if !block.str("type").is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"particle")) {
         return None;
     }
-    let asset = std::str::from_utf8(block.str("asset")?.trim_ascii()).ok()?;
-    let modifier = std::str::from_utf8(block.str("modifier")?.trim_ascii()).ok()?;
-    if modifier.is_empty() || resource::normal_cow(asset).as_ref() == resource::normal_cow(modifier).as_ref() {
+    let path = |key| block.str(key).and_then(|value| std::str::from_utf8(value.trim_ascii()).ok()).map(resource::normal_cow);
+    Some((path("asset")?, path("modifier")?))
+}
+
+pub(crate) fn mirrored_asset(block: Block<'_>) -> Option<&'static str> {
+    let (asset, modifier) = particle_paths(block)?;
+    if modifier.is_empty() || asset == modifier {
         return None;
     }
-    match resource::normal_cow(asset).as_ref() {
+    match asset.as_ref() {
         MEKANISM_RECIPIENT => Some(MEKANISM_RECIPIENT_SUBTLE),
         HIGH_FIVE_PLUS_OVERHEAD | HIGH_FIVE_TI9_OVERHEAD | HIGH_FIVE_TI10_OVERHEAD => Some(HIGH_FIVE_V2_OVERHEAD),
         HIGH_FIVE_PLUS_TRAVEL | HIGH_FIVE_TI9_TRAVEL | HIGH_FIVE_TI10_TRAVEL => Some(HIGH_FIVE_V2_TRAVEL),
@@ -197,34 +199,14 @@ pub(crate) fn mirrored_asset(block: Block<'_>) -> Option<&'static str> {
 }
 
 fn is_noop_particle(block: Block<'_>) -> bool {
-    if !block.str("type").is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"particle")) {
-        return false;
-    }
-    let (Some(asset), Some(modifier)) = (block.str("asset"), block.str("modifier")) else {
-        return false;
-    };
-    let (Ok(asset), Ok(modifier)) = (std::str::from_utf8(asset.trim_ascii()), std::str::from_utf8(modifier.trim_ascii())) else {
-        return false;
-    };
-    !asset.is_empty() && resource::normal_cow(asset).as_ref() == resource::normal_cow(modifier).as_ref()
+    particle_paths(block).is_some_and(|(asset, modifier)| !asset.is_empty() && asset == modifier)
 }
 
 fn remap_missing_block<'a>(pair: Pair<'a>) -> Pair<'a> {
-    let Some(block) = pair.value.as_block() else { return pair };
-    let is_particle = block.str("type").is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"particle"));
-    let is_tp_start = block
-        .str("asset")
-        .and_then(|v| std::str::from_utf8(v.trim_ascii()).ok())
-        .is_some_and(|a| resource::normal_cow(a).as_ref() == "particles/items2_fx/teleport_start.vpcf");
-    let is_ti10_missing = block
-        .str("modifier")
-        .and_then(|v| std::str::from_utf8(v.trim_ascii()).ok())
-        .is_some_and(|m| resource::normal_cow(m).as_ref() == TI10_TELEPORT_START_MISSING);
-    if is_particle && is_tp_start && is_ti10_missing {
-        ti10_teleport_start_lvl1_pair()
-    } else {
-        pair
-    }
+    let is_missing = |(asset, modifier): (Cow<'_, str>, Cow<'_, str>)| {
+        asset == "particles/items2_fx/teleport_start.vpcf" && modifier == TI10_TELEPORT_START_MISSING
+    };
+    if pair.value.as_block().and_then(particle_paths).is_some_and(is_missing) { ti10_teleport_start_lvl1_pair() } else { pair }
 }
 
 type BlockFingerprint = Vec<(Vec<u8>, Vec<u8>)>;
@@ -332,10 +314,10 @@ pub fn held_on_the_hero(file: &[u8]) -> Result<Option<Vec<u8>>> {
     if earlier::unpacked(&document.write()?)? != earlier::unpacked(compiled.data())? {
         return Err(Error::format(WHAT, "it does not come out as it went in"));
     }
-    let configurations = members_mut(&mut document.root).and_then(|members| member_mut(members, "m_controlPointConfigurations")).and_then(items_mut);
+    let configurations = members_mut(&mut document.root).and_then(|members| member_mut(members, "m_controlPointConfigurations")).and_then(Value::as_array_mut);
     let mut changed = false;
     for configuration in configurations.into_iter().flatten() {
-        let drivers = members_mut(configuration).and_then(|members| member_mut(members, "m_drivers")).and_then(items_mut);
+        let drivers = members_mut(configuration).and_then(|members| member_mut(members, "m_drivers")).and_then(Value::as_array_mut);
         for driver in drivers.into_iter().flatten().filter_map(members_mut) {
             let is_first = match driver.iter().find(|(name, _)| name == POINT) {
                 None | Some((_, Value::Plain(kv3::ZERO) | Value::Int(_, 0))) => true,
@@ -368,27 +350,20 @@ pub fn held_on_the_hero(file: &[u8]) -> Result<Option<Vec<u8>>> {
     compiled.with_data(&document.write()?).map(Some)
 }
 
-const POINT: &str = "m_iControlPoint";
-const ENTITY: &str = "m_entityName";
-const ATTACH_TYPE: &str = "m_iAttachType";
-const PARENT: &str = "parent";
+pub(crate) const POINT: &str = "m_iControlPoint";
+pub(crate) const ENTITY: &str = "m_entityName";
+pub(crate) const ATTACH_TYPE: &str = "m_iAttachType";
+pub(crate) const PARENT: &str = "parent";
 
-fn members_mut(value: &mut Value) -> Option<&mut Vec<(String, Value)>> {
+pub(crate) fn members_mut(value: &mut Value) -> Option<&mut Vec<(String, Value)>> {
     match value {
         Value::Object(members) => Some(members),
         _ => None,
     }
 }
 
-fn member_mut<'v>(members: &'v mut [(String, Value)], key: &str) -> Option<&'v mut Value> {
+pub(crate) fn member_mut<'v>(members: &'v mut [(String, Value)], key: &str) -> Option<&'v mut Value> {
     members.iter_mut().find(|(name, _)| name == key).map(|(_, value)| value)
-}
-
-fn items_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
-    match value {
-        Value::Array(items) | Value::Typed(_, _, items) => Some(items),
-        _ => None,
-    }
 }
 
 const CREATING: &[u8] = b"particle_create";

@@ -1,3 +1,4 @@
+use crate::error::{Error, Result};
 use crate::hash::{self, FxHashMap, FxHashSet};
 use crate::items;
 use crate::kv::{self, Block};
@@ -19,7 +20,7 @@ impl HeroSlot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Attribute {
     Strength,
     Agility,
@@ -46,15 +47,6 @@ impl Attribute {
             None
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Attribute::Strength => "Strength",
-            Attribute::Agility => "Agility",
-            Attribute::Intelligence => "Intelligence",
-            Attribute::Universal => "Universal",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -71,58 +63,44 @@ pub struct AbilitySlot<'f> {
     pub ability: &'f str,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct HeroFiles {
     by_hero: FxHashMap<String, HeroFile>,
 }
 
-impl std::fmt::Debug for HeroFiles {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HeroFiles").field("by_hero", &self.by_hero).finish()
-    }
-}
-
 impl HeroFiles {
     pub fn read(archive: &Archive) -> HeroFiles {
+        HeroFiles::read_all(archive).0
+    }
+
+    pub(crate) fn read_all(archive: &Archive) -> (HeroFiles, Option<Error>) {
         let paths = archive.paths_in_dir(HERO_FILES, None);
-        if paths.len() <= 8 {
-            let mut files = HeroFiles::default();
+        let read = |paths: &[String]| {
             let open = OpenFiles::default();
-            for path in &paths {
-                if let Ok(Some(file)) = archive.read_keeping_open(path, &open) {
-                    files.add(&file);
+            let mut parsed = Vec::with_capacity(paths.len());
+            let mut unread = None;
+            for path in paths {
+                match read_text(archive, path, &open) {
+                    Ok(file) => parse_hero_entries(&file.unwrap_or_default(), &mut parsed),
+                    Err(error) => unread = unread.or(Some(error)),
                 }
             }
-            return files;
-        }
-        let workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(2, 8)
-            .min(paths.len());
-        let chunk_size = paths.len().div_ceil(workers);
-        let chunks: Vec<Vec<(String, HeroFile)>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for slice in paths.chunks(chunk_size) {
-                handles.push(scope.spawn(move || {
-                    let open = OpenFiles::default();
-                    let mut parsed = Vec::with_capacity(slice.len());
-                    for path in slice {
-                        if let Ok(Some(file)) = archive.read_keeping_open(path, &open) {
-                            parse_hero_entries(&file, &mut parsed);
-                        }
-                    }
-                    parsed
-                }));
-            }
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            (parsed, unread)
+        };
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+        let parts: Vec<_> = std::thread::scope(|scope| {
+            let read = &read;
+            let handles: Vec<_> = paths.chunks(paths.len().div_ceil(workers).max(1)).map(|slice| scope.spawn(move || read(slice))).collect();
+            let stopped = |_| (Vec::new(), Some(Error::format("the heroes' files", "reading them stopped unexpectedly")));
+            handles.into_iter().map(|handle| handle.join().unwrap_or_else(stopped)).collect()
         });
         let mut by_hero = FxHashMap::with_capacity_and_hasher(paths.len(), hash::FxBuildHasher);
-        for chunk in chunks {
-            for (hero, info) in chunk {
-                by_hero.insert(hero, info);
-            }
+        let mut unread = None;
+        for (parsed, error) in parts {
+            by_hero.extend(parsed);
+            unread = unread.or(error);
         }
-        HeroFiles { by_hero }
+        (HeroFiles { by_hero }, unread)
     }
 
     pub(crate) fn load_hero(&mut self, archive: &Archive, open: &OpenFiles, hero: &str) -> bool {
@@ -140,9 +118,7 @@ impl HeroFiles {
     pub fn add(&mut self, file: &[u8]) {
         let mut parsed = Vec::new();
         parse_hero_entries(file, &mut parsed);
-        for (hero, info) in parsed {
-            self.by_hero.insert(hero, info);
-        }
+        self.by_hero.extend(parsed);
     }
 
     pub fn of(&self, hero: &str) -> Option<&HeroFile> {
@@ -189,25 +165,21 @@ impl HeroFiles {
         };
         self.of(hero)?.models.get(size).map(String::as_str)
     }
-
-    pub fn len(&self) -> usize {
-        self.by_hero.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_hero.is_empty()
-    }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct UnitFiles {
     models: FxHashMap<String, String>,
 }
 
-impl std::fmt::Debug for UnitFiles {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UnitFiles").field("models", &self.models).finish()
+pub(crate) fn read_text(archive: &Archive, path: &str, open: &OpenFiles) -> Result<Option<Vec<u8>>> {
+    let file = archive.read_keeping_open(path, open)?;
+    if let (Some(file), Some(entry)) = (&file, archive.find(path))
+        && hash::crc32(file) != entry.crc()
+    {
+        return Err(Error::format(path, "the file is damaged: its checksum is not the one the game's archive lists"));
     }
+    Ok(file)
 }
 
 fn parse_hero_entries(file: &[u8], out: &mut Vec<(String, HeroFile)>) {
@@ -248,6 +220,8 @@ fn parse_hero_entries(file: &[u8], out: &mut Vec<(String, HeroFile)>) {
     }
 }
 
+const LANES: [&str; 3] = ["_top", "_mid", "_bot"];
+
 impl UnitFiles {
     pub fn read(archive: &Archive) -> UnitFiles {
         let mut files = UnitFiles::default();
@@ -273,6 +247,13 @@ impl UnitFiles {
     }
 
     pub fn model(&self, unit: &str) -> Option<&str> {
+        self.with_or_without_npc(unit).or_else(|| {
+            let key = unit.trim().to_ascii_lowercase();
+            LANES.into_iter().find_map(|lane| self.with_or_without_npc(key.strip_suffix(lane)?))
+        })
+    }
+
+    fn with_or_without_npc(&self, unit: &str) -> Option<&str> {
         let key = unit.trim().to_ascii_lowercase();
         if let Some(model) = self.resolve(&key) {
             return Some(model);
@@ -305,7 +286,7 @@ impl UnitFiles {
         if let Some(model) = lookup(key) {
             return Some(model);
         }
-        for lane in ["_top", "_mid", "_bot"] {
+        for lane in LANES {
             if let Some(base) = key.strip_suffix(lane)
                 && let Some(model) = lookup(base)
             {
@@ -319,25 +300,13 @@ impl UnitFiles {
         if let Some(base) = stripped.strip_suffix("_scepter") && let Some(model) = lookup(base) {
             return Some(model);
         }
-        if let Some(base) = key.replace("_greater_", "_").ne(key).then(|| key.replace("_greater_", "_"))
-            && let Some(model) = lookup(&base)
-        {
+        if let Some(model) = lookup(&key.replace("_greater_", "_")) {
             return Some(model);
         }
-        if matches!(key, "npc_dota_eidolon" | "npc_dota_greater_eidolon" | "npc_dota_dire_eidolon")
-            || matches!(stripped, "npc_dota_eidolon" | "npc_dota_greater_eidolon" | "npc_dota_dire_eidolon")
-        {
+        if matches!(stripped, "npc_dota_eidolon" | "npc_dota_greater_eidolon" | "npc_dota_dire_eidolon") {
             return lookup("npc_dota_lesser_eidolon");
         }
         None
-    }
-
-    pub fn len(&self) -> usize {
-        self.models.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.models.is_empty()
     }
 }
 
@@ -445,7 +414,7 @@ pub(crate) mod tests {
         assert_eq!(files.place(JUGG, "weapon_persona_1"), Some(2));
         assert_eq!(files.place(JUGG, "back"), None);
         assert!(files.has_slot(JUGG, "head") && !files.has_slot(JUGG, "back"));
-        assert_eq!(files.len(), 1);
+        assert_eq!(files.by_hero.len(), 1);
     }
 
     #[test]
@@ -509,7 +478,7 @@ pub(crate) mod tests {
         for odd in ["", "\"DOTAHeroes\" { \"npc_dota_hero_axe\" { \"ItemSlots\" { ", "\"Something\" { }", "\"DOTAHeroes\" { \"npc_dota_hero_axe\" { } }"] {
             files.add(odd.as_bytes());
         }
-        assert!(files.is_empty());
+        assert!(files.by_hero.is_empty());
     }
 
     #[test]
@@ -531,7 +500,7 @@ pub(crate) mod tests {
 "#;
         let mut units = UnitFiles::default();
         units.add(txt.as_bytes());
-        assert_eq!(units.len(), 10);
+        assert_eq!(units.models.len(), 10);
         assert_eq!(units.model("npc_dota_phoenix_sun"), Some("models/heroes/phoenix/phoenix_egg.vmdl"));
         assert_eq!(units.model("npc_dota_lycan_wolf"), Some("models/heroes/lycan/summon_wolves.vmdl"));
         assert_eq!(units.model("npc_dota_venomancer_plague_ward_1"), Some("models/heroes/venomancer/venomancer_ward.vmdl"));
@@ -560,7 +529,7 @@ pub(crate) mod tests {
 "#;
         let mut units = UnitFiles::default();
         units.add(txt.as_bytes());
-        assert_eq!(units.len(), 6);
+        assert_eq!(units.models.len(), 6);
         assert_eq!(units.model("dota_goodguys_tower4_top"), Some("models/props_structures/tower_good.vmdl"));
         assert_eq!(units.model("dota_goodguys_tower4_bot"), Some("models/props_structures/tower_good.vmdl"));
         assert_eq!(units.model("dota_badguys_tower4_top"), Some("models/props_structures/tower_bad.vmdl"));
@@ -570,6 +539,38 @@ pub(crate) mod tests {
         assert_eq!(units.model("npc_dota_badguys_custom_fort"), Some("models/props_structures/dire_fort.vmdl"));
         assert_eq!(units.model("dota_death_prophet_exorcism_spirit"), Some("models/heroes/death_prophet/death_prophet_ghost.vmdl"));
         assert_eq!(units.model("npc_dota_dire_eidolon2"), Some("models/heroes/enigma/eidelon.vmdl"));
+    }
+
+    #[test]
+    fn a_unit_named_with_a_lane_is_found_by_every_rule_and_the_closest_name_wins() {
+        let listed = [
+            "npc_dota_thinker", "dota_fort", "npc_dota_warlock_golem", "npc_dota_lesser_eidolon", "npc_dota_boar", "npc_dota_boar_top",
+            "npc_dota_tower", "npc_dota_tower2_top", "npc_dota_ward", "dota_ward2_top",
+        ];
+        let blocks: String = listed.iter().map(|unit| format!("\"{unit}\" {{ \"Model\" \"{unit}.vmdl\" }}\n")).collect();
+        let mut units = UnitFiles::default();
+        units.add(format!("\"DOTAUnits\" {{ {blocks} }}").as_bytes());
+        for (asked, found) in [
+            ("npc_dota_thinker2_top", Some("npc_dota_thinker")),
+            ("dota_thinker2_mid", Some("npc_dota_thinker")),
+            (" NPC_Dota_Thinker2_BOT ", Some("npc_dota_thinker")),
+            ("npc_dota_fort3_bot", Some("dota_fort")),
+            ("dota_warlock_golem_scepter_2_mid", Some("npc_dota_warlock_golem")),
+            ("npc_dota_greater_boar_bot", Some("npc_dota_boar")),
+            ("dota_dire_eidolon2_top", Some("npc_dota_lesser_eidolon")),
+            ("npc_dota_tower2_top", Some("npc_dota_tower2_top")),
+            ("dota_tower2_top", Some("npc_dota_tower2_top")),
+            ("npc_dota_tower2_mid", Some("npc_dota_tower")),
+            ("npc_dota_greater_boar_top", Some("npc_dota_boar_top")),
+            ("npc_dota_ward2_top", Some("dota_ward2_top")),
+            ("npc_dota_ward2_bot", Some("npc_dota_ward")),
+            ("npc_dota_thinker_top_mid", Some("npc_dota_thinker")),
+            ("npc_dota_thinker2_top_mid", None),
+            ("npc_dota_missing2_top", None),
+            ("_top", None),
+        ] {
+            assert_eq!(units.model(asked), found.map(|unit| format!("{unit}.vmdl")).as_deref(), "{asked}");
+        }
     }
 
     #[test]
@@ -585,10 +586,41 @@ pub(crate) mod tests {
         let packed: Vec<PackFile<'_>> = files.iter().map(|(p, d)| PackFile { path: p, data: d }).collect();
         let archive = Archive::from_bytes(std::path::PathBuf::from("pak01_dir.vpk"), vpk::build(&packed).unwrap()).unwrap();
         let heroes = HeroFiles::read(&archive);
-        assert_eq!(heroes.len(), 24);
+        assert_eq!(heroes.by_hero.len(), 24);
         assert_eq!(heroes.model("npc_dota_hero_test_0"), Some("models/heroes/t0/t0.vmdl"));
         assert_eq!(heroes.model("npc_dota_hero_test_23"), Some("models/heroes/t23/t23.vmdl"));
         assert_eq!(heroes.attribute("NPC_DOTA_HERO_TEST_12"), Some(Attribute::Strength));
+    }
+
+    #[test]
+    fn a_heros_file_that_cannot_be_read_is_told_and_one_that_valve_ships_broken_is_not() {
+        use crate::resource::tests::archive_with_unreadable;
+        use crate::vpk::PackFile;
+        for count in [3, 24] {
+            let path = |i: usize| format!("{HERO_FILES}npc_dota_hero_test_{i}.txt");
+            let text = |i: usize| format!("\"DOTAHeroes\" {{ \"npc_dota_hero_test_{i}\" {{ \"ItemSlots\" {{ \"0\" {{ \"SlotName\" \"weapon\" }} }} }} }}");
+            let mut files: Vec<(String, String)> = (0..count).map(|i| (path(i), text(i))).collect();
+            files[1].1.push('{');
+            let packed: Vec<PackFile<'_>> = files.iter().map(|(path, text)| PackFile { path, data: text.as_bytes() }).collect();
+            let read = |bytes: Vec<u8>| HeroFiles::read_all(&Archive::from_bytes("pak01_dir.vpk".into(), bytes).unwrap());
+
+            let healthy = archive_with_unreadable(&packed, &[]);
+            let (heroes, unread) = read(healthy.clone());
+            assert!(unread.is_none() && heroes.by_hero.len() == count - 1);
+
+            let (heroes, unread) = read(archive_with_unreadable(&packed, &[&path(2)]));
+            assert!(matches!(unread, Some(Error::Io { .. })));
+            assert!(heroes.by_hero.len() == count - 2 && heroes.of("npc_dota_hero_test_0").is_some(), "the others are read all the same");
+
+            let whole = files[2].1.as_bytes();
+            let at = healthy.windows(whole.len()).position(|part| part == whole).unwrap();
+            for (part, byte) in [(whole.len() - 1..whole.len(), b'{'), (0..whole.len(), 0)] {
+                let mut damaged = healthy.clone();
+                damaged[at..][part].fill(byte);
+                let (heroes, unread) = read(damaged);
+                assert!(matches!(unread, Some(Error::Format { .. })) && heroes.by_hero.len() == count - 2);
+            }
+        }
     }
 
     #[test]

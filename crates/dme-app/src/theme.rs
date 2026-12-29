@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -73,10 +74,16 @@ const DAY: Palette = Palette {
     bad: Color32::from_rgb(0xc2, 0x2f, 0x3f),
 };
 
+#[cfg(not(test))]
 static IS_DAY: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+thread_local!(static IS_DAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 pub fn is_day() -> bool {
-    IS_DAY.load(Ordering::Relaxed)
+    #[cfg(not(test))]
+    return IS_DAY.load(Ordering::Relaxed);
+    #[cfg(test)]
+    IS_DAY.get()
 }
 
 fn palette() -> &'static Palette {
@@ -295,7 +302,10 @@ pub fn han_font() -> Option<std::path::PathBuf> {
 
 pub fn apply(ctx: &egui::Context, theme: Theme) {
     let day = theme.is_day(ctx.system_theme());
+    #[cfg(not(test))]
     IS_DAY.store(day, Ordering::Relaxed);
+    #[cfg(test)]
+    IS_DAY.set(day);
     ctx.set_theme(if day { egui::Theme::Light } else { egui::Theme::Dark });
     ctx.all_styles_mut(|style| apply_style(style, day));
 }
@@ -495,6 +505,16 @@ mod tests {
         assert!(!Theme::System.is_day(None), "night where Windows does not say");
         assert_eq!(Theme::default(), Theme::Night);
         assert_eq!(serde_json::to_string(&Theme::System).unwrap(), "\"system\"");
+    }
+
+    #[test]
+    fn a_test_that_changes_the_look_changes_it_for_no_other() {
+        let ctx = egui::Context::default();
+        let good_elsewhere = || std::thread::spawn(good).join().unwrap();
+        apply(&ctx, Theme::Day);
+        assert_eq!((good(), good_elsewhere()), (DAY.good, NIGHT.good));
+        apply(&ctx, Theme::Night);
+        assert_eq!(good(), NIGHT.good);
     }
 
     #[test]

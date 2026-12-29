@@ -25,18 +25,18 @@ pub fn effects_for(ui: &mut Ui, catalog: Option<&Catalog>, current: &EffectsFor)
         ui.indent("chosen heroes", |ui| {
             ui.horizontal_wrapped(|ui| {
                 for hero in heroes {
-                    let name = catalog.every_hero.iter().find(|(id, _)| id.eq_ignore_ascii_case(hero)).map_or(hero.as_str(), |(_, name)| name.as_str());
+                    let name = catalog.any_hero(hero).map_or(hero.as_str(), |known| known.name.as_str());
                     let chip = ui.button(format!("{name}  ×")).on_hover_text(tr!(TakeOffList));
                     if chip.clicked() {
                         chosen = Some(EffectsFor::These(heroes.iter().filter(|other| *other != hero).cloned().collect()));
                     }
                 }
-                let others = catalog.every_hero.iter().filter(|(id, _)| !heroes.iter().any(|known| known.eq_ignore_ascii_case(id)));
+                let others = catalog.all_heroes().into_iter().filter(|hero| !heroes.iter().any(|known| known.eq_ignore_ascii_case(&hero.id)));
                 egui::ComboBox::from_id_salt("add a hero").selected_text(tr!(AddHero)).width(160.0).height(320.0).show_ui(ui, |ui| {
-                    for (id, name) in others {
-                        if ui.selectable_label(false, name.as_str()).clicked() {
+                    for hero in others {
+                        if ui.selectable_label(false, hero.name.as_str()).clicked() {
                             let mut more = heroes.clone();
-                            more.push(id.clone());
+                            more.push(hero.id.clone());
                             chosen = Some(EffectsFor::These(more));
                         }
                     }
@@ -79,45 +79,9 @@ pub fn graphics_api(ui: &mut Ui, current: GraphicsApi) -> Option<GraphicsApi> {
 }
 
 pub fn startup_tab(ui: &mut Ui, current: StartupTab) -> Option<StartupTab> {
-    const HIGH: f32 = 28.0;
-    let options = [
-        (StartupTab::Heroes, tr!(NavHeroes)),
-        (StartupTab::Draft, tr!(NavDraft)),
-        (StartupTab::Builds, tr!(NavBuilds)),
-    ];
-    let font = FontId::proportional(theme::SMALL + 0.5);
-    let galleys = options.map(|(_, label)| ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::text()));
-    let widths = [galleys[0].size().x + 24.0, galleys[1].size().x + 24.0, galleys[2].size().x + 24.0];
-    let total_w = widths[0] + widths[1] + widths[2] + 4.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(total_w, HIGH), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let round = CornerRadius::same(theme::ROUND);
-        ui.painter().rect_filled(rect, round, theme::card());
-        ui.painter().rect_stroke(rect, round, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
-    }
-    let mut asked = None;
-    let mut left = rect.left() + 2.0;
-    for (index, galley) in galleys.into_iter().enumerate() {
-        let (tab, _) = options[index];
-        let seg = Rect::from_min_size(pos2(left, rect.top() + 2.0), vec2(widths[index], HIGH - 4.0));
-        left += widths[index];
-        let response = ui.interact(seg, egui::Id::unique("startup_tab").with(index), Sense::click());
-        let chosen = tab == current;
-        if ui.is_rect_visible(seg) {
-            if chosen {
-                ui.painter().rect_filled(seg, CornerRadius::same(7), theme::accent().gamma_multiply(if theme::is_day() { 0.18 } else { 0.26 }));
-            } else if response.hovered() {
-                ui.painter().rect_filled(seg, CornerRadius::same(7), theme::text().gamma_multiply(0.08));
-            }
-            let ink = if chosen { theme::accent_text() } else { theme::text() };
-            let pos = seg.center() - galley.size() / 2.0;
-            ui.painter().galley_with_override_text_color(pos, galley, ink);
-        }
-        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !chosen {
-            asked = Some(tab);
-        }
-    }
-    asked
+    const TABS: [StartupTab; 3] = [StartupTab::Heroes, StartupTab::Draft, StartupTab::Builds];
+    let on = TABS.iter().position(|tab| *tab == current).unwrap_or(0);
+    widgets::halves(ui, "startup_tab", 28.0, [tr!(NavHeroes), tr!(NavDraft), tr!(NavBuilds)], None, on).map(|index| TABS[index])
 }
 
 pub fn heading(ui: &mut Ui, text: &str) {
@@ -137,14 +101,6 @@ pub struct PoolState {
     focus: bool,
     search_cache: HeroSearchCache,
 }
-
-impl PartialEq for PoolState {
-    fn eq(&self, other: &Self) -> bool {
-        self.extra == other.extra && self.choosing == other.choosing && self.search == other.search && self.focus == other.focus
-    }
-}
-
-impl Eq for PoolState {}
 
 impl PoolState {
     pub fn places(&self, heroes: usize) -> usize {
@@ -346,5 +302,33 @@ mod tests {
             state.one_more(3);
         }
         assert_eq!(state.places(3), POOL_MOST);
+    }
+
+    #[test]
+    fn a_click_chooses_the_page_to_start_with_where_it_is_another() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let tabs = [(StartupTab::Heroes, tr!(NavHeroes)), (StartupTab::Draft, tr!(NavDraft)), (StartupTab::Builds, tr!(NavBuilds))];
+        for (current, _) in tabs {
+            for (tab, words) in tabs {
+                let mut asked = None;
+                let mut frame = |events: Vec<egui::Event>| {
+                    let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 80.0)));
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| asked = asked.or(startup_tab(ui, current)));
+                    out.textures_delta.clear();
+                    out.shapes
+                };
+                let shapes = frame(Vec::new());
+                let at = shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == words => Some(text.visual_bounding_rect().center()),
+                    _ => None,
+                });
+                let at = at.expect("every page is there to choose");
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+                }
+                assert_eq!(asked, (tab != current).then_some(tab), "{tab:?} from {current:?}");
+            }
+        }
     }
 }

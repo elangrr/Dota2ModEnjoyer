@@ -6,21 +6,21 @@ mod rewrite;
 mod tests;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
 use crate::effects;
 use crate::error::{Error, Result};
-use crate::hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use crate::hash::{FxHashMap, FxHashSet};
 use crate::items::{self, AttachedEffect, Item, ItemsGame};
 use crate::kv::{self, Block, Pair, Value};
 use crate::trails;
 
 pub use persona::{PERSONA_SELECTOR, persona_takes_the_place_of};
-pub use placement::{EMPTY_MODEL, PRELOAD_PARTICLE_PREFIX, Placed, place_models, place_models_with};
-pub(crate) use rewrite::{as_text, replace_key, rewrite_pair, splice};
+pub use placement::{EMPTY_MODEL, PRELOAD_PARTICLE_PREFIX, Placed};
+pub(crate) use rewrite::{as_text, ends_with_ascii_ci, replace_key, rewrite_pair, splice};
 
 pub const HERO_EFFECT_SLOT: &str = "hero_effect";
 
@@ -34,7 +34,7 @@ pub(crate) fn is_generated_particle(path: &str) -> bool {
 use persona::{HERO_BASE, PERSONA_TYPE, Persona, personas};
 use rewrite::{
     Layout, SKIP_MODEL_COMBINE, Visual, Visuals, add_effects, as_written, event_texts, event_visuals, gem_blocks, is, parse_number, put_in_sockets, referenced_files,
-    with_looks, without_key, without_looks, write_block,
+    with_looks, without_looks, write_block, written_without,
 };
 
 pub const LOOKS: &[&str] = &[
@@ -220,7 +220,6 @@ pub struct Patched {
     pub bytes: Vec<u8>,
     pub changes: Vec<Change>,
     pub placed: Vec<Placed>,
-    pub(crate) bare: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,25 +278,12 @@ pub fn set_picks(game: &ItemsGame<'_>, hero: &str, set_key: &str, style: u32) ->
     Ok(SetPicks { picks, skipped })
 }
 
-pub fn patch_items_game(vanilla: &[u8], picks: &[Pick]) -> Result<Patched> {
-    patch(&ItemsGame::parse(vanilla)?, vanilla, picks)
-}
-
-pub fn patch<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick]) -> Result<Patched> {
-    patch_with(game, vanilla, picks, &|_, _| true)
-}
-
-pub fn patch_with<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], live: &dyn Fn(&str, &str) -> bool) -> Result<Patched> {
-    patch_for(game, vanilla, picks, live, &EffectsFor::Every)
-}
-
 pub struct Prepared {
     pub(crate) attached_particles: std::collections::BTreeSet<(u32, bool)>,
     pub(super) edits: Vec<ItemEdit>,
     pub(super) skip_combine_edits: Vec<ItemEdit>,
     pub changes: Vec<Change>,
     pub placed: Vec<Placed>,
-    pub preload_models: Vec<(String, Vec<String>)>,
     pub preload_particles: Vec<(String, String, Vec<String>)>,
     pub bodygroups: Vec<(String, Vec<(String, u32)>)>,
     pub hero_skins: Vec<(String, u32)>,
@@ -309,6 +295,8 @@ pub struct Prepared {
     pub(super) expected: Vec<Expected>,
     pub(super) places: Vec<(String, &'static str)>,
 }
+
+pub type BodyPatch = (Vec<(String, u32)>, Option<u32>);
 
 pub(super) struct ItemEdit {
     pub id: String,
@@ -555,14 +543,9 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
     } else {
         Vec::new()
     };
-    if emblem.is_some() {
+    if emblem.is_some() || trail.is_some() {
         for carrier in carriers.iter().filter(|carrier| reaches(carrier.hero)) {
-            plan_for(&mut plans, &mut plan_index, carrier.default, Some(carrier.hero)).emblem = true;
-        }
-    }
-    if trail.is_some() {
-        for carrier in carriers.iter().filter(|carrier| reaches(carrier.hero)) {
-            plan_for(&mut plans, &mut plan_index, carrier.default, Some(carrier.hero)).trail = true;
+            plan_for(&mut plans, &mut plan_index, carrier.default, Some(carrier.hero)).overlays = true;
         }
     }
     let mut hero_effect_changes: Vec<(usize, Change)> = Vec::with_capacity(hero_effects.len());
@@ -671,8 +654,8 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
         plan.effects.sort_by_key(|effects| effects.number);
         let gem = plan.look.as_ref().and_then(|look| look.effect);
         let carries = plan.hero.is_some() && reaches_all(default) && !for_all.is_empty();
-        let emblem = emblem.as_ref().filter(|_| plan.emblem);
-        let trail_pick = trail.filter(|_| plan.trail).map(|(_, kind, style)| (kind, style));
+        let emblem = emblem.as_ref().filter(|_| plan.overlays);
+        let trail_pick = trail.filter(|_| plan.overlays).map(|(_, kind, style)| (kind, style));
         let mut added = Vec::new();
         let mut blocks = None;
         if !plan.effects.is_empty()
@@ -705,19 +688,10 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
                     visuals.add(rewrite::made_block(&layout, &[("type", b"particle_create"), ("modifier", system)]));
                     continue;
                 }
-                let text = if block.get("style").is_some() {
-                    without_key(vanilla, pair, block, "style")
-                } else {
-                    vanilla[pair.start..pair.end].to_vec()
-                };
-                visuals.add(Visual::new(pair, text));
+                visuals.add(Visual::new(pair, written_without(vanilla, pair, "style")));
             }
             for pair in &plan.persona_visuals {
-                let text = match pair.value.as_block().filter(|b| b.get("style").is_some()) {
-                    Some(block) => without_key(vanilla, pair, block, "style"),
-                    None => vanilla[pair.start..pair.end].to_vec(),
-                };
-                visuals.add(Visual::new(pair, text));
+                visuals.add(Visual::new(pair, written_without(vanilla, pair, "style")));
             }
             added = add_effects(vanilla, &layout, &mut visuals, &plan.effects, arcana_level)?;
             let piece = gem.filter(|fx| {
@@ -791,7 +765,6 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
             changes.push((effects.index, change(&effects.slot, effects.item, effects.style, None, referenced_files(&added.text))));
         }
         expected.push(Expected {
-            id: default.id.to_string(),
             hero: plan.hero.clone(),
             slot: match &plan.look {
                 Some(look) => look.slot.clone(),
@@ -850,7 +823,6 @@ pub fn prepare_for<'a>(game: &ItemsGame<'a>, vanilla: &'a [u8], picks: &[Pick], 
         skip_combine_edits: Vec::new(),
         changes,
         placed: Vec::new(),
-        preload_models: Vec::new(),
         preload_particles: Vec::new(),
         bodygroups: Vec::new(),
         hero_skins: Vec::new(),
@@ -868,6 +840,17 @@ impl Prepared {
     pub(crate) fn world_item(&self, game: &ItemsGame<'_>, slot: &str) -> Option<&[u8]> {
         let default = game.default_item(None, slot)?;
         self.edits.iter().find(|edit| edit.id == default.id).map(|edit| edit.content.as_slice())
+    }
+
+    pub fn take_body_patches(&mut self) -> BTreeMap<String, BodyPatch> {
+        let mut patches: BTreeMap<String, BodyPatch> = BTreeMap::new();
+        for (hero, groups) in std::mem::take(&mut self.bodygroups) {
+            patches.entry(hero).or_default().0 = groups;
+        }
+        for (hero, skin) in std::mem::take(&mut self.hero_skins) {
+            patches.entry(hero).or_default().1 = Some(skin);
+        }
+        patches
     }
 
     pub(crate) fn set_world_item(&mut self, game: &ItemsGame<'_>, slot: &str, content: Vec<u8>) {
@@ -917,7 +900,6 @@ impl Prepared {
 
         let wrong = |detail: String| Error::format("the edited item database", detail);
         let mut edited_blocks: Vec<(&str, Block<'_>)> = Vec::with_capacity(pairs.len());
-        let mut block_by_id: FxHashMap<&str, Block<'_>> = FxHashMap::with_capacity_and_hasher(pairs.len(), FxBuildHasher);
 
         for ((edit, expected), range) in pairs.iter().zip(new_ranges) {
             if range.start == 0 || range.end >= bytes.len() || bytes[range.start - 1] != b'{' || bytes[range.end] != b'}' {
@@ -931,10 +913,9 @@ impl Prepared {
             match expected {
                 Some(expected) => {
                     if !check_edited_item(before, original, block, expected) {
-                        return Err(wrong(format!("item {} did not come out as intended", expected.id)));
+                        return Err(wrong(format!("item {} did not come out as intended", edit.id)));
                     }
                     edited_blocks.push((edit.id.as_str(), block));
-                    block_by_id.insert(edit.id.as_str(), block);
                 }
                 None => {
                     if !check_skip_combine_item(original, block) {
@@ -946,18 +927,14 @@ impl Prepared {
 
         for (id, key) in &self.places {
             let expected = before.item(id).and_then(|item| item.block.str(key));
-            let actual = block_by_id
-                .get(id.as_str())
-                .copied()
-                .or_else(|| before.item(id).map(|item| item.block))
-                .and_then(|block| block.str(key));
+            let actual = edited_blocks.iter().find(|(edited, _)| edited == id).and_then(|(_, block)| block.str(key));
             if actual != expected {
                 return Err(wrong(format!("item {id} does not name its default model after placement")));
             }
         }
 
         let swaps = if collect_sounds { crate::sounds::swaps_in_blocks(before, &edited_blocks) } else { Vec::new() };
-        Ok((Patched { bytes, changes: self.changes, placed: self.placed, bare: self.bare }, swaps))
+        Ok((Patched { bytes, changes: self.changes, placed: self.placed }, swaps))
     }
 }
 
@@ -967,8 +944,7 @@ struct Plan<'g, 'a> {
     look: Option<Look<'g, 'a>>,
     effects: Vec<Effects<'g, 'a>>,
     extra_effects: Vec<(&'g AttachedEffect<'a>, u32)>,
-    emblem: bool,
-    trail: bool,
+    overlays: bool,
     bare: bool,
     persona_base: bool,
     persona_visuals: Vec<Pair<'a>>,
@@ -984,8 +960,7 @@ fn plan_for<'p, 'g, 'a>(plans: &'p mut Vec<Plan<'g, 'a>>, index: &mut FxHashMap<
             look: None,
             effects: Vec::new(),
             extra_effects: Vec::new(),
-            emblem: false,
-            trail: false,
+            overlays: false,
             bare: false,
             persona_base: false,
             persona_visuals: Vec::new(),
@@ -1183,7 +1158,6 @@ pub(super) struct Effects<'g, 'a> {
 }
 
 pub(super) struct Expected {
-    pub id: String,
     pub hero: Option<String>,
     pub slot: String,
     pub model: Option<String>,
@@ -1216,7 +1190,7 @@ fn check_edited_item(before: &ItemsGame<'_>, original: &Item<'_>, block: Block<'
                 } else if model.is_none() && is(pair.key, "model_player") {
                     model = as_text(value);
                 } else if is(pair.key, "used_by_heroes") {
-                    heroes.extend(as_text(value).filter(|h| is_hero_id(h)));
+                    heroes.extend(as_text(value).filter(|h| items::is_hero_id(h)));
                 }
             }
             Value::Block(inner) => {
@@ -1225,7 +1199,7 @@ fn check_edited_item(before: &ItemsGame<'_>, original: &Item<'_>, block: Block<'
                     for hp in inner.pairs() {
                         if hp.value.as_str().is_some_and(|v| v != b"0")
                             && let Some(h) = as_text(hp.key)
-                            && is_hero_id(h)
+                            && items::is_hero_id(h)
                         {
                             heroes.push(h);
                         }
@@ -1243,21 +1217,18 @@ fn check_edited_item(before: &ItemsGame<'_>, original: &Item<'_>, block: Block<'
         return false;
     }
 
-    let still_the_default = before
-        .default_item(expected.hero.as_deref(), &expected.slot)
-        .is_some_and(|default| default.id == expected.id)
-        && match expected.hero.as_deref() {
-            Some(_) => own_slot.map_or(original.own_slot.is_none(), |s| s.eq_ignore_ascii_case(&expected.slot)),
-            None => {
-                let base_preserved = own_baseitem == original.block.str("baseitem").and_then(as_text);
-                let orig_own_is_world = original.own_slot.is_some_and(|s| before.world_slot_name(s).is_some());
-                let slot_preserved = match own_slot.filter(|s| before.world_slot_name(s).is_some()) {
-                    Some(s) => s.eq_ignore_ascii_case(&expected.slot),
-                    None => !orig_own_is_world,
-                };
-                base_preserved && slot_preserved
-            }
-        };
+    let still_the_default = match expected.hero {
+        Some(_) => own_slot.map_or(original.own_slot.is_none(), |s| s.eq_ignore_ascii_case(&expected.slot)),
+        None => {
+            let base_preserved = own_baseitem == original.block.str("baseitem").and_then(as_text);
+            let orig_own_is_world = original.own_slot.is_some_and(|s| before.world_slot_name(s).is_some());
+            let slot_preserved = match own_slot.filter(|s| before.world_slot_name(s).is_some()) {
+                Some(s) => s.eq_ignore_ascii_case(&expected.slot),
+                None => !orig_own_is_world,
+            };
+            base_preserved && slot_preserved
+        }
+    };
     if !still_the_default {
         return false;
     }
@@ -1302,10 +1273,4 @@ fn check_skip_combine_item(original: &Item<'_>, block: Block<'_>) -> bool {
         .and_then(|vis| vis.str(SKIP_MODEL_COMBINE))
         .is_some_and(|val| val.trim_ascii() == b"1");
     name_ok && skip_ok
-}
-
-fn is_hero_id(text: &str) -> bool {
-    const PREFIX: &str = "npc_dota_hero_";
-    text.len() > PREFIX.len()
-        && text.get(..PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
 }

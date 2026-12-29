@@ -194,19 +194,11 @@ fn parse_plural_number(bytes: &[u8]) -> f64 {
 }
 
 pub fn number(value: f64, digits: usize) -> String {
-    let written = format!("{value:.digits$}");
-    match current().decimal {
-        '.' => written,
-        other => written.replace('.', &other.to_string()),
-    }
+    format!("{value:.digits$}").replace('.', &current().decimal.to_string())
 }
 
 pub fn signed(value: f32) -> String {
-    let written = format!("{value:+.1}");
-    match current().decimal {
-        '.' => written,
-        other => written.replace('.', &other.to_string()),
-    }
+    format!("{value:+.1}").replace('.', &current().decimal.to_string())
 }
 
 pub fn for_windows(preferred: &[String], offered: impl Fn(&Language) -> bool) -> &'static Language {
@@ -373,6 +365,11 @@ mod tests {
         assert_eq!(ready(3), "3 предмета готовы. Нажмите «Играть».");
         assert_eq!(ready(21), "21 предмет готов. Нажмите «Играть».");
         assert_eq!(ready(25), "25 предметов готовы. Нажмите «Играть».");
+        let restored = |count: usize, gone: usize| fill_in(russian, text_in(russian, T::RecentBackWithout), &[("count", &count), ("gone", &gone)]);
+        assert_eq!(restored(1, 1), "Восстановлен 1 предмет. Пропущен 1 недоступный предмет.");
+        assert_eq!(restored(3, 5), "Восстановлено 3 предмета. Пропущено 5 недоступных предметов.");
+        assert_eq!(restored(11, 2), "Восстановлено 11 предметов. Пропущено 2 недоступных предмета.");
+        assert_eq!(fill_in(russian, text_in(russian, T::RecentBack), &[("count", &21)]), "Восстановлен 21 предмет.");
     }
 
     #[test]

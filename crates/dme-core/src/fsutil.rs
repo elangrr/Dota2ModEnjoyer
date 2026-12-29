@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ const PAUSE: Duration = Duration::from_millis(200);
 const LONG_PATH_THRESHOLD: usize = 240;
 
 #[cfg(windows)]
-pub(crate) fn long_path(path: &Path) -> Cow<'_, Path> {
+pub fn long_path(path: &Path) -> Cow<'_, Path> {
     if path.as_os_str().len() < LONG_PATH_THRESHOLD || !path.is_absolute() {
         return Cow::Borrowed(path);
     }
@@ -24,7 +24,7 @@ pub(crate) fn long_path(path: &Path) -> Cow<'_, Path> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn long_path(path: &Path) -> Cow<'_, Path> {
+pub fn long_path(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
@@ -41,9 +41,7 @@ fn extend_windows_path(path: &Path) -> Option<PathBuf> {
             return None;
         }
         Prefix::Disk(drive) => {
-            out.push(r"\\?\");
-            let drive = [drive, b':'];
-            out.push(std::str::from_utf8(&drive).ok()?);
+            out.push(format!(r"\\?\{}:", char::from(drive)));
         }
         Prefix::UNC(server, share) => {
             out.push(r"\\?\UNC\");
@@ -127,25 +125,14 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic_with(path, |out| out.write_all(bytes))
-}
-
-pub fn write_atomic_with<T>(path: &Path, mut write: impl FnMut(&mut BufWriter<File>) -> std::io::Result<T>) -> Result<T> {
     let tmp = temp_sibling(path);
     let tmp_io = long_path(&tmp);
     let written = patiently(|| {
-        let file = match File::create(tmp_io.as_ref()) {
-            Ok(file) => file,
-            Err(err) if is_access_denied(&err) && clear_readonly_io(tmp_io.as_ref()) => File::create(tmp_io.as_ref())?,
-            Err(err) => return Err(err),
-        };
-        let mut out = BufWriter::with_capacity(256 * 1024, file);
-        let value = write(&mut out)?;
-        out.flush()?;
-        out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()?;
-        Ok(value)
+        let mut file = clearing_readonly(|| File::create(tmp_io.as_ref()), || clear_readonly_io(tmp_io.as_ref()))?;
+        file.write_all(bytes)?;
+        file.sync_all()
     })
-    .and_then(|value| rename_patiently(&tmp, path).map(|()| value));
+    .and_then(|()| rename_patiently(&tmp, path));
     if written.is_err() {
         let _ = remove_file_patiently(&tmp);
     }
@@ -165,13 +152,7 @@ pub fn create_dir_all(path: &Path) -> Result<()> {
 
 pub fn remove_dir_all_if_exists(path: &Path) -> Result<bool> {
     let target = long_path(path);
-    match patiently(|| match fs::remove_dir_all(target.as_ref()) {
-        Ok(()) => Ok(()),
-        Err(err) if is_access_denied(&err) && clear_readonly_recursive(target.as_ref()) => {
-            fs::remove_dir_all(target.as_ref())
-        }
-        Err(err) => Err(err),
-    }) {
+    match patiently(|| clearing_readonly(|| fs::remove_dir_all(target.as_ref()), || clear_readonly_recursive(target.as_ref()))) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(Error::io("delete folder", path, e)),
@@ -181,24 +162,22 @@ pub fn remove_dir_all_if_exists(path: &Path) -> Result<bool> {
 pub(crate) fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
     let from_io = long_path(from);
     let to_io = long_path(to);
-    patiently(|| match fs::rename(from_io.as_ref(), to_io.as_ref()) {
-        Ok(()) => Ok(()),
-        Err(err) if is_access_denied(&err) && (clear_readonly_io(to_io.as_ref()) | clear_readonly_io(from_io.as_ref())) => {
-            fs::rename(from_io.as_ref(), to_io.as_ref())
-        }
-        Err(err) => Err(err),
-    })
+    patiently(|| clearing_readonly(
+        || fs::rename(from_io.as_ref(), to_io.as_ref()),
+        || clear_readonly_io(to_io.as_ref()) | clear_readonly_io(from_io.as_ref()),
+    ))
 }
 
 pub(crate) fn remove_file_patiently(path: &Path) -> std::io::Result<()> {
     let target = long_path(path);
-    patiently(|| match fs::remove_file(target.as_ref()) {
-        Ok(()) => Ok(()),
-        Err(err) if is_access_denied(&err) && clear_readonly_io(target.as_ref()) => {
-            fs::remove_file(target.as_ref())
-        }
-        Err(err) => Err(err),
-    })
+    patiently(|| clearing_readonly(|| fs::remove_file(target.as_ref()), || clear_readonly_io(target.as_ref())))
+}
+
+fn clearing_readonly<T>(work: impl Fn() -> std::io::Result<T>, clear: impl Fn() -> bool) -> std::io::Result<T> {
+    match work() {
+        Err(error) if is_access_denied(&error) && clear() => work(),
+        done => done,
+    }
 }
 
 fn is_access_denied(error: &std::io::Error) -> bool {
@@ -258,7 +237,7 @@ pub(crate) fn patiently<T>(mut work: impl FnMut() -> std::io::Result<T>) -> std:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -290,7 +269,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn hold(path: &Path, for_how_long: Duration) -> std::thread::JoinHandle<()> {
+    pub(crate) fn hold(path: &Path, for_how_long: Duration) -> std::thread::JoinHandle<()> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
         let file = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
@@ -365,6 +344,28 @@ mod tests {
 
         assert!(remove_dir_all_if_exists(&folder).unwrap());
         assert!(!folder.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_readonly_file_can_be_renamed_over_another_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("pak01_dir.vpk.dme-new"), dir.path().join("pak01_dir.vpk"));
+        for file in [&from, &to] {
+            fs::write(file, file.as_os_str().as_encoded_bytes()).unwrap();
+            let mut perms = fs::metadata(file).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(file, perms).unwrap();
+        }
+        rename_patiently(&from, &to).unwrap();
+        assert_eq!(read(&to).unwrap(), from.as_os_str().as_encoded_bytes());
+        assert!(!fs::metadata(&to).unwrap().permissions().readonly(), "the mark of either file is gone");
+
+        let mut perms = fs::metadata(&to).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&to, perms).unwrap();
+        remove_file_patiently(&to).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[cfg(windows)]

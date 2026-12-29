@@ -127,9 +127,7 @@ fn is_under(path: &Path, root: &Path) -> bool {
                 (None, _) => return true,
                 (Some(_), None) => return false,
                 (Some(r), Some(p)) => {
-                    if r.as_os_str() != p.as_os_str()
-                        && r.as_os_str().to_string_lossy().to_lowercase() != p.as_os_str().to_string_lossy().to_lowercase()
-                    {
+                    if r.as_os_str().to_string_lossy().to_lowercase() != p.as_os_str().to_string_lossy().to_lowercase() {
                         return false;
                     }
                 }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use dme_core::dota::DotaInstall;
 use dme_core::heroes::HERO_FILES;
 use dme_core::items::{self, EFFECTS_MARK as MARK, Item, ItemsGame};
@@ -8,7 +8,7 @@ use dme_core::kv::{self, Block};
 use dme_core::vpk::{Archive, OpenFiles};
 use dme_core::{catalog, pictures};
 
-use super::{Counter, ITEMS_GAME};
+use super::Counter;
 
 const SLOT_PREFIX: &str = "ability_effects_";
 
@@ -26,10 +26,9 @@ struct HeroSlot {
 }
 
 pub fn effects(dota: &DotaInstall) -> Result<()> {
-    let archive = Archive::open(&dota.game_archive())?;
-    let bytes = archive.read(ITEMS_GAME)?.with_context(|| format!("{ITEMS_GAME} is not in the game's archive"))?;
+    let (archive, bytes) = crate::open_game_archive_and_items(dota)?;
     let game = ItemsGame::parse(&bytes)?;
-    let names = catalog::read_names(&archive, "english");
+    let names = catalog::read_names(&archive);
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
 
     let (hero_slots, hero_files) = hero_slots(&archive)?;
@@ -85,7 +84,7 @@ pub fn effects(dota: &DotaInstall) -> Result<()> {
         by_heroes.add(format!("{} heroes", item.heroes.len()).as_bytes());
         let worn = game.slot(item).unwrap_or_else(|| "(none)".to_string());
         by_worn_slot.add(worn.as_bytes());
-        with_styles += usize::from(item.styles().len() > 1);
+        with_styles += usize::from(item.styles_to_choose().len() > 1);
         pickable_now += usize::from(item.heroes.iter().any(|hero| game.default_item(Some(hero), &worn).is_some()));
         let persona = worn.contains("persona");
         if persona {
@@ -147,7 +146,7 @@ pub fn effects(dota: &DotaInstall) -> Result<()> {
             }
             if icons.iter().any(|icon| icon.eq_ignore_ascii_case(&slot.text)) {
                 icon_agrees += 1;
-            } else if icon_differs.len() < 8 {
+            } else {
                 icon_differs.push(format!("{} {}: the slot is {:?}, the item's icons are for {icons:?}", items::hero_short_name(hero), item.id, slot.text));
             }
         }
@@ -169,7 +168,7 @@ pub fn effects(dota: &DotaInstall) -> Result<()> {
         println!("  {line}");
     }
     println!("items whose marked icon is for the ability the slot names: {icon_agrees}; for another: {}", icon_differs.len());
-    for line in &icon_differs {
+    for line in icon_differs.iter().take(8) {
         println!("  {line}");
     }
 

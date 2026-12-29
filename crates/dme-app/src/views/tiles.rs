@@ -61,12 +61,9 @@ pub struct Tile<'a> {
     pub band: Option<Color32>,
     pub picked: bool,
     pub faint: bool,
-    pub warning: Option<&'a str>,
-    pub detail: Option<&'a Detail<'a>>,
     pub mark: Option<Color32>,
 }
 
-#[derive(Default)]
 pub struct Detail<'a> {
     pub rarity: Option<(&'a str, Color32)>,
     pub looks: Vec<(&'a str, Option<&'a str>)>,
@@ -82,15 +79,7 @@ pub fn tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>) -
         return card(ui, pictures, look, tile);
     }
     let (response, name_cut_short) = draw_tile(ui, pictures, look, tile, false);
-    if let Some(detail) = tile.detail {
-        return response.on_hover_ui(|ui| larger_look(ui, pictures, look, tile, detail));
-    }
-    match (tile.warning, name_cut_short) {
-        (Some(warning), true) => response.on_hover_text(format!("{}\n\n{warning}", tile.name)),
-        (Some(warning), false) => response.on_hover_text(warning),
-        (None, true) => response.on_hover_text(tile.name),
-        (None, false) => response,
-    }
+    if name_cut_short { response.on_hover_text(tile.name) } else { response }
 }
 
 pub fn tile_with<'a>(
@@ -129,7 +118,7 @@ fn draw_tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>, 
         if let Some(color) = tile.band {
             rarity_band(&painter, well, color, 5);
         }
-        if has_warning || tile.warning.is_some() {
+        if has_warning {
             warning_mark(&painter, pos2(well.left() + 13.0, well.top() + 13.0));
         }
         if let Some(color) = tile.mark {
@@ -272,7 +261,7 @@ fn larger_look(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>
             }
         });
     }
-    if let Some(warning) = detail.warning.as_deref().or(tile.warning) {
+    if let Some(warning) = &detail.warning {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(warning).size(theme::SMALL).color(theme::warn()));
     }

@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, SystemTime};
 
@@ -25,7 +25,6 @@ use crate::lang::words::CatalogWords;
 const WATCH: Duration = Duration::from_millis(1500);
 const LOOK_AGAIN: u32 = 6;
 
-#[allow(dead_code, reason = "adopted by app-shell to move shop_builds generation off the UI thread")]
 pub(crate) struct ShopBuildsInput {
     pub builds: Arc<Builds>,
     pub texts: Arc<GameTexts>,
@@ -143,7 +142,6 @@ pub struct Worker {
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
     latest_load_gen: Arc<AtomicU64>,
-    has_load_gen: Arc<AtomicBool>,
     spawn_error: Option<String>,
     told_gone: Cell<bool>,
 }
@@ -153,20 +151,26 @@ impl Worker {
         let (jobs, job_inbox) = mpsc::channel();
         let (reply_outbox, replies) = mpsc::channel();
         let latest_load_gen = Arc::new(AtomicU64::new(0));
-        let has_load_gen = Arc::new(AtomicBool::new(false));
-        let (gen_for_thread, has_gen_for_thread) = (Arc::clone(&latest_load_gen), Arc::clone(&has_load_gen));
+        let gen_for_thread = Arc::clone(&latest_load_gen);
         let spawn_error = std::thread::Builder::new()
             .name("game files".to_string())
-            .spawn(move || run(&engine, &job_inbox, &reply_outbox, &ctx, &gen_for_thread, &has_gen_for_thread))
+            .spawn(move || run(&engine, &job_inbox, &reply_outbox, &ctx, &gen_for_thread))
             .err()
             .map(|error| error.to_string());
-        Worker { jobs, replies, latest_load_gen, has_load_gen, spawn_error, told_gone: Cell::new(false) }
+        Worker { jobs, replies, latest_load_gen, spawn_error, told_gone: Cell::new(false) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_a_test() -> (Worker, Receiver<Job>, Sender<Reply>) {
+        let (jobs, job_inbox) = mpsc::channel();
+        let (reply_outbox, replies) = mpsc::channel();
+        let worker = Worker { jobs, replies, latest_load_gen: Arc::default(), spawn_error: None, told_gone: Cell::new(false) };
+        (worker, job_inbox, reply_outbox)
     }
 
     pub fn send(&self, job: Job) {
         if let Job::Load { generation, .. } = &job {
             self.latest_load_gen.store(*generation, Ordering::Release);
-            self.has_load_gen.store(true, Ordering::Release);
         }
         let _ = self.jobs.send(job);
     }
@@ -234,8 +238,8 @@ fn status_files_stamp(engine: &Engine) -> StatusFilesStamp {
     }
 }
 
-fn is_stale_load(latest_load_gen: &AtomicU64, has_load_gen: &AtomicBool, generation: u64) -> bool {
-    has_load_gen.load(Ordering::Acquire) && latest_load_gen.load(Ordering::Acquire) != generation
+fn is_stale_load(latest_load_gen: &AtomicU64, generation: u64) -> bool {
+    latest_load_gen.load(Ordering::Acquire) != generation
 }
 
 fn tell_state(
@@ -266,7 +270,6 @@ fn run(
     replies: &Sender<Reply>,
     ctx: &egui::Context,
     latest_load_gen: &AtomicU64,
-    has_load_gen: &AtomicBool,
 ) {
     let mut last_state: Option<GameState> = None;
     let mut last_stamp: Option<StatusFilesStamp> = None;
@@ -275,20 +278,15 @@ fn run(
 
     let mut pending_job: Option<Job> = None;
     let mut disconnected = false;
-    let mut initial_status: Option<(StatusFilesStamp, GameState)> = None;
     std::thread::scope(|scope| {
-        let status_task = scope.spawn(|| {
-            let stamp = status_files_stamp(engine);
-            let status = catch_unwind(AssertUnwindSafe(|| engine.status())).ok()?.ok()?;
-            let mut state: GameState = status.into();
-            state.archive_stamp = stamp.game_archive;
-            let _ = replies.send(Reply::Game(state.clone()));
-            ctx.request_repaint();
-            Some((stamp, state))
+        let first_look = scope.spawn(|| {
+            if tell_state(engine, replies, &mut last_state, &mut last_stamp) {
+                ctx.request_repaint();
+            }
         });
         match jobs.recv_timeout(Duration::from_millis(200)) {
             Ok(Job::Load { ui_language, game_language, generation, force_fresh }) => {
-                if !is_stale_load(latest_load_gen, has_load_gen, generation) {
+                if !is_stale_load(latest_load_gen, generation) {
                     let outcome = guarded(engine, "reading the game's files", || load(engine, ui_language, &game_language, &loaded_archive, force_fresh));
                     if let Ok(loaded) = &outcome {
                         cache_loaded_archive(loaded, &mut loaded_archive);
@@ -301,14 +299,10 @@ fn run(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => disconnected = true,
         }
-        initial_status = status_task.join().ok().flatten();
+        let _ = first_look.join();
     });
     if disconnected {
         return;
-    }
-    if let Some((stamp, state)) = initial_status {
-        last_stamp = Some(stamp);
-        last_state = Some(state);
     }
 
     loop {
@@ -318,7 +312,7 @@ fn run(
         };
         match next {
             Ok(Job::Load { ui_language, game_language, generation, force_fresh }) => {
-                if is_stale_load(latest_load_gen, has_load_gen, generation) {
+                if is_stale_load(latest_load_gen, generation) {
                     continue;
                 }
                 let outcome = guarded(engine, "reading the game's files", || load(engine, ui_language, &game_language, &loaded_archive, force_fresh));
@@ -527,7 +521,6 @@ mod tests {
             jobs,
             replies,
             latest_load_gen: Arc::new(AtomicU64::new(0)),
-            has_load_gen: Arc::new(AtomicBool::new(false)),
             spawn_error: None,
             told_gone: Cell::new(false),
         };
@@ -541,7 +534,6 @@ mod tests {
             jobs: jobs2,
             replies: replies2,
             latest_load_gen: Arc::new(AtomicU64::new(0)),
-            has_load_gen: Arc::new(AtomicBool::new(false)),
             spawn_error: Some("resource exhausted".to_string()),
             told_gone: Cell::new(false),
         };
@@ -558,10 +550,7 @@ mod tests {
         let (mut last_state, mut last_stamp) = (None, None);
 
         assert!(tell_state(&engine, &tx, &mut last_state, &mut last_stamp), "first call sends state");
-        let first = match rx.try_recv().unwrap() {
-            Reply::Game(state) => state,
-            _ => panic!("expected Reply::Game"),
-        };
+        let Reply::Game(first) = rx.try_recv().unwrap() else { panic!("expected Reply::Game") };
         assert_eq!(first.build, "7035");
 
         assert!(!tell_state(&engine, &tx, &mut last_state, &mut last_stamp));
@@ -578,10 +567,7 @@ mod tests {
         std::fs::write(engine.dota.steam_inf(), "ClientVersion=7036\nVersionDate=Dec 2 2026\n").unwrap();
         assert_ne!(status_files_stamp(&engine), stamp_before);
         assert!(tell_state(&engine, &tx, &mut last_state, &mut last_stamp));
-        let second = match rx.try_recv().unwrap() {
-            Reply::Game(state) => state,
-            _ => panic!("expected Reply::Game"),
-        };
+        let Reply::Game(second) = rx.try_recv().unwrap() else { panic!("expected Reply::Game") };
         assert_eq!(second.build, "7036");
         assert_ne!(first, second);
 
@@ -601,12 +587,8 @@ mod tests {
 
     #[test]
     fn obsolete_queued_load_generations_are_skipped() {
-        let latest = AtomicU64::new(0);
-        let has = AtomicBool::new(false);
-        assert!(!is_stale_load(&latest, &has, 1));
-        latest.store(2, Ordering::Release);
-        has.store(true, Ordering::Release);
-        assert!(is_stale_load(&latest, &has, 1));
-        assert!(!is_stale_load(&latest, &has, 2));
+        let latest = AtomicU64::new(2);
+        assert!(is_stale_load(&latest, 1));
+        assert!(!is_stale_load(&latest, 2));
     }
 }

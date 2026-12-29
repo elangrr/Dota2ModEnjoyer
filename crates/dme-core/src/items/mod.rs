@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
 
 use crate::error::{Error, Result};
 use crate::hash::{self, FxBuildHasher, FxHashMap, FxHashSet};
@@ -13,29 +12,13 @@ pub const EFFECTS_MARK: &str = "apply_when_equipped_in_ability_effects_slot";
 pub const AUTO_STYLE_RULE: &str = "auto_style_rule";
 const ATTACHED_EFFECTS: &str = "attribute_controlled_attached_particles";
 const SOCKET_PREFIX: &str = "static socket ";
-pub const SOCKETS: RangeInclusive<u32> = 1..=5;
 
-struct RawPrefab<'a> {
+struct Prefab<'a> {
     block: Block<'a>,
     parent: Option<&'a str>,
     slot: Option<&'a str>,
     baseitem: Option<&'a str>,
     rarity: Option<&'a str>,
-}
-
-struct PrefabInfo<'a> {
-    block: Block<'a>,
-    parent: Option<&'a str>,
-    slot: Option<&'a str>,
-    baseitem: Option<&'a str>,
-    rarity: Option<&'a str>,
-}
-
-struct Defaults<'a> {
-    hero_slots_index: FxHashMap<String, Vec<(String, usize)>>,
-    heroes_list: Vec<&'a str>,
-    world_defaults: FxHashMap<String, usize>,
-    default_item_indices: Vec<usize>,
 }
 
 pub struct ItemsGame<'a> {
@@ -43,9 +26,8 @@ pub struct ItemsGame<'a> {
     items: Vec<Item<'a>>,
     by_id: FxHashMap<&'a str, usize>,
     by_name: FxHashMap<&'a str, usize>,
-    prefabs: FxHashMap<String, PrefabInfo<'a>>,
+    prefabs: FxHashMap<String, Prefab<'a>>,
     sets: Vec<ItemSet<'a>>,
-    raw_sets_len: usize,
     world_slots: Vec<&'a str>,
     hero_slots_index: FxHashMap<String, Vec<(String, usize)>>,
     heroes_list: Vec<&'a str>,
@@ -163,10 +145,6 @@ impl<'a> Item<'a> {
         self.visuals
     }
 
-    pub fn static_attributes(&self) -> Option<Block<'a>> {
-        self.static_attributes
-    }
-
     pub fn styles(&self) -> Vec<Style<'a>> {
         let Some(styles) = self.visuals.and_then(|visuals| visuals.block("styles")) else {
             return Vec::new();
@@ -202,6 +180,18 @@ impl<'a> Item<'a> {
 
     pub fn used_by(&self, hero: &str) -> bool {
         self.heroes.iter().any(|h| h.eq_ignore_ascii_case(hero))
+    }
+
+    fn heroes_once(&self) -> Vec<String> {
+        let mut heroes: Vec<String> = self.heroes.iter().map(|hero| hero.to_ascii_lowercase()).collect();
+        heroes.sort_unstable();
+        heroes.dedup();
+        heroes
+    }
+
+    pub(crate) fn bundle_pieces(&self) -> impl Iterator<Item = &'a str> {
+        let pairs = self.bundle.into_iter().flat_map(|bundle| bundle.pairs());
+        pairs.filter(|pair| pair.value.as_str().is_some_and(|v| v != b"0")).filter_map(|pair| as_str(pair.key))
     }
 
     fn static_values(&self, name: &str) -> Vec<&'a [u8]> {
@@ -290,7 +280,7 @@ impl<'a> Item<'a> {
     }
 }
 
-fn number_of(text: &[u8]) -> Option<u32> {
+pub(crate) fn number_of(text: &[u8]) -> Option<u32> {
     as_str(text)?.trim().parse().ok()
 }
 
@@ -310,9 +300,6 @@ fn is_decimal(bytes: &[u8], expected: usize) -> bool {
 }
 
 fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
     haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
@@ -321,10 +308,6 @@ pub fn socket_number(name: &[u8]) -> Option<u32> {
     let digits = &name[SOCKET_PREFIX.len()..];
     let is_one = start.eq_ignore_ascii_case(SOCKET_PREFIX.as_bytes()) && !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
     number_of(digits).filter(|_| is_one)
-}
-
-pub fn socket_name(number: u32) -> String {
-    format!("{SOCKET_PREFIX}{number}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,13 +361,12 @@ impl<'a> ItemsGame<'a> {
 
     fn parse_inner(src: &'a [u8], full: bool) -> Result<ItemsGame<'a>> {
         let mut items = Vec::with_capacity((src.len() / 2048).min(32_768));
-        let mut raw_prefabs: FxHashMap<String, RawPrefab<'a>> = FxHashMap::with_capacity_and_hasher(64, FxBuildHasher);
+        let mut raw_prefabs: FxHashMap<String, Prefab<'a>> = FxHashMap::with_capacity_and_hasher(64, FxBuildHasher);
         let mut sets = if full {
             Vec::with_capacity(if src.len() > 1024 * 1024 { 2048 } else { 16 })
         } else {
             Vec::new()
         };
-        let mut raw_sets_len = 0usize;
         let mut world_slots = Vec::new();
         let mut attached = Vec::new();
         let (mut rarities, mut colors) = (None, None);
@@ -441,12 +423,7 @@ impl<'a> ItemsGame<'a> {
                                 Ok(())
                             })?;
                         } else {
-                            cursor.read_block(|_, sk, sv| {
-                                if matches!(sv, CursorVal::Block) && as_str(sk).is_some() {
-                                    raw_sets_len += 1;
-                                }
-                                Ok(())
-                            })?;
+                            cursor.read_block(|_, _, _| Ok(()))?;
                         }
                     } else if sec_key.eq_ignore_ascii_case(b"player_loadout_slots") {
                         cursor.read_block(|_, _, sv| {
@@ -485,9 +462,6 @@ impl<'a> ItemsGame<'a> {
                 by_name.entry(name).or_insert(index);
             }
         }
-        if full {
-            raw_sets_len = sets.len();
-        }
         let mut game = ItemsGame {
             src,
             items,
@@ -495,7 +469,6 @@ impl<'a> ItemsGame<'a> {
             by_name,
             prefabs,
             sets,
-            raw_sets_len,
             world_slots,
             hero_slots_index: FxHashMap::default(),
             heroes_list: Vec::new(),
@@ -510,11 +483,7 @@ impl<'a> ItemsGame<'a> {
             sets_by_key: FxHashMap::default(),
             sets_by_hero: FxHashMap::default(),
         };
-        let defaults = game.find_defaults();
-        game.hero_slots_index = defaults.hero_slots_index;
-        game.heroes_list = defaults.heroes_list;
-        game.world_defaults = defaults.world_defaults;
-        game.default_item_indices = defaults.default_item_indices;
+        game.find_defaults();
         if full {
             game.complete_sets();
             game.add_bundle_sets();
@@ -548,19 +517,13 @@ impl<'a> ItemsGame<'a> {
             if slot.is_none() && !has_effects {
                 continue;
             }
-            let mut seen_heroes: Vec<String> = Vec::with_capacity(item.heroes.len());
-            for &hero in &item.heroes {
-                let lower = hero.to_ascii_lowercase();
-                if seen_heroes.contains(&lower) {
-                    continue;
-                }
+            for hero in item.heroes_once() {
                 if let Some(slot) = &slot {
-                    hero_items.entry((lower.clone(), slot.clone())).or_default().push(index);
+                    hero_items.entry((hero.clone(), slot.clone())).or_default().push(index);
                 }
                 if has_effects {
-                    hero_effect_items.entry(lower.clone()).or_default().push(index);
+                    hero_effect_items.entry(hero).or_default().push(index);
                 }
-                seen_heroes.push(lower);
             }
         }
 
@@ -585,16 +548,9 @@ impl<'a> ItemsGame<'a> {
             if !complete {
                 continue;
             }
-            let first = resolved[0];
-            let mut seen_heroes: Vec<String> = Vec::with_capacity(first.heroes.len());
-            for &hero in &first.heroes {
-                let lower = hero.to_ascii_lowercase();
-                if seen_heroes.contains(&lower) {
-                    continue;
-                }
-                seen_heroes.push(lower.clone());
-                if resolved[1..].iter().all(|item| item.used_by(&lower)) {
-                    sets_by_hero.entry(lower).or_default().push(set_index);
+            for hero in resolved[0].heroes_once() {
+                if resolved[1..].iter().all(|item| item.used_by(&hero)) {
+                    sets_by_hero.entry(hero).or_default().push(set_index);
                 }
             }
         }
@@ -615,11 +571,10 @@ impl<'a> ItemsGame<'a> {
                 continue;
             }
             set.item_names.retain(|name| self.item_named(name).is_some_and(|p| p.used_by(hero)));
-            let Some(bundle) = set.bundle.and_then(|name| self.item_named(name)).and_then(|b| b.bundle) else { continue };
+            let Some(bundle) = set.bundle.and_then(|name| self.item_named(name)) else { continue };
             let mut slots = FxHashSet::default();
             let mut pieces = Vec::new();
-            for pair in bundle.pairs().filter(|p| p.value.as_str().is_some_and(|v| v != b"0")) {
-                let Some(name) = as_str(pair.key) else { continue };
+            for name in bundle.bundle_pieces() {
                 let Some(piece) = self.item_named(name).filter(|p| p.has_prefab("wearable")) else { continue };
                 let Some(slot) = self.slot(piece) else { continue };
                 if piece.heroes.len() != 1 || !piece.used_by(hero) || !slots.insert(slot)
@@ -664,16 +619,10 @@ impl<'a> ItemsGame<'a> {
             if existing_bundles.contains(name) || contains_ascii_ci(name.as_bytes(), b"DO NOT USE") {
                 continue;
             }
-            let Some(bundle) = item.bundle else { continue };
-            let piece_names: Vec<&'a str> = bundle
-                .pairs()
-                .filter(|pair| pair.value.as_str().is_some_and(|v| v != b"0"))
-                .filter_map(|pair| as_str(pair.key))
-                .collect();
             let mut hero: Option<&str> = None;
             let mut single_hero = true;
             let mut wearables: Vec<&'a str> = Vec::new();
-            for &piece_name in &piece_names {
+            for piece_name in item.bundle_pieces() {
                 let Some(piece) = self.item_named(piece_name) else { continue };
                 if piece.heroes.is_empty() || !piece.has_prefab("wearable") {
                     continue;
@@ -730,7 +679,7 @@ impl<'a> ItemsGame<'a> {
         item.own_rarity.or_else(|| self.prefab_field(item.prefab?, |p| p.rarity))
     }
 
-    fn find_defaults(&self) -> Defaults<'a> {
+    fn find_defaults(&mut self) {
         let mut hero_slots_index: FxHashMap<String, Vec<(String, usize)>> = FxHashMap::with_capacity_and_hasher(160, FxBuildHasher);
         let mut heroes_list: Vec<&'a str> = Vec::with_capacity(160);
         let mut world_defaults: FxHashMap<String, usize> = FxHashMap::with_capacity_and_hasher(64, FxBuildHasher);
@@ -777,7 +726,10 @@ impl<'a> ItemsGame<'a> {
         }
         heroes_list.sort_unstable();
         heroes_list.dedup();
-        Defaults { hero_slots_index, heroes_list, world_defaults, default_item_indices }
+        self.hero_slots_index = hero_slots_index;
+        self.heroes_list = heroes_list;
+        self.world_defaults = world_defaults;
+        self.default_item_indices = default_item_indices;
     }
 
     pub fn items(&self) -> &[Item<'a>] {
@@ -800,10 +752,6 @@ impl<'a> ItemsGame<'a> {
         &self.sets
     }
 
-    pub(crate) fn raw_sets_len(&self) -> usize {
-        self.raw_sets_len
-    }
-
     pub fn item(&self, id: &str) -> Option<&Item<'a>> {
         self.by_id.get(id).map(|&i| &self.items[i])
     }
@@ -816,29 +764,17 @@ impl<'a> ItemsGame<'a> {
     }
 
     pub fn set(&self, key: &str) -> Option<&ItemSet<'a>> {
-        if self.indexed {
-            return hash::with_ascii_lower(key, |lower| self.sets_by_key.get(lower).copied()).map(|i| &self.sets[i]);
-        }
-        self.sets.iter().find(|s| s.key.eq_ignore_ascii_case(key))
+        hash::with_ascii_lower(key, |lower| self.sets_by_key.get(lower)).map(|&i| &self.sets[i])
     }
 
     pub fn value(&self, item: &Item<'a>, key: &str) -> Option<&'a str> {
-        if key.eq_ignore_ascii_case("item_slot") {
-            return self.slot_raw(item);
-        }
-        if key.eq_ignore_ascii_case("baseitem") {
-            return item.own_baseitem.or_else(|| self.prefab_field(item.prefab?, |p| p.baseitem));
-        }
-        if key.eq_ignore_ascii_case("item_rarity") {
-            return self.rarity(item);
-        }
         item.block
             .str(key)
             .or_else(|| self.prefab_value(item.prefab?, key, 0))
             .and_then(as_str)
     }
 
-    fn prefab_field(&self, prefab_names: &str, pick: fn(&PrefabInfo<'a>) -> Option<&'a str>) -> Option<&'a str> {
+    fn prefab_field(&self, prefab_names: &str, pick: fn(&Prefab<'a>) -> Option<&'a str>) -> Option<&'a str> {
         prefab_names.split_ascii_whitespace().find_map(|name| {
             let info = hash::with_ascii_lower(name, |lower| self.prefabs.get(lower))?;
             pick(info)
@@ -1019,16 +955,11 @@ impl<'a> ItemsGame<'a> {
             .filter(|item| !item.heroes.is_empty() && !item.is_default() && item.is_pickable_hero_prefab())
         {
             let Some(slot) = self.slot(item) else { continue };
-            let heroes: FxHashSet<String> = item.heroes.iter().map(|hero| hero.to_ascii_lowercase()).collect();
-            for hero in heroes {
+            for hero in item.heroes_once() {
                 *found.entry((hero, slot.clone())).or_default() += 1;
             }
         }
         found
-    }
-
-    pub fn default_items(&self, hero: &str) -> Vec<&Item<'a>> {
-        self.hero_slots(hero).into_iter().map(|(_, item)| item).collect()
     }
 
     pub fn set_items(&self, set: &ItemSet<'a>) -> Vec<Option<&Item<'a>>> {
@@ -1041,15 +972,8 @@ impl<'a> ItemsGame<'a> {
     }
 
     pub fn sets_for(&self, hero: &str) -> Vec<&ItemSet<'a>> {
-        if self.indexed {
-            return hash::with_ascii_lower(hero, |lower| {
-                self.sets_by_hero
-                    .get(lower)
-                    .map(|idxs| idxs.iter().map(|&i| &self.sets[i]).collect())
-                    .unwrap_or_default()
-            });
-        }
-        self.sets.iter().filter(|set| self.set_is_for(set, hero)).collect()
+        let places = hash::with_ascii_lower(hero, |lower| self.sets_by_hero.get(lower));
+        places.into_iter().flatten().map(|&i| &self.sets[i]).collect()
     }
 
     pub fn heroes(&self) -> Vec<&'a str> {
@@ -1171,7 +1095,7 @@ fn read_item_cursor<'a>(cursor: &mut Cursor<'a>, key: &'a [u8]) -> Result<Option
     }))
 }
 
-fn read_prefab_cursor<'a>(cursor: &mut Cursor<'a>) -> Result<RawPrefab<'a>> {
+fn read_prefab_cursor<'a>(cursor: &mut Cursor<'a>) -> Result<Prefab<'a>> {
     let mut parent = None;
     let mut slot = None;
     let mut baseitem = None;
@@ -1188,14 +1112,14 @@ fn read_prefab_cursor<'a>(cursor: &mut Cursor<'a>) -> Result<RawPrefab<'a>> {
         }
         Ok(())
     })?;
-    Ok(RawPrefab { block, parent, slot, baseitem, rarity })
+    Ok(Prefab { block, parent, slot, baseitem, rarity })
 }
 
-fn resolve_prefabs<'a>(raw: FxHashMap<String, RawPrefab<'a>>) -> FxHashMap<String, PrefabInfo<'a>> {
+fn resolve_prefabs<'a>(raw: FxHashMap<String, Prefab<'a>>) -> FxHashMap<String, Prefab<'a>> {
     fn resolve<'a>(
-        raw: &FxHashMap<String, RawPrefab<'a>>,
+        raw: &FxHashMap<String, Prefab<'a>>,
         names: &str,
-        pick: fn(&RawPrefab<'a>) -> Option<&'a str>,
+        pick: fn(&Prefab<'a>) -> Option<&'a str>,
         depth: u8,
     ) -> Option<&'a str> {
         if depth > 8 {
@@ -1212,10 +1136,7 @@ fn resolve_prefabs<'a>(raw: FxHashMap<String, RawPrefab<'a>>) -> FxHashMap<Strin
         let slot = entry.slot.or_else(|| entry.parent.and_then(|p| resolve(&raw, p, |r| r.slot, 1)));
         let baseitem = entry.baseitem.or_else(|| entry.parent.and_then(|p| resolve(&raw, p, |r| r.baseitem, 1)));
         let rarity = entry.rarity.or_else(|| entry.parent.and_then(|p| resolve(&raw, p, |r| r.rarity, 1)));
-        out.insert(
-            name.clone(),
-            PrefabInfo { block: entry.block, parent: entry.parent, slot, baseitem, rarity },
-        );
+        out.insert(name.clone(), Prefab { block: entry.block, parent: entry.parent, slot, baseitem, rarity });
     }
     out
 }
@@ -1319,7 +1240,7 @@ fn hex_color(text: &str) -> Option<[u8; 3]> {
     Some([part(0)?, part(2)?, part(4)?])
 }
 
-fn as_str(bytes: &[u8]) -> Option<&str> {
+pub(crate) fn as_str(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
@@ -1327,7 +1248,7 @@ fn numeric_id(id: &str) -> u64 {
     id.parse().unwrap_or(u64::MAX)
 }
 
-fn is_hero_id(text: &str) -> bool {
+pub(crate) fn is_hero_id(text: &str) -> bool {
     text.len() > HERO_PREFIX.len()
         && text.get(..HERO_PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(HERO_PREFIX))
 }

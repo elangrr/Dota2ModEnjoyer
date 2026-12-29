@@ -68,18 +68,9 @@ impl Options {
                 "--screenshot" => options.screenshot = arguments.next().map(PathBuf::from),
                 "--open" => options.open = arguments.next(),
                 "--size" => options.size = arguments.next().and_then(|size| read_numbers(&size, 'x')).filter(|&[w, h]| w > 0.0 && h > 0.0),
-                "--click" => {
-                    let at: Option<[f32; 2]> = arguments.next().and_then(|at| read_numbers(&at, ','));
-                    options.steps.extend(at.map(|[x, y]| Step::Click(pos2(x, y))));
-                }
-                "--right-click" => {
-                    let at: Option<[f32; 2]> = arguments.next().and_then(|at| read_numbers(&at, ','));
-                    options.steps.extend(at.map(|[x, y]| Step::RightClick(pos2(x, y))));
-                }
-                "--rest" => {
-                    let at: Option<[f32; 2]> = arguments.next().and_then(|at| read_numbers(&at, ','));
-                    options.steps.extend(at.map(|[x, y]| Step::Rest(pos2(x, y))));
-                }
+                "--click" => options.steps.extend(read_point(arguments.next()).map(Step::Click)),
+                "--right-click" => options.steps.extend(read_point(arguments.next()).map(Step::RightClick)),
+                "--rest" => options.steps.extend(read_point(arguments.next()).map(Step::Rest)),
                 "--scroll" => {
                     let turn: Option<[f32; 3]> = arguments.next().and_then(|turn| read_numbers(&turn, ','));
                     options.steps.extend(turn.map(|[x, y, down]| Step::Scroll(pos2(x, y), down)));
@@ -95,6 +86,10 @@ impl Options {
         options.ignore_running &= options.dota.is_some();
         options
     }
+}
+
+fn read_point(at: Option<String>) -> Option<egui::Pos2> {
+    read_numbers(&at?, ',').map(|[x, y]| pos2(x, y))
 }
 
 fn read_numbers<const N: usize>(text: &str, between: char) -> Option<[f32; N]> {
@@ -176,24 +171,27 @@ fn main() -> std::process::ExitCode {
             let wait = if options.updated_from.is_some() { one_copy::AFTER_AN_UPDATE } else { one_copy::AT_A_START };
             match one_copy::take(&data_dir, wait) {
                 one_copy::Taken::Alone(held) => Some(held),
-                one_copy::Taken::Other => {
-                    if !picture_only {
-                        one_copy::bring_forward();
+                one_copy::Taken::Other if picture_only => return std::process::ExitCode::SUCCESS,
+                one_copy::Taken::Other => match one_copy::meet(&data_dir, one_copy::FOR_ITS_WINDOW, || one_copy::bring_forward(&data_dir)) {
+                    one_copy::Met::Gone(held) => Some(held),
+                    one_copy::Met::Shown => return std::process::ExitCode::SUCCESS,
+                    one_copy::Met::Unseen => {
+                        choose_language(&settings::Settings::load(&data_dir.join(app::SETTINGS_FILE)));
+                        crash::tell(tr!(AlreadyOpen));
+                        return std::process::ExitCode::FAILURE;
                     }
-                    return std::process::ExitCode::SUCCESS;
-                }
+                },
             }
         }
     };
     let settings_file = data_dir.join(app::SETTINGS_FILE);
     let mut settings = settings::Settings::load(&settings_file);
-    let language = lang::initial(settings.language.as_deref(), theme::han_font().is_some());
-    lang::choose(language.code);
+    choose_language(&settings);
     let trying_glass = data_dir.join(TRYING_GLASS_FILE);
     if !picture_only && !settings.no_glass && trying_glass.exists() {
         let _ = std::fs::remove_file(&trying_glass);
         settings.no_glass = true;
-        let _ = settings.save(&settings_file);
+        settings.save_at_the_start(&settings_file);
     }
     let trying = std::env::var_os(TRY_NO_GLASS).is_some();
     let glass = !settings.no_glass && !options.no_glass && (trying || (!picture_only && glass::supports_acrylic()));
@@ -225,6 +223,7 @@ fn main() -> std::process::ExitCode {
         ..Default::default()
     };
     let app_settings = settings.clone();
+    let folder = data_dir.clone();
     crash::making_window(true);
     let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
@@ -234,6 +233,7 @@ fn main() -> std::process::ExitCode {
                 if trying && glass {
                     panic!("{TRY_NO_GLASS} is set: the window is taken not to be see-through on this computer");
                 }
+                one_copy::mark(creation, &folder);
                 let app = app::App::new(creation, options, app_settings, glass);
                 if picture_only && !glass {
                     crash::making_window(false);
@@ -255,7 +255,7 @@ fn main() -> std::process::ExitCode {
         Afterwards::Done => std::process::ExitCode::SUCCESS,
         Afterwards::WithoutGlass => {
             settings.no_glass = true;
-            let _ = settings.save(&settings_file);
+            settings.save_at_the_start(&settings_file);
             drop(held);
             let again = std::env::current_exe().and_then(|app| std::process::Command::new(app).args(std::env::args_os().skip(1)).arg("--no-glass").spawn());
             if again.is_err() && !picture_only {
@@ -277,6 +277,10 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+fn choose_language(settings: &settings::Settings) {
+    lang::choose(lang::initial(settings.language.as_deref(), theme::han_font().is_some()).code);
 }
 
 #[derive(Debug, PartialEq)]
@@ -346,7 +350,7 @@ mod tests {
 
     #[test]
     fn steps_are_kept_in_the_order_they_were_given() {
-        let options = read(&["--click", "640,260", "--type", "baby roshan", "--scroll", "700, 400, 900", "--wait", "2.5", "--right-click", "30,40", "--click", "12.5,7"]);
+        let options = read(&["--click", "640,260", "--type", "baby roshan", "--scroll", "700, 400, 900", "--wait", "2.5", "--right-click", "30,40", "--rest", "50,60", "--click", "12.5,7"]);
         assert_eq!(
             options.steps,
             [
@@ -355,6 +359,7 @@ mod tests {
                 Step::Scroll(pos2(700.0, 400.0), 900.0),
                 Step::Wait(2.5),
                 Step::RightClick(pos2(30.0, 40.0)),
+                Step::Rest(pos2(50.0, 60.0)),
                 Step::Click(pos2(12.5, 7.0)),
             ]
         );

@@ -64,21 +64,9 @@ impl Loadout {
         self.picks().iter().find(|pick| is_place(pick, hero, slot))
     }
 
-    pub fn hero_effect(&self, hero: &str) -> Option<u32> {
-        self.get(Some(hero), apply::HERO_EFFECT_SLOT)?.item.parse().ok()
-    }
-
-    pub fn hero_effect_style(&self, hero: &str) -> u32 {
-        self.get(Some(hero), apply::HERO_EFFECT_SLOT).map_or(0, |pick| pick.style)
-    }
-
     pub fn hero_effect_with_style(&self, hero: &str) -> Option<(u32, u32)> {
         let pick = self.get(Some(hero), apply::HERO_EFFECT_SLOT)?;
         Some((pick.item.parse().ok()?, pick.style))
-    }
-
-    pub fn set_hero_effect(&mut self, hero: &str, effect: Option<u32>) {
-        self.set_hero_effect_with_style(hero, effect, 0);
     }
 
     pub fn set_hero_effect_with_style(&mut self, hero: &str, effect: Option<u32>, style: u32) {
@@ -120,6 +108,13 @@ impl Loadout {
         let before = self.picks.len();
         self.picks.retain(|pick| !is_place(pick, hero, slot));
         self.picks.len() != before
+    }
+
+    pub fn take_off(&mut self, hero: Option<&str>, slot: &str) {
+        self.clear(hero, slot);
+        if slot.eq_ignore_ascii_case(apply::PERSONA_SELECTOR) && !self.away {
+            self.picks.retain(|pick| !same_owner(pick.hero.as_deref(), hero) || crate::items::persona_of(&pick.slot).is_empty());
+        }
     }
 
     pub fn clear_owner(&mut self, hero: Option<&str>) {
@@ -255,6 +250,65 @@ mod tests {
         loadout.set(Pick::hero(PUDGE, "head_persona_1", "21"));
         assert!(loadout.get(Some(PUDGE), "head").is_none());
         assert!(loadout.get(Some(PUDGE), "head_persona_1").is_some());
+    }
+
+    #[test]
+    fn a_persona_is_taken_off_with_its_pieces_and_nothing_else() {
+        let others = [
+            Pick::hero(AXE, "ability_effects_1", "1"),
+            Pick::hero(AXE, "summon", "2"),
+            Pick::hero(AXE, apply::HERO_EFFECT_SLOT, "826").styled(3),
+            Pick::hero(BANE, "persona_selector", "3"),
+            Pick::hero(BANE, "head_persona_1", "4"),
+            Pick::world("courier", "5"),
+        ];
+        let persona = [
+            Pick::hero(AXE, "persona_selector", "10"),
+            Pick::hero(AXE, "Weapon_Persona_1", "11"),
+            Pick::hero(AXE, "ability_effects_1_persona_1", "12"),
+            Pick::hero(AXE, "taunt_persona_1", "13"),
+        ];
+        let whole = Loadout::from_picks(others.iter().chain(&persona).cloned());
+        assert_eq!(whole.len(), 10);
+
+        let mut loadout = whole.clone();
+        loadout.take_off(Some("NPC_DOTA_HERO_AXE"), "Persona_Selector");
+        assert_eq!(loadout.picks(), others);
+
+        let mut loadout = whole.clone();
+        loadout.take_off(Some(AXE), "weapon_persona_1");
+        loadout.take_off(None, "courier");
+        assert_eq!(loadout.len(), 8);
+        assert!(loadout.get(Some(AXE), "persona_selector").is_some() && loadout.get(Some(AXE), "taunt_persona_1").is_some());
+
+        let mut loadout = whole.clone();
+        assert!(loadout.clear(Some(AXE), "persona_selector"));
+        assert_eq!(loadout.len(), 9);
+
+        let mut away = whole.clone();
+        away.put_away();
+        away.take_off(Some(AXE), "persona_selector");
+        away.bring_back();
+        assert_eq!(away, whole);
+    }
+
+    #[test]
+    fn saved_picks_of_a_persona_come_back_as_they_were_even_where_they_do_not_go_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("picks.json");
+        let whole = [Pick::hero(AXE, "persona_selector", "10").styled(1), Pick::hero(AXE, "weapon_persona_1", "11").styled(2), Pick::hero(AXE, "head_persona_1", "12")];
+        let mixed: Vec<Pick> = whole.iter().cloned().chain([Pick::hero(AXE, "weapon_persona_2", "21")]).collect();
+        for picks in [whole.to_vec(), mixed] {
+            let mut loadout = Loadout::from_picks(picks.clone());
+            assert_eq!(loadout.picks(), picks);
+            loadout.save(&path).unwrap();
+            assert_eq!(Loadout::load(&path).unwrap(), loadout);
+            loadout.put_away();
+            loadout.save(&path).unwrap();
+            let away = Loadout::load(&path).unwrap();
+            assert_eq!(away, loadout);
+            assert_eq!(away.kept_away(), picks);
+        }
     }
 
     #[test]
@@ -469,39 +523,36 @@ mod tests {
         let sets = [red.as_slice(), blue.as_slice(), persona.as_slice()];
 
         let mut loadout = Loadout::default();
-        assert_eq!(loadout.hero_effect(PUDGE), None);
-        loadout.set_hero_effect(PUDGE, Some(826));
-        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), None);
+        loadout.set_hero_effect_with_style(PUDGE, Some(826), 0);
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((826, 0)));
 
         loadout.put_set(&red, sets);
         assert!(loadout.wears(&red));
-        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((826, 0)));
         loadout.put_set(&blue, sets);
         assert!(loadout.wears(&blue) && !loadout.wears(&red));
-        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((826, 0)));
 
         loadout.put_set(&persona, sets);
         assert!(loadout.wears(&persona));
-        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((826, 0)));
         loadout.set(Pick::hero(PUDGE, "weapon", "w9"));
         assert!(loadout.get(Some(PUDGE), "persona_selector").is_none());
-        assert_eq!(loadout.hero_effect(PUDGE), Some(826));
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((826, 0)));
 
-        loadout.set_hero_effect(PUDGE, None);
-        assert_eq!(loadout.hero_effect(PUDGE), None);
+        loadout.set_hero_effect_with_style(PUDGE, None, 0);
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), None);
         assert!(loadout.get(Some(PUDGE), "weapon").is_some());
 
         loadout.set_hero_effect_with_style(PUDGE, Some(15), 13);
-        assert_eq!(loadout.hero_effect(PUDGE), Some(15));
-        assert_eq!(loadout.hero_effect_style(PUDGE), 13);
         assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((15, 13)));
         loadout.put_set(&red, sets);
         assert_eq!(loadout.hero_effect_with_style(PUDGE), Some((15, 13)));
 
-        loadout.set_hero_effect(AXE, Some(827));
+        loadout.set_hero_effect_with_style(AXE, Some(827), 0);
         loadout.clear_owner(Some(PUDGE));
-        assert_eq!(loadout.hero_effect(PUDGE), None);
-        assert_eq!(loadout.hero_effect_style(PUDGE), 0);
-        assert_eq!(loadout.hero_effect(AXE), Some(827));
+        assert_eq!(loadout.hero_effect_with_style(PUDGE), None);
+        assert_eq!(loadout.hero_effect_with_style(AXE), Some((827, 0)));
     }
 }

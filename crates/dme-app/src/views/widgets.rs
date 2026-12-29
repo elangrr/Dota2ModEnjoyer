@@ -22,34 +22,32 @@ pub const LOOK: Look = Look { picture: vec2(132.0, 78.0), name_lines: 1, note: f
 
 pub struct Line {
     drawings: Option<&'static str>,
-    room: usize,
     plain: bool,
     name: &'static str,
 }
 
 impl Line {
     pub fn of_role(role: Role) -> Line {
-        Line { drawings: Some(role_logo(role)), room: 1, plain: true, name: words::role(role) }
+        Line { drawings: Some(role_logo(role)), plain: true, name: words::role(role) }
     }
 
     pub fn of_any_role(role: Option<Role>) -> Line {
-        role.map_or(Line { drawings: None, room: 1, plain: true, name: tr!(AnyRole) }, Line::of_role)
+        role.map_or(Line { drawings: None, plain: true, name: tr!(AnyRole) }, Line::of_role)
     }
 
     pub fn of_rank(rank: Rank) -> Line {
-        Line { drawings: Some(rank_medal(rank)), room: 1, plain: false, name: words::rank(rank) }
+        Line { drawings: Some(rank_medal(rank)), plain: false, name: words::rank(rank) }
     }
 
     fn paint(&self, painter: &egui::Painter, pictures: &mut Pictures, rect: Rect, ink: Color32, right_pad: f32) {
         let side = if self.plain { 18.0 } else { 29.0 };
-        let step = side + 2.0;
         if let Some(drawing) = self.drawings {
             let room = Rect::from_center_size(pos2(rect.left() + 8.0 + side / 2.0, rect.center().y), vec2(side, side));
             if let Some((texture, _)) = pictures.get(drawing) {
                 painter.image(texture, room, tiles::WHOLE, if self.plain { ink } else { Color32::WHITE });
             }
         }
-        let left = rect.left() + 8.0 + step * self.room as f32 + 6.0;
+        let left = rect.left() + 8.0 + (side + 2.0) + 6.0;
         let max_width = (rect.right() - right_pad - left).max(0.0);
         let galley = ellipsized_galley(painter, self.name, FontId::proportional(theme::BODY - 1.0), ink, max_width, 1);
         painter.galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, ink);
@@ -105,7 +103,6 @@ pub fn popup_menu_on<T: Copy + PartialEq>(
     pictures: &mut Pictures,
     current: T,
     popup_wide: f32,
-    only_changed: bool,
     line_of: impl Fn(T) -> Line,
     items: impl IntoIterator<Item = T>,
 ) -> Option<T> {
@@ -114,7 +111,7 @@ pub fn popup_menu_on<T: Copy + PartialEq>(
         ui.set_width(popup_wide);
         ui.spacing_mut().item_spacing.y = 2.0;
         for other in items {
-            if list_line(ui, pictures, &line_of(other), other == current, popup_wide).clicked() && (!only_changed || other != current) {
+            if list_line(ui, pictures, &line_of(other), other == current, popup_wide).clicked() && other != current {
                 chosen = Some(other);
             }
         }
@@ -130,7 +127,6 @@ pub fn dropdown<T: Copy + PartialEq>(
     box_wide: f32,
     popup_wide: f32,
     hint: Option<&str>,
-    only_changed: bool,
     line_of: impl Fn(T) -> Line,
     items: impl IntoIterator<Item = T>,
 ) -> Option<T> {
@@ -138,7 +134,7 @@ pub fn dropdown<T: Copy + PartialEq>(
     if let Some(hint) = hint {
         open = open.on_hover_text(hint);
     }
-    popup_menu_on(&open, pictures, current, popup_wide, only_changed, line_of, items)
+    popup_menu_on(&open, pictures, current, popup_wide, line_of, items)
 }
 
 pub fn halves_width(ui: &Ui, words: [&str; 2]) -> f32 {
@@ -148,11 +144,11 @@ pub fn halves_width(ui: &Ui, words: [&str; 2]) -> f32 {
     first + second + 4.0
 }
 
-pub fn halves(ui: &mut Ui, salt: &str, high: f32, words: [&str; 2], hints: [&str; 2], on: usize) -> Option<usize> {
+pub fn halves<const N: usize>(ui: &mut Ui, salt: &str, high: f32, words: [&str; N], hints: Option<[&str; N]>, on: usize) -> Option<usize> {
     let font = FontId::proportional(theme::SMALL + 0.5);
     let galleys = words.map(|words| ui.painter().layout_no_wrap(words.to_string(), font.clone(), theme::text()));
-    let wide = [galleys[0].size().x + 24.0, galleys[1].size().x + 24.0];
-    let (rect, _) = ui.allocate_exact_size(vec2(wide[0] + wide[1] + 4.0, high), Sense::hover());
+    let wide = galleys.each_ref().map(|galley| galley.size().x + 24.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(wide.iter().sum::<f32>() + 4.0, high), Sense::hover());
     if ui.is_rect_visible(rect) {
         let round = CornerRadius::same(theme::ROUND);
         ui.painter().rect_filled(rect, round, theme::card());
@@ -163,7 +159,7 @@ pub fn halves(ui: &mut Ui, salt: &str, high: f32, words: [&str; 2], hints: [&str
     for (index, galley) in galleys.into_iter().enumerate() {
         let half = Rect::from_min_size(pos2(left, rect.top() + 2.0), vec2(wide[index], high - 4.0));
         left += wide[index];
-        let response = ui.interact(half, egui::Id::unique(salt).with(index), Sense::click());
+        let mut response = ui.interact(half, egui::Id::unique(salt).with(index), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let chosen = index == on;
         if ui.is_rect_visible(half) {
             if chosen {
@@ -175,7 +171,10 @@ pub fn halves(ui: &mut Ui, salt: &str, high: f32, words: [&str; 2], hints: [&str
             let pos = half.center() - galley.size() / 2.0;
             ui.painter().galley_with_override_text_color(pos, galley, ink);
         }
-        if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hints[index]).clicked() && !chosen {
+        if let Some(hints) = hints {
+            response = response.on_hover_text(hints[index]);
+        }
+        if response.clicked() && !chosen {
             asked = Some(index);
         }
     }
@@ -243,17 +242,27 @@ pub fn chip(ui: &mut Ui, pictures: &mut Pictures, picture: Option<&str>, name: &
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-pub fn enter_pressed(ui: &Ui) -> bool {
-    let no_modal_above = ui.ctx().top_layer_id().is_none_or(|top| top.order <= ui.layer_id().order);
-    no_modal_above && ui.input(|input| input.key_pressed(egui::Key::Enter))
+pub fn has_keys(ui: &Ui) -> bool {
+    ui.memory(|memory| memory.allows_interaction(ui.layer_id())) && !egui::Popup::is_any_open(ui.ctx())
 }
 
-pub fn hero_search_tiles(ui: &mut Ui, salt: &str, pictures: &mut Pictures, heroes: &[&Hero], mut on_tile: impl FnMut(&egui::Response, &Hero)) -> Option<String> {
+pub fn enter_pressed(ui: &Ui) -> bool {
+    has_keys(ui) && ui.input(|input| input.key_pressed(egui::Key::Enter))
+}
+
+pub fn hero_search_tiles<'a>(
+    ui: &mut Ui,
+    salt: &str,
+    pictures: &mut Pictures,
+    heroes: &[&'a Hero],
+    badge_of: impl Fn(&str) -> Option<&'a str>,
+    mut on_tile: impl FnMut(&egui::Response, &Hero),
+) -> Option<String> {
     let mut chosen = enter_pressed(ui).then(|| heroes.first().map(|hero| hero.id.clone())).flatten();
     egui::ScrollArea::vertical().id_salt(salt).auto_shrink(false).show(ui, |ui| {
         tiles::flow(ui, heroes.len(), LOOK, |ui, index, look| {
             let hero = heroes[index];
-            let tile = Tile { picture: hero.picture.as_deref(), name: &hero.name, note: None, badge: None, band: None, picked: false, faint: false, warning: None, detail: None, mark: None };
+            let tile = Tile { picture: hero.picture.as_deref(), name: &hero.name, note: None, badge: badge_of(&hero.id), band: None, picked: false, faint: false, mark: None };
             let response = tiles::tile(ui, pictures, look, &tile);
             on_tile(&response, hero);
             if response.clicked() {
@@ -345,8 +354,8 @@ pub fn painted_skipping_pct(words: &str, font: FontId, plain: Color32, room: f32
 }
 
 fn localize_patch<'a>(patch: &'a str, lang_code: &str) -> Cow<'a, str> {
-    if lang_code == "ru" && patch.contains(" and ") {
-        Cow::Owned(patch.replace(" and ", " и "))
+    if lang_code == "ru" && (patch.contains(" and ") || patch.contains(" to ")) {
+        Cow::Owned(patch.replace(" and ", " и ").replace(" to ", "–"))
     } else {
         Cow::Borrowed(patch)
     }
@@ -479,12 +488,12 @@ mod tests {
         assert_eq!(medals.len(), 8);
         assert!(rank_medal(Rank::Herald).ends_with("/rank1_psd.vtex_c") && rank_medal(Rank::Immortal).ends_with("/rank8_psd.vtex_c"));
         let rank = Line::of_rank(Rank::Ancient);
-        assert_eq!((rank.name, rank.drawings, rank.room, rank.plain), ("Ancient", Some(rank_medal(Rank::Ancient)), 1, false));
+        assert_eq!((rank.name, rank.drawings, rank.plain), ("Ancient", Some(rank_medal(Rank::Ancient)), false));
 
         let role = Line::of_any_role(Some(Role::Offlane));
         assert_eq!((role.name, role.drawings, role.plain), ("Offlane", Some(role_logo(Role::Offlane)), true));
         let any = Line::of_any_role(None);
-        assert_eq!((any.name, any.drawings, any.room), ("Any role", None, 1));
+        assert_eq!((any.name, any.drawings), ("Any role", None));
     }
 
     #[test]
@@ -529,9 +538,43 @@ mod tests {
     }
 
     #[test]
+    fn enter_is_for_the_sheet_in_front_and_for_nobody_while_a_popup_is_open() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let mut pictures = Pictures::new(&ctx);
+        let hero = |id: &str| Hero { id: id.to_string(), name: id.to_string(), aliases: Vec::new(), attribute: None, picture: None, sets: Vec::new(), slots: Vec::new() };
+        let (behind, in_front) = (hero("axe"), hero("lina"));
+        let mut enter = |sheet: bool, popup: bool| {
+            let mut chosen = (None, None);
+            for events in [Vec::new(), vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]] {
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    if popup {
+                        egui::Popup::open_id(ui.ctx(), egui::Id::unique("a popup"));
+                    }
+                    egui::CentralPanel::default().show(ui, |ui| chosen.0 = hero_search_tiles(ui, "page", &mut pictures, &[&behind], |_| None, |_, _| {}));
+                    if sheet {
+                        egui::Modal::new(egui::Id::unique("a sheet")).show(ui.ctx(), |ui| chosen.1 = hero_search_chips(ui, "sheet", 100.0, &mut pictures, &[&in_front], ""));
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            chosen
+        };
+        let (axe, lina) = (Some("axe".to_string()), Some("lina".to_string()));
+        assert_eq!(enter(false, false), (axe.clone(), None));
+        assert_eq!(enter(true, false), (None, lina), "the sheet alone takes it");
+        assert_eq!(enter(true, true), (None, None), "a popup of the sheet is in front of both");
+        assert_eq!(enter(false, true), (None, None));
+        assert_eq!(enter(false, false), (axe, None), "the page has the keys again");
+    }
+
+    #[test]
     fn multi_patch_credit_uses_russian_and_in_russian() {
         assert_eq!(localize_patch("7.41f and 7.42", "en"), "7.41f and 7.42");
         assert_eq!(localize_patch("7.41f and 7.42", "ru"), "7.41f и 7.42");
+        assert_eq!(localize_patch("7.41e to 7.42", "en"), "7.41e to 7.42");
+        assert_eq!(localize_patch("7.41e to 7.42", "ru"), "7.41e–7.42");
         assert!(matches!(localize_patch("7.42", "ru"), Cow::Borrowed("7.42")));
         assert_eq!(credit_of_in("STRATZ", "7.41f and 7.42", 2, "ru"), "Numbers from STRATZ · patch 7.41f и 7.42 · 2 days old");
         assert_eq!(credit_of_in("STRATZ", "7.41f and 7.42", 2, "en"), "Numbers from STRATZ · patch 7.41f and 7.42 · 2 days old");

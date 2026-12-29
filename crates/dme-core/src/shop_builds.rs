@@ -1,6 +1,7 @@
 use crate::builds::{Build, Builds, GameTexts};
 use crate::draft::{Rank, Role};
 use crate::items;
+use crate::kv::escape_into;
 use crate::vpk::NewFile;
 
 const EARLY_BEFORE_MIN: u32 = 15;
@@ -117,19 +118,6 @@ fn write_section(out: &mut String, heading: &str, items: &[&str]) {
         out.push_str("\"\r\n");
     }
     out.push_str("\t\t}\r\n");
-}
-
-fn escape_into(out: &mut String, text: &str) {
-    if !text.as_bytes().iter().any(|&b| b == b'\\' || b == b'"') {
-        out.push_str(text);
-        return;
-    }
-    for ch in text.chars() {
-        if ch == '\\' || ch == '"' {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
 }
 
 #[cfg(test)]

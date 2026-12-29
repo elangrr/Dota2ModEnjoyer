@@ -57,9 +57,7 @@ pub fn archive_path(image: &str) -> String {
 pub fn read_texture(file: &[u8]) -> Result<Texture<'_>> {
     let cut_short = || Error::format(WHAT, "the file is cut short");
     let u16_at = |at: usize| file.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(cut_short);
-    let u32_at = |at: usize| {
-        file.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(cut_short)
-    };
+    let u32_at = |at: usize| crate::kv3::u32_at_what(file, at, WHAT).map(|number| number as usize);
 
     let head_len = u32_at(0)?;
     let data_block = crate::resource::find_block(file, b"DATA", WHAT)?.ok_or_else(|| Error::format(WHAT, "there is no DATA block"))?;
@@ -176,6 +174,7 @@ impl Picture {
 
         if max_box_pixels <= FAST_BOX_LIMIT as u64 {
             let base_cols = (old_width / new_width).max(1) as u32;
+            debug_assert!(x_ranges.iter().all(|&(_, _, cols)| cols == base_cols || cols == base_cols + 1));
             if is_all_opaque(&self.rgba) {
                 for (y, out_row) in rgba.chunks_exact_mut(out_row_stride).enumerate() {
                     let y = y as u64;
@@ -194,13 +193,7 @@ impl Picture {
                                 blue += pixel[2] as u32;
                             }
                         }
-                        let inv = if cols == base_cols {
-                            inv0
-                        } else if cols == base_cols + 1 {
-                            inv1
-                        } else {
-                            (1u64 << 32).div_ceil((rows * cols) as u64)
-                        };
+                        let inv = if cols == base_cols { inv0 } else { inv1 };
                         *out_px = [
                             ((red as u64 * inv) >> 32) as u8,
                             ((green as u64 * inv) >> 32) as u8,
@@ -239,13 +232,7 @@ impl Picture {
                         }
                         let count = rows * cols;
                         if alpha == count * 255 {
-                            let inv_full = if cols == base_cols {
-                                inv_full0
-                            } else if cols == base_cols + 1 {
-                                inv_full1
-                            } else {
-                                (1u64 << 50).div_ceil(count as u64 * 255)
-                            };
+                            let inv_full = if cols == base_cols { inv_full0 } else { inv_full1 };
                             *out_px = [
                                 ((red as u64 * inv_full) >> 50) as u8,
                                 ((green as u64 * inv_full) >> 50) as u8,
@@ -255,13 +242,7 @@ impl Picture {
                             continue;
                         }
                         let inv_alpha = (1.0_f64 + 1e-10) / (alpha as f64);
-                        let inv_count = if cols == base_cols {
-                            inv_count0
-                        } else if cols == base_cols + 1 {
-                            inv_count1
-                        } else {
-                            (1u64 << 32).div_ceil(count as u64)
-                        };
+                        let inv_count = if cols == base_cols { inv_count0 } else { inv_count1 };
                         *out_px = [
                             (red as f64 * inv_alpha) as u8,
                             (green as f64 * inv_alpha) as u8,
@@ -377,10 +358,7 @@ fn decode_bgra(texture: &Texture<'_>) -> Result<Picture> {
     let needed = tex_width * tex_height * 4;
     let start = texture.data.len().checked_sub(needed).ok_or_else(|| Error::format(WHAT, "there is too little pixel data"))?;
     let src = &texture.data[start..];
-    let (out_width, out_height) = match texture.true_size {
-        Some((w, h)) => ((w as usize).min(tex_width), (h as usize).min(tex_height)),
-        None => (tex_width, tex_height),
-    };
+    let (out_width, out_height) = texture.true_size.map_or((tex_width, tex_height), |(w, h)| ((w as usize).min(tex_width), (h as usize).min(tex_height)));
     let mut rgba = Vec::with_capacity(out_width * out_height * 4);
     let src_stride = tex_width * 4;
     let copy_bytes = out_width * 4;
@@ -400,10 +378,7 @@ fn decode_dxt5(texture: &Texture<'_>) -> Result<Picture> {
     let start = texture.data.len().checked_sub(needed).ok_or_else(|| Error::format(WHAT, "there is too little pixel data"))?;
     let blocks = &texture.data[start..];
 
-    let (out_width, out_height) = match texture.true_size {
-        Some((w, h)) => ((w as usize).min(tex_width), (h as usize).min(tex_height)),
-        None => (tex_width, tex_height),
-    };
+    let (out_width, out_height) = texture.true_size.map_or((tex_width, tex_height), |(w, h)| ((w as usize).min(tex_width), (h as usize).min(tex_height)));
     let out_blocks_wide = out_width.div_ceil(4);
     let out_blocks_high = out_height.div_ceil(4);
     let row_stride = out_width * 4;
@@ -542,10 +517,6 @@ pub(crate) mod tests {
         texture_file_with(width, height, format, None, b"", data)
     }
 
-    fn texture_file_sized(width: u16, height: u16, format: u8, true_size: Option<(u16, u16)>, data: &[u8]) -> Vec<u8> {
-        texture_file_with(width, height, format, true_size, b"", data)
-    }
-
     fn texture_file_with(width: u16, height: u16, format: u8, true_size: Option<(u16, u16)>, notes: &[u8], data: &[u8]) -> Vec<u8> {
         let mut header = vec![0u8; 40];
         header[0..2].copy_from_slice(&1u16.to_le_bytes());
@@ -658,7 +629,7 @@ pub(crate) mod tests {
     #[test]
     fn a_padded_texture_gives_only_the_picture_inside_it() {
         let data: Vec<u8> = (0..32).collect();
-        let file = texture_file_sized(4, 2, FORMAT_BGRA, Some((3, 1)), &data);
+        let file = texture_file_with(4, 2, FORMAT_BGRA, Some((3, 1)), b"", &data);
         let texture = read_texture(&file).unwrap();
         assert_eq!((texture.width, texture.height, texture.true_size), (4, 2, Some((3, 1))));
         let picture = decode(&file).unwrap();
@@ -666,7 +637,7 @@ pub(crate) mod tests {
         assert_eq!(picture.rgba, [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11]);
 
         for odd in [(4, 2), (5, 2), (0, 1)] {
-            let file = texture_file_sized(4, 2, FORMAT_BGRA, Some(odd), &data);
+            let file = texture_file_with(4, 2, FORMAT_BGRA, Some(odd), b"", &data);
             assert_eq!(read_texture(&file).unwrap().true_size, None, "{odd:?}");
             assert_eq!(decode(&file).unwrap().rgba.len(), 32);
         }

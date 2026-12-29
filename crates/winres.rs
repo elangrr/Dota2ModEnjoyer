@@ -1,27 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn xml_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn rc_path(path: &Path) -> String {
     path.display().to_string().replace('\\', "/").replace('"', "\"\"")
-}
-
-fn rc_text(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\"\"")
 }
 
 fn empty_coff_object(arch: &str) -> Option<[u8; 20]> {
@@ -37,56 +18,57 @@ fn empty_coff_object(arch: &str) -> Option<[u8; 20]> {
     Some(bytes)
 }
 
-fn embed(file: &str, description: &str, icon: Option<&Path>, gui: bool) {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../winres.rs");
-    println!("cargo:rerun-if-env-changed=PATH");
-    if let Some(icon) = icon {
-        println!("cargo:rerun-if-changed={}", icon.display());
+fn find_windows_sdk_rc(arch: &str) -> Option<PathBuf> {
+    let sdk_arch = match arch {
+        "x86_64" => "x64",
+        "x86" => "x86",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    if let Ok(ver_bin) = std::env::var("WindowsSdkVerBinPath") {
+        let candidate = PathBuf::from(ver_bin).join(sdk_arch).join("rc.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
+    let mut roots = Vec::new();
+    if let Ok(dir) = std::env::var("WindowsSdkDir") {
+        roots.push(PathBuf::from(dir).join("bin"));
     }
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu") {
-        return;
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(pf) = std::env::var(env_key) {
+            roots.push(PathBuf::from(pf).join("Windows Kits").join("10").join("bin"));
+        }
     }
+    let mut candidates = Vec::new();
+    for bin_root in roots {
+        let Ok(entries) = std::fs::read_dir(&bin_root) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path().join(sdk_arch).join("rc.exe");
+            if path.is_file() {
+                candidates.push((entry.file_name(), path));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.pop().map(|(_, path)| path)
+}
 
-    let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the version");
-    let mut parts = version.split(['.', '-', '+']).map(|part| part.parse::<u16>().unwrap_or(0));
-    let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(0);
-    let patch = parts.next().unwrap_or(0);
-    let numbers = format!("{major},{minor},{patch},0");
-
-    println!("cargo:rustc-link-arg-bins=-Wl,--tsaware");
-    println!("cargo:rustc-link-arg-bins=-Wl,--major-os-version=6");
-    println!("cargo:rustc-link-arg-bins=-Wl,--minor-os-version=0");
-    println!("cargo:rustc-link-arg-bins=-Wl,--major-subsystem-version=6");
-    println!("cargo:rustc-link-arg-bins=-Wl,--minor-subsystem-version=0");
-    println!("cargo:rustc-link-arg-bins=-Wl,--major-image-version={major}");
-    println!("cargo:rustc-link-arg-bins=-Wl,--minor-image-version={minor}");
-
-    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let manifest_line = if let Some(stub) = empty_coff_object(&arch) {
-        std::fs::write(out.join("default-manifest.o"), stub).expect("the build folder can be written to");
-
-        let raw_name = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
-        let assembly_name = xml_escape(&raw_name.replace(' ', ""));
-        let xml_description = xml_escape(description);
-        let dpi = if gui {
-            concat!(
-                "\n      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>",
-                "\n      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2, PerMonitor</dpiAwareness>",
-            )
-        } else {
-            ""
-        };
-        let manifest_xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+fn manifest_xml(major: u16, minor: u16, patch: u16, file: &str, description: &str, gui: bool) -> String {
+    let assembly_name = file.strip_suffix(".exe").unwrap_or(file);
+    let dpi = if gui {
+        concat!(
+            "\n      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>",
+            "\n      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2, PerMonitor</dpiAwareness>",
+        )
+    } else {
+        ""
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="{major}.{minor}.{patch}.0" processorArchitecture="*" name="{assembly_name}" type="win32"/>
-  <description>{xml_description}</description>
+  <description>{description}</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -109,9 +91,43 @@ fn embed(file: &str, description: &str, icon: Option<&Path>, gui: bool) {
   </application>
 </assembly>
 "#
-        );
+    )
+}
+
+fn embed(file: &str, description: &str, icon: Option<&Path>, gui: bool) {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../winres.rs");
+    println!("cargo:rerun-if-env-changed=PATH");
+    if let Some(icon) = icon {
+        println!("cargo:rerun-if-changed={}", icon.display());
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if env != "gnu" && env != "msvc" {
+        return;
+    }
+
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the version");
+    let mut parts = version.split(['.', '-', '+']).map(|part| part.parse::<u16>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    let numbers = format!("{major},{minor},{patch},0");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+
+    let manifest_line = if env == "msvc" {
         let manifest_path = out.join("app.manifest");
-        std::fs::write(&manifest_path, manifest_xml).expect("the build folder can be written to");
+        std::fs::write(&manifest_path, manifest_xml(major, minor, patch, file, description, gui))
+            .expect("the build folder can be written to");
+        Some(format!("1 24 \"{}\"\n", rc_path(&manifest_path)))
+    } else if let Some(stub) = empty_coff_object(&arch) {
+        std::fs::write(out.join("default-manifest.o"), stub).expect("the build folder can be written to");
+        let manifest_path = out.join("app.manifest");
+        std::fs::write(&manifest_path, manifest_xml(major, minor, patch, file, description, gui))
+            .expect("the build folder can be written to");
         Some(format!("1 24 \"{}\"\n", rc_path(&manifest_path)))
     } else {
         None
@@ -119,9 +135,6 @@ fn embed(file: &str, description: &str, icon: Option<&Path>, gui: bool) {
 
     let icon_line = icon.map(|icon| format!("1 ICON \"{}\"\n", rc_path(icon))).unwrap_or_default();
     let manifest_rc = manifest_line.as_deref().unwrap_or("");
-    let rc_description = rc_text(description);
-    let rc_version = rc_text(&version);
-    let rc_file = rc_text(file);
     let script = format!(
         r#"#pragma code_page(65001)
 LANGUAGE 9, 1
@@ -136,13 +149,13 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "Fluxen"
-      VALUE "FileDescription", "{rc_description}"
-      VALUE "FileVersion", "{rc_version}"
-      VALUE "InternalName", "{rc_file}"
+      VALUE "FileDescription", "{description}"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "{file}"
       VALUE "LegalCopyright", "Copyright (C) 2026 Fluxen. GNU General Public License, version 3 or later."
-      VALUE "OriginalFilename", "{rc_file}"
+      VALUE "OriginalFilename", "{file}"
       VALUE "ProductName", "Dota 2 Mod Enjoyer"
-      VALUE "ProductVersion", "{rc_version}"
+      VALUE "ProductVersion", "{version}"
     END
   END
   BLOCK "VarFileInfo"
@@ -152,8 +165,39 @@ BEGIN
 END
 "#
     );
-    let (source, compiled) = (out.join("about.rc"), out.join("about.o"));
+    let source = out.join("about.rc");
     std::fs::write(&source, script).expect("the build folder can be written to");
+
+    if env == "msvc" {
+        println!("cargo:rustc-link-arg-bins=/VERSION:{major}.{minor}");
+        let compiled = out.join("about.res");
+        let rc_bin = find_windows_sdk_rc(&arch).unwrap_or_else(|| PathBuf::from("rc.exe"));
+        let done = Command::new(&rc_bin)
+            .arg("/nologo")
+            .arg("/fo")
+            .arg(&compiled)
+            .arg(&source)
+            .status();
+        match done {
+            Ok(status) if status.success() => {
+                println!("cargo:rustc-link-arg-bins={}", compiled.display());
+                println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
+            }
+            Ok(status) => println!("cargo:warning=rc.exe failed ({status}): {file} is built without its details and its icon"),
+            Err(_) => println!("cargo:warning=rc.exe was not found: {file} is built without its details and its icon"),
+        }
+        return;
+    }
+
+    println!("cargo:rustc-link-arg-bins=-Wl,--tsaware");
+    println!("cargo:rustc-link-arg-bins=-Wl,--major-os-version=6");
+    println!("cargo:rustc-link-arg-bins=-Wl,--minor-os-version=0");
+    println!("cargo:rustc-link-arg-bins=-Wl,--major-subsystem-version=6");
+    println!("cargo:rustc-link-arg-bins=-Wl,--minor-subsystem-version=0");
+    println!("cargo:rustc-link-arg-bins=-Wl,--major-image-version={major}");
+    println!("cargo:rustc-link-arg-bins=-Wl,--minor-image-version={minor}");
+
+    let compiled = out.join("about.o");
     let done = Command::new("windres")
         .arg("--use-temp-file")
         .arg("--input")

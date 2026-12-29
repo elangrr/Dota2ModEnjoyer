@@ -23,8 +23,13 @@ fn fake_install(game_files: &[&str]) -> Fake {
 }
 
 fn fake_install_of(items_game: &str, game_files: &[(&str, &[u8])]) -> Fake {
+    fake_install_in("", items_game, game_files)
+}
+
+fn fake_install_in(library: &str, items_game: &str, game_files: &[(&str, &[u8])]) -> Fake {
     let dir = tempfile::tempdir().unwrap();
-    let game = dir.path().join("dota 2 beta").join("game");
+    let root = dir.path().join(library).join("dota 2 beta");
+    let game = root.join("game");
     let (bin, dota) = (game.join("bin").join("win64"), game.join("dota"));
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&dota).unwrap();
@@ -45,16 +50,26 @@ fn fake_install_of(items_game: &str, game_files: &[(&str, &[u8])]) -> Fake {
     std::fs::write(dota.join("pak01_dir.vpk"), vpk::build(&files).unwrap()).unwrap();
 
     let engine = Engine {
-        dota: DotaInstall::at(dir.path().join("dota 2 beta")).unwrap(),
+        dota: DotaInstall::at(root).unwrap(),
         data_dir: dir.path().join("data"),
         refuse_while_running: false,
     };
     Fake { _dir: dir, engine, signatures }
 }
 
+fn sample_with(extra: &str) -> String {
+    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
+    assert_eq!(SAMPLE.matches(marker).count(), 1);
+    SAMPLE.replacen(marker, &format!("{marker}{extra}"), 1)
+}
+
 fn picks() -> Vec<Pick> {
     let game = ItemsGame::parse(SAMPLE.as_bytes()).unwrap();
     apply::set_picks(&game, AXE, "armor_of_the_vanguard", 0).unwrap().picks
+}
+
+fn with_shop(shop: &ShopBuilds) -> ApplyOptions<'_> {
+    ApplyOptions { effects_for: EffectsFor::Every, shop_builds: Some(shop), ..ApplyOptions::default() }
 }
 
 fn read(path: PathBuf) -> String {
@@ -181,6 +196,84 @@ fn baby_roshans_of_the_game_carry_their_gems_beside_a_hero_with_the_same_one() {
         }
         assert!(built.missing_others.is_empty(), "{:?}", built.missing_others);
     }
+}
+
+#[test]
+#[ignore = "requires a local Dota 2 installation"]
+fn razor_and_zeus_of_the_game_run_as_the_server_asks_and_only_their_own_body_is_replaced() {
+    let dota = crate::dota::DotaInstall::find().expect("Dota 2 install found");
+    let archive = Archive::open(&dota.game_archive()).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let engine = Engine { dota, data_dir: data.path().to_path_buf(), refuse_while_running: true };
+    let set = |hero: &str, picks: &[(&str, &str)]| -> Vec<Pick> { picks.iter().map(|(slot, item)| Pick::hero(hero, slot, item)).collect() };
+    let (razor, zeus) = ("npc_dota_hero_razor", "npc_dota_hero_zuus");
+    let mut arcana = set(razor, &[("belt", "23099"), ("arms", "23098"), ("armor", "23097"), ("head", "23096"), ("weapon", "23095")]);
+    arcana[4].style = 1;
+    for (picks, own, body) in [
+        (arcana, "models/heroes/razor/razor.vmdl_c", Some("models/items/razor/razor_arcana/razor_arcana.vmdl_c")),
+        (set(zeus, &[("head", "6914"), ("arms", "8692"), ("back", "8693")]), "models/heroes/zeus/zeus.vmdl_c", Some("models/heroes/zeus/zeus_arcana.vmdl_c")),
+        (set(razor, &[("head", "9353"), ("armor", "9354"), ("belt", "9355"), ("arms", "9356"), ("weapon", "9357")]), "models/heroes/razor/razor.vmdl_c", None),
+        (set(zeus, &[("arms", "8692"), ("back", "8693")]), "models/heroes/zeus/zeus.vmdl_c", None),
+    ] {
+        let built = engine.contents(&archive, &picks, &mut picks.clone(), &EffectsFor::Picked).unwrap();
+        let file = |path: &str| built.own_files.iter().find(|(known, _)| known == path).map(|(_, bytes)| bytes);
+        let Some(body) = body else {
+            assert!(file(own).is_none(), "{own}");
+            continue;
+        };
+        let vanilla = archive.read(own).unwrap().unwrap();
+        assert_eq!(aseq::wrong_loops(&vanilla, file(own).unwrap()).unwrap(), Vec::<String>::new(), "{own}");
+        assert!(file(body).is_none(), "{body}");
+    }
+}
+
+#[test]
+#[ignore = "requires a local Dota 2 installation"]
+fn every_checked_body_of_the_game_goes_in_the_package_with_its_runs_and_idles_in_order() {
+    let dota = crate::dota::DotaInstall::find().expect("Dota 2 install found");
+    let archive = Archive::open(&dota.game_archive()).unwrap();
+    let items = archive.read(ITEMS_GAME).unwrap().unwrap();
+    let game = ItemsGame::parse(&items).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let engine = Engine { dota, data_dir: data.path().to_path_buf(), refuse_while_running: true };
+    let heroes = HeroFiles::read(&archive);
+    let compiled = |path: &str| format!("{}_c", resource::normal(path));
+    let mut rounds: Vec<Vec<(Pick, &str, String)>> = Vec::new();
+    for (body, checked_at) in aseq::CHECKED_LOOPS {
+        let names = |block: &crate::kv::Block<'_>| block.str("modifier").is_some_and(|model| resource::normal(&String::from_utf8_lossy(model)) == *body);
+        let (item, block) = game
+            .items()
+            .iter()
+            .find_map(|item| ["entity_model", "hero_model_change"].iter().flat_map(|kind| item.visuals_of_type(kind, true)).find(names).map(|block| (item, block)))
+            .unwrap_or_else(|| panic!("no item gives {body}"));
+        let from = String::from_utf8_lossy(block.str("asset").unwrap()).to_string();
+        let at = if from.ends_with(".vmdl") { from } else { heroes.model(&from).unwrap().to_string() };
+        assert_eq!(resource::normal(&at), *checked_at, "{body}");
+        let style = block.str("style").and_then(|style| std::str::from_utf8(style).ok()?.parse().ok()).unwrap_or(0);
+        let pick = Pick::hero(item.heroes[0], &game.slot(item).unwrap(), item.id).styled(style);
+        match rounds.iter_mut().find(|round| round.iter().all(|(other, ..)| other.hero != pick.hero)) {
+            Some(round) => round.push((pick, body, at)),
+            None => rounds.push(vec![(pick, body, at)]),
+        }
+    }
+    for round in &rounds {
+        let picks: Vec<Pick> = round.iter().map(|(pick, ..)| pick.clone()).collect();
+        let built = engine.contents(&archive, &picks, &mut picks.clone(), &EffectsFor::Picked).unwrap();
+        let file = |path: &str| built.own_files.iter().find(|(known, _)| *known == compiled(path)).map(|(_, bytes)| bytes);
+        for (_, body, at) in round {
+            let own = archive.read(&compiled(at)).unwrap().unwrap();
+            let theirs = archive.read(&compiled(body)).unwrap().unwrap();
+            let packed = file(at).unwrap_or_else(|| panic!("{body} is not at {at}"));
+            let attacks = aseq::align_model_for_online(body, &theirs).unwrap().unwrap_or(theirs);
+            let expected = aseq::align_loops(body, at, &own, &attacks).unwrap().unwrap();
+            for activity in ["ACT_DOTA_RUN", "ACT_DOTA_IDLE", "ACT_DOTA_ATTACK", "ACT_DOTA_DIE", "ACT_DOTA_CAST_ABILITY_1", "ACT_DOTA_CAST_ABILITY_2"] {
+                assert_eq!(aseq::activity_variants(packed, activity).unwrap(), aseq::activity_variants(&expected, activity).unwrap(), "{body} {activity}");
+            }
+            assert!(aseq::wrong_loops(&own, packed).unwrap().len() < aseq::wrong_loops(&own, &attacks).unwrap().len(), "{body}");
+            assert!(file(body).is_none(), "{body}: its owner is shown the game's");
+        }
+    }
+    println!("{} bodies in {} packages", aseq::CHECKED_LOOPS.len(), rounds.len());
 }
 
 #[test]
@@ -630,9 +723,7 @@ fn the_picked_items_sounds_go_in_the_package_in_the_place_of_the_heros_own() {
     let mut files: Vec<(&str, &[u8])> = FILES.iter().map(|&path| (path, b"compiled".as_slice())).collect();
     files.push((path, &axe_sounds));
     let swap = "\t\t\t\t\"asset_modifier1\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"sound\"\r\n\t\t\t\t\t\"asset\"\t\t\"Hero_Axe.Attack\"\r\n\t\t\t\t\t\"modifier\"\t\t\"Hero_Axe.Attack.Vanguard\"\r\n\t\t\t\t}\r\n";
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    assert_eq!(SAMPLE.matches(marker).count(), 1);
-    let items_game = SAMPLE.replacen(marker, &format!("{marker}{swap}"), 1);
+    let items_game = sample_with(swap);
     let fake = fake_install_of(&items_game, &files);
     fake.engine.apply(&picks()).unwrap();
 
@@ -654,8 +745,7 @@ fn the_body_a_picked_item_gives_the_hero_goes_in_the_package_where_the_heros_own
     files.push(("scripts/npc/heroes/npc_dota_hero_axe.txt", hero_file.as_bytes()));
     files.push(("models/items/axe/bare/axe_bare.vmdl_c", b"the bare body"));
     let swap = "\t\t\t\t\"asset_modifier1\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"entity_model\"\r\n\t\t\t\t\t\"asset\"\t\t\"npc_dota_hero_axe\"\r\n\t\t\t\t\t\"modifier\"\t\t\"models/items/axe/bare/axe_bare.vmdl\"\r\n\t\t\t\t}\r\n";
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let items_game = SAMPLE.replacen(marker, &format!("{marker}{swap}"), 1);
+    let items_game = sample_with(swap);
     let fake = fake_install_of(&items_game, &files);
     fake.engine.apply(&picks()).unwrap();
 
@@ -858,6 +948,247 @@ fn play_recovers_a_directory_swap_interrupted_before_or_after_state_commit() {
     }
 }
 
+fn work_folder(fake: &Fake) -> PathBuf {
+    fake.engine.dota.mod_dir().with_file_name("mod_enjoyer.dme-work")
+}
+
+fn goes_on_after_an_interrupted_write(fake: &Fake, restore: bool, case: &str) {
+    let dota = &fake.engine.dota;
+    if restore {
+        fake.engine.restore().unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(read(dota.signatures()), fake.signatures, "{case}");
+        assert_eq!(read(dota.gameinfo_branch()), BRANCH_TEXT, "{case}");
+        assert!(!dota.mod_dir().exists(), "{case}");
+    } else {
+        let ready = fake.engine.make_ready(&picks(), &EffectsFor::Every).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(matches!(ready, Ready::Already), "{case}: the working package was lost");
+    }
+}
+
+#[test]
+fn a_write_interrupted_at_any_point_blocks_neither_play_nor_restore() {
+    const HALF: &str = "generation.4321.7.dme-tmp";
+    let cases: [(&str, &[&str], &str); 8] = [
+        ("before the marker", &[], "live"),
+        ("while the marker is written", &[HALF], "live"),
+        ("twice while the marker is written", &[HALF, "generation.99.0.dme-tmp"], "live"),
+        ("while the package is prepared", &["generation", "next"], "live"),
+        ("between the renames", &["generation", "next"], "previous"),
+        ("before the commit", &["generation"], "both"),
+        ("between the renames, the marker lost", &[HALF, "next"], "previous"),
+        ("before the commit, the marker lost", &[HALF], "both"),
+    ];
+    for (case, left, package) in cases {
+        for restore in [false, true] {
+            let fake = fake_install(&FILES);
+            fake.engine.apply(&picks()).unwrap();
+            let live = fake.engine.dota.mod_dir();
+            let work = work_folder(&fake);
+            std::fs::create_dir(&work).unwrap();
+            for name in left {
+                if *name == "next" {
+                    std::fs::create_dir(work.join(name)).unwrap();
+                    std::fs::write(work.join(name).join("pak01_dir.vpk"), "half").unwrap();
+                } else {
+                    std::fs::write(work.join(name), "uncommitted").unwrap();
+                }
+            }
+            if package != "live" {
+                std::fs::rename(&live, work.join("previous")).unwrap();
+            }
+            if package == "both" {
+                std::fs::create_dir(&live).unwrap();
+                std::fs::write(live.join("pak01_dir.vpk"), "never committed").unwrap();
+            }
+            goes_on_after_an_interrupted_write(&fake, restore, case);
+            assert!(!work.exists(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_committed_package_is_kept_where_the_marker_was_lost() {
+    let fake = fake_install(&FILES);
+    fake.engine.apply(&picks()).unwrap();
+    let work = work_folder(&fake);
+    std::fs::create_dir_all(work.join("previous")).unwrap();
+    std::fs::write(work.join("previous").join("pak01_dir.vpk"), "older").unwrap();
+    goes_on_after_an_interrupted_write(&fake, false, "marker lost");
+    assert!(!work.exists());
+}
+
+#[test]
+fn files_that_are_not_ours_stay_in_the_work_folder_and_block_nothing() {
+    for restore in [false, true] {
+        let fake = fake_install(&FILES);
+        fake.engine.apply(&picks()).unwrap();
+        let work = work_folder(&fake);
+        let theirs = [
+            "notes.txt", "generation.old.dme-tmp", "generation.1.2.dme-tmp.bak", "generation.1.2x.dme-tmp",
+            "generation.dme-tmp", "generation..dme-tmp", "generation.1.dme-tmp", "generation.1.2.3.dme-tmp",
+            "generation..2.dme-tmp", "generation.1..dme-tmp", "generation.1..2.dme-tmp",
+        ];
+        let folder = work.join("generation.1.2.dme-tmp");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("inside.txt"), "theirs").unwrap();
+        for name in theirs {
+            std::fs::write(work.join(name), "theirs").unwrap();
+        }
+        std::fs::write(work.join("generation.4321.7.dme-tmp"), "half").unwrap();
+        goes_on_after_an_interrupted_write(&fake, restore, "files of others");
+        fake.engine.apply(&picks()[..2]).unwrap();
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), theirs.len() + 1, "only our own leftovers go");
+        assert!(theirs.iter().all(|name| read(work.join(name)) == "theirs"));
+        assert_eq!(read(folder.join("inside.txt")), "theirs");
+    }
+}
+
+#[cfg(windows)]
+fn link(at: &Path, to: &Path) {
+    let done = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_previous_folder_that_is_a_link_is_refused_and_never_becomes_the_live_one() {
+    for marker in [None, Some("generation"), Some("generation.4321.7.dme-tmp")] {
+        for (live_left, leads_somewhere) in [(false, true), (true, true), (false, false)] {
+            for restore in [false, true] {
+                let case = format!("{marker:?}, live {live_left}, target {leads_somewhere}, restore {restore}");
+                let fake = fake_install(&FILES);
+                fake.engine.apply(&picks()).unwrap();
+                let live = fake.engine.dota.mod_dir();
+                let work = work_folder(&fake);
+                let previous = work.join("previous");
+                std::fs::create_dir(&work).unwrap();
+                if let Some(name) = marker {
+                    std::fs::write(work.join(name), "uncommitted").unwrap();
+                }
+                let elsewhere = fake._dir.path().join("elsewhere");
+                std::fs::rename(&live, &elsewhere).unwrap();
+                link(&previous, &elsewhere);
+                let package = std::fs::read(elsewhere.join("pak01_dir.vpk")).unwrap();
+                if !leads_somewhere {
+                    std::fs::rename(&elsewhere, fake._dir.path().join("gone")).unwrap();
+                }
+                if live_left {
+                    std::fs::create_dir(&live).unwrap();
+                    std::fs::write(live.join("pak01_dir.vpk"), "never committed").unwrap();
+                }
+                let done = if restore { fake.engine.restore().map(|_| ()) } else { fake.engine.apply(&picks()).map(|_| ()) };
+                assert!(matches!(done, Err(Error::Refused(_))), "{case}: {done:?}");
+                assert!(previous.is_symlink(), "{case}: the link was moved or taken away");
+                assert!(marker.is_none_or(|name| read(work.join(name)) == "uncommitted"), "{case}");
+                if live_left {
+                    assert_eq!(read(live.join("pak01_dir.vpk")), "never committed", "{case}");
+                } else {
+                    assert!(!live.is_symlink() && !live.exists(), "{case}");
+                }
+                std::fs::remove_dir(&previous).unwrap();
+                if restore { fake.engine.restore().map(|_| ()) } else { fake.engine.apply(&picks()).map(|_| ()) }
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!(!work.exists() && !live.is_symlink(), "{case}");
+                if leads_somewhere {
+                    assert_eq!(std::fs::read(elsewhere.join("pak01_dir.vpk")).unwrap(), package, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_that_cannot_be_read_costs_neither_package() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for (held, marker) in [("state.json", true), ("generation", true), ("state.json", false), ("pak01_dir.vpk", false), ("pak01_000.vpk", false)] {
+        for restore in [false, true] {
+            let case = format!("{held}, marker {marker}, restore {restore}");
+            let fake = fake_install(&FILES);
+            fake.engine.apply(&picks()).unwrap();
+            let live = fake.engine.dota.mod_dir();
+            let work = work_folder(&fake);
+            let older = work.join("previous").join("pak01_dir.vpk");
+            std::fs::create_dir_all(work.join("previous")).unwrap();
+            std::fs::write(&older, "older").unwrap();
+            if marker {
+                std::fs::write(work.join("generation"), fake.engine.load().generation).unwrap();
+            }
+            let package = std::fs::read(live.join("pak01_dir.vpk")).unwrap();
+            let path = match held {
+                "state.json" => fake.engine.state_file(),
+                "generation" => work.join(held),
+                _ => live.join(held),
+            };
+            let nobody_else = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            let done = if restore { fake.engine.restore().map(|_| ()) } else { fake.engine.make_ready(&picks(), &EffectsFor::Every).map(|_| ()) };
+            drop(nobody_else);
+            assert!(matches!(done, Err(Error::Io { action: "read", .. })), "{case}: {done:?}");
+            assert_eq!(std::fs::read(live.join("pak01_dir.vpk")).unwrap(), package, "{case}");
+            assert_eq!(read(older), "older", "{case}");
+            goes_on_after_an_interrupted_write(&fake, restore, &case);
+            assert!(!work.exists(), "{case}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn cleaning_up_never_reaches_through_a_link() {
+    for name in ["", "next", "previous"] {
+        for restore in [false, true] {
+            let fake = fake_install(&FILES);
+            fake.engine.apply(&picks()).unwrap();
+            let work = work_folder(&fake);
+            let elsewhere = fake._dir.path().join("elsewhere");
+            std::fs::create_dir_all(elsewhere.join("next")).unwrap();
+            let files = ["generation", "generation.4321.7.dme-tmp", "next/file.txt"];
+            for file in files {
+                std::fs::write(elsewhere.join(file), "theirs").unwrap();
+            }
+            if name.is_empty() {
+                link(&work, &elsewhere);
+            } else {
+                std::fs::create_dir(&work).unwrap();
+                std::fs::write(work.join("generation"), fake.engine.load().generation).unwrap();
+                link(&work.join(name), &elsewhere);
+            }
+            goes_on_after_an_interrupted_write(&fake, restore, name);
+            assert!(!work.is_symlink() && !work.exists(), "{name}");
+            assert!(files.iter().all(|file| read(elsewhere.join(file)) == "theirs"), "{name}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn play_and_restore_wait_out_a_work_folder_that_is_briefly_held() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    for marker in [None, Some("generation"), Some("generation.4321.7.dme-tmp")] {
+        for restore in [false, true] {
+            let fake = fake_install(&FILES);
+            fake.engine.apply(&picks()).unwrap();
+            let work = work_folder(&fake);
+            std::fs::create_dir(&work).unwrap();
+            if let Some(name) = marker {
+                std::fs::write(work.join(name), "uncommitted").unwrap();
+            }
+            let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&work).unwrap();
+            assert!(std::fs::remove_dir(&work).is_err());
+            let let_go = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                drop(held);
+            });
+            goes_on_after_an_interrupted_write(&fake, restore, "held");
+            let_go.join().unwrap();
+            assert!(!work.exists());
+        }
+    }
+}
+
 #[test]
 fn a_failed_apply_preserves_the_previous_package_and_state() {
     let fake = fake_install(&FILES);
@@ -897,6 +1228,70 @@ fn a_failed_apply_preserves_the_previous_package_and_state() {
     assert_eq!(package(), of_fewer);
     assert!(matches!(fake.engine.make_ready(fewer, &EffectsFor::Every).unwrap(), Ready::Already));
     assert_eq!(package(), of_fewer);
+}
+
+#[test]
+fn an_item_database_that_is_damaged_and_still_understood_never_gets_in_the_package() {
+    use crate::catalog::{Catalog, English};
+    let materials = crate::trees::tests::trees_of(trees::kind("autumn").unwrap());
+    let files: Vec<&str> = FILES.into_iter().chain(materials.iter().map(String::as_str)).collect();
+    let fake = fake_install(&files);
+    let (engine, dota) = (&fake.engine, &fake.engine.dota);
+    let mut packed = vec![PackFile { path: ITEMS_GAME, data: SAMPLE.as_bytes() }];
+    packed.extend(files.iter().map(|&path| PackFile { path, data: b"compiled" }));
+    vpk::write_package(&dota.game_archive(), &packed).unwrap();
+    let data_file = dota.game_archive().with_file_name("pak01_000.vpk");
+    let whole = std::fs::read(&data_file).unwrap();
+    let load = |archive: &Archive| Catalog::load_cached(dota, archive, "english", &English, &engine.data_dir);
+    load(&Archive::open(&dota.game_archive()).unwrap()).unwrap();
+
+    let (wanted, autumn) = (picks(), Pick::world("trees", "autumn"));
+    let fewer = &wanted[..2];
+    engine.apply(fewer).unwrap();
+    let in_the_game = || {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dota.mod_dir()).unwrap().map(|file| file.unwrap().path()).collect();
+        paths.sort();
+        paths.extend([engine.state_file(), dota.gameinfo_branch(), dota.signatures()]);
+        paths.into_iter().map(|path| (std::fs::read(&path).unwrap(), path)).collect::<Vec<_>>()
+    };
+    let before = in_the_game();
+
+    let snow = &SAMPLE[SAMPLE.find("\t\t\"556\"\r\n\t\t{").unwrap()..];
+    let snow = &snow[..snow.find("\r\n\t\t}").unwrap() + "\r\n\t\t}".len()];
+    let at = whole.windows(snow.len()).position(|part| part == snow.as_bytes()).unwrap();
+    let mut damaged = whole.clone();
+    damaged[at..at + snow.len()].fill(0);
+    std::fs::write(&data_file, damaged).unwrap();
+    let archive = Archive::open(&dota.game_archive()).unwrap();
+    let read = archive.read(ITEMS_GAME).unwrap().unwrap();
+    let game = ItemsGame::parse(&read).unwrap();
+    assert!(game.item("556").is_none() && wanted.iter().all(|pick| game.item(&pick.item).is_some()), "understood, with every item that is picked");
+    assert!(load(&archive).is_ok(), "the catalog is the cached one");
+
+    let refused = |picks: &[Pick], archive: Option<&Archive>| {
+        let options = ApplyOptions { archive, ..ApplyOptions::default() };
+        for done in [engine.make_ready_with(picks, &options).map(|_| ()), engine.apply_with(picks, &options).map(|_| ())] {
+            assert!(matches!(&done, Err(Error::Format { what, .. }) if what == ITEMS_GAME), "{done:?}");
+        }
+        assert!(!work_folder(&fake).exists());
+    };
+    for archive in [None, Some(&archive)] {
+        refused(&wanted, archive);
+        assert_eq!(in_the_game(), before, "the package before it is as it was");
+    }
+    assert!(matches!(engine.make_ready(fewer, &EffectsFor::Every).unwrap(), Ready::Already));
+
+    assert!(matches!(engine.make_ready(std::slice::from_ref(&autumn), &EffectsFor::Every).unwrap(), Ready::Applied(_)));
+    assert!(!Archive::open(&dota.mod_package()).unwrap().contains(ITEMS_GAME));
+
+    engine.restore().unwrap();
+    refused(&wanted, None);
+    assert!(state(&fake) == ModState::Off && !dota.mod_dir().exists());
+
+    std::fs::write(&data_file, &whole).unwrap();
+    assert!(matches!(engine.make_ready(&wanted, &EffectsFor::Every).unwrap(), Ready::Applied(_)));
+    let inside = Archive::open(&dota.mod_package()).unwrap().read(ITEMS_GAME).unwrap().unwrap();
+    assert!(ItemsGame::parse(&inside).unwrap().item("556").is_some());
 }
 
 #[test]
@@ -949,31 +1344,8 @@ fn applying_no_picks_still_gives_a_loadable_vanilla_package() {
 
 #[test]
 fn nothing_is_written_while_steam_is_updating_dota() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("steamapps").join("common").join("dota 2 beta");
-    let game = root.join("game");
-    let (bin, dota_dir) = (game.join("bin").join("win64"), game.join("dota"));
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::create_dir_all(&dota_dir).unwrap();
-    std::fs::write(bin.join("dota2.exe"), b"").unwrap();
-    std::fs::write(dota_dir.join("gameinfo.gi"), GAMEINFO_TEXT).unwrap();
-    std::fs::write(dota_dir.join(BRANCH_FILE), BRANCH_TEXT).unwrap();
-    std::fs::write(dota_dir.join("steam.inf"), "ClientVersion=6973\r\nVersionDate=Nov 09 2026\r\n").unwrap();
-    let signatures = format!(
-        "{}\r\n{}\r\nDIGEST:0123456789ABCDEF\r\n",
-        signatures::make_line("...\\..\\..\\dota\\gameinfo.gi", GAMEINFO_TEXT.as_bytes()),
-        signatures::make_line("...\\..\\..\\dota\\gameinfo_branchspecific.gi", BRANCH_TEXT.as_bytes()),
-    );
-    std::fs::write(bin.join("dota.signatures"), &signatures).unwrap();
-    let mut files = vec![PackFile { path: ITEMS_GAME, data: SAMPLE.as_bytes() }];
-    files.extend(FILES.iter().map(|&path| PackFile { path, data: b"compiled".as_slice() }));
-    std::fs::write(dota_dir.join("pak01_dir.vpk"), vpk::build(&files).unwrap()).unwrap();
-
-    let engine = Engine {
-        dota: DotaInstall::at(&root).unwrap(),
-        data_dir: dir.path().join("data"),
-        refuse_while_running: false,
-    };
+    let fake = fake_install_in("steamapps/common", SAMPLE, &FILES.map(|path| (path, b"compiled".as_slice())));
+    let engine = &fake.engine;
     let manifest = engine.dota.app_manifest().unwrap();
     std::fs::write(&manifest, "\"AppState\"\n{\n\t\"StateFlags\"\t\"1026\"\n}\n").unwrap();
 
@@ -1044,13 +1416,13 @@ fn shop_builds_work_alone_and_alongside_cosmetics_and_clean_up_on_restore() {
         files: vec![("itembuilds/default_axe.txt".to_string(), b"\"itembuilds\"\n{\n}\n".to_vec())],
     };
 
-    assert!(matches!(fake.engine.make_ready_with_options(&[], &EffectsFor::Every, None, Some(&shop)).unwrap(), Ready::Applied(_)));
+    assert!(matches!(fake.engine.make_ready_with(&[], &with_shop(&shop)).unwrap(), Ready::Applied(_)));
     assert_eq!(state(&fake), ModState::On);
     assert!(dota.mod_itembuilds_dir().join("default_axe.txt").is_file());
     let package = Archive::open(&dota.mod_package()).unwrap();
     assert!(package.contains("itembuilds/default_axe.txt"));
     assert!(!package.contains(ITEMS_GAME), "no cosmetic picks means items_game.txt is untouched");
-    assert!(matches!(fake.engine.make_ready_with_options(&[], &EffectsFor::Every, None, Some(&shop)).unwrap(), Ready::Already));
+    assert!(matches!(fake.engine.make_ready_with(&[], &with_shop(&shop)).unwrap(), Ready::Already));
 
     let check = fake.engine.check_setup(&Loadout::default());
     assert_eq!(check.package, PackageCheck::Verified);
@@ -1062,38 +1434,256 @@ fn shop_builds_work_alone_and_alongside_cosmetics_and_clean_up_on_restore() {
     assert_eq!(fake.engine.check_setup(&Loadout::default()).package, PackageCheck::Repair);
     assert_eq!(std::fs::read(&guide).unwrap(), b"changed");
     std::fs::remove_file(guide).unwrap();
-    assert!(matches!(fake.engine.make_ready_with_options(&[], &EffectsFor::Every, None, Some(&shop)).unwrap(), Ready::Applied(_)));
+    assert!(matches!(fake.engine.make_ready_with(&[], &with_shop(&shop)).unwrap(), Ready::Applied(_)));
 
-    assert!(matches!(fake.engine.make_ready_with_options(&picks(), &EffectsFor::Every, None, Some(&shop)).unwrap(), Ready::Applied(_)));
+    assert!(matches!(fake.engine.make_ready_with(&picks(), &with_shop(&shop)).unwrap(), Ready::Applied(_)));
     let package = Archive::open(&dota.mod_package()).unwrap();
     assert!(package.contains(ITEMS_GAME));
     assert!(package.contains("itembuilds/default_axe.txt"));
     assert!(dota.mod_itembuilds_dir().join("default_axe.txt").is_file());
 
-    assert!(matches!(fake.engine.make_ready_with_options(&picks(), &EffectsFor::Every, None, None).unwrap(), Ready::Applied(_)));
+    assert!(matches!(fake.engine.make_ready(&picks(), &EffectsFor::Every).unwrap(), Ready::Applied(_)));
     assert!(!dota.mod_itembuilds_dir().exists());
     assert_eq!(fake.engine.status().unwrap().shop_builds_tag, "");
 
-    assert!(matches!(fake.engine.make_ready_with_options(&[], &EffectsFor::Every, None, Some(&shop)).unwrap(), Ready::Applied(_)));
+    assert!(matches!(fake.engine.make_ready_with(&[], &with_shop(&shop)).unwrap(), Ready::Applied(_)));
     fake.engine.restore().unwrap();
     assert_eq!(state(&fake), ModState::Off);
     assert!(!dota.mod_dir().exists());
 }
 
+const GUIDE: &[u8] = b"\"itembuilds\"\n{\n}\n";
+
+fn fake_with_guides() -> Fake {
+    let fake = fake_install(&FILES);
+    let shop = ShopBuilds { tag: "v1:100".to_string(), files: vec![("itembuilds/default_axe.txt".to_string(), GUIDE.to_vec())] };
+    fake.engine.make_ready_with(&picks(), &ApplyOptions { shop_builds: Some(&shop), ..ApplyOptions::default() }).unwrap();
+    fake
+}
+
+fn keeping_guides(engine: &Engine, picks: &[Pick], play: bool) -> Result<(bool, Guides)> {
+    if play {
+        engine.make_ready_keeping_guides(picks, ApplyOptions::default()).map(|(ready, guides)| (!matches!(ready, Ready::Already), guides))
+    } else {
+        engine.apply_keeping_guides(picks, ApplyOptions::default()).map(|(_, guides)| (true, guides))
+    }
+}
+
+fn guide(engine: &Engine) -> [Option<Vec<u8>>; 2] {
+    let packed = Archive::open(&engine.dota.mod_package()).unwrap().read("itembuilds/default_axe.txt").unwrap();
+    [std::fs::read(engine.dota.mod_itembuilds_dir().join("default_axe.txt")).ok(), packed]
+}
+
+#[test]
+fn a_caller_without_shop_builds_can_leave_those_in_the_game_there() {
+    let whole = [Some(GUIDE.to_vec()), Some(GUIDE.to_vec())];
+    for play in [true, false] {
+        let fake = fake_with_guides();
+        let engine = &fake.engine;
+        assert_eq!(keeping_guides(engine, &picks(), play).unwrap(), (!play, Guides::Kept));
+        for picks in [&picks()[..1], &[]] {
+            assert_eq!(keeping_guides(engine, picks, play).unwrap(), (true, Guides::Kept));
+            assert_eq!(guide(engine), whole);
+            let status = engine.status().unwrap();
+            assert_eq!((status.state, status.shop_builds_tag.as_str()), (ModState::On, "v1:100"));
+            assert_eq!(status.picks, picks);
+        }
+        let loose = engine.dota.mod_itembuilds_dir().join("default_axe.txt");
+        std::fs::write(&loose, "something else").unwrap();
+        assert_eq!(keeping_guides(engine, &picks(), play).unwrap(), (true, Guides::Kept));
+        assert_eq!(guide(engine), whole);
+        engine.make_ready_with(&picks(), &ApplyOptions::default()).unwrap();
+        assert_eq!(guide(engine), [None, None]);
+        assert_eq!(keeping_guides(engine, &picks(), play).unwrap().1, Guides::NoneThere);
+    }
+}
+
+fn older_rules(engine: &Engine) {
+    engine.save(&Saved { rewrite_rules: 29, ..engine.load() }).unwrap();
+}
+
+#[test]
+fn guides_an_older_version_put_in_stay_while_its_package_is_written_again() {
+    for play in [true, false] {
+        for picks in [picks(), Vec::new()] {
+            let fake = fake_with_guides();
+            let engine = &fake.engine;
+            engine.make_ready_keeping_guides(&picks, ApplyOptions::default()).unwrap();
+            older_rules(engine);
+            let generation = engine.load().generation;
+            assert!(!engine.status().unwrap().package_is_current, "new rules make the package an old one");
+
+            assert_eq!(keeping_guides(engine, &picks, play).unwrap(), (true, Guides::Kept));
+            assert_eq!(guide(engine), [Some(GUIDE.to_vec()), Some(GUIDE.to_vec())]);
+            let saved = engine.load();
+            assert_eq!((saved.shop_builds_tag.as_str(), saved.rewrite_rules), ("v1:100", REWRITE_RULES));
+            assert_ne!(saved.generation, generation, "the package is written again");
+            assert!(engine.status().unwrap().package_is_current);
+            assert_eq!(keeping_guides(engine, &picks, true).unwrap(), (false, Guides::Kept), "once");
+        }
+    }
+    let fake = fake_with_guides();
+    older_rules(&fake.engine);
+    let shop = ShopBuilds { tag: "v1:100".to_string(), files: vec![("itembuilds/default_axe.txt".to_string(), GUIDE.to_vec())] };
+    let options = ApplyOptions { shop_builds: Some(&shop), ..ApplyOptions::default() };
+    assert!(matches!(fake.engine.make_ready_with(&picks(), &options).unwrap(), Ready::Applied(_)));
+    assert!(matches!(fake.engine.make_ready_with(&picks(), &options).unwrap(), Ready::Already));
+}
+
+#[test]
+fn guides_as_they_are_made_now_are_of_the_kind_that_is_kept() {
+    let file = br#"{ "format": 2, "made": 1700000000, "source": "STRATZ", "patch": "7.42", "sampled": 500,
+        "items": ["item_tango"], "skills": [], "heroes": { "npc_dota_hero_axe": [
+            { "role": 0, "pair": 1, "matches": 1000, "start": [[0, 1, 900, 450]], "items": [], "talents": [] }] } }"#;
+    let builds = crate::builds::Builds::parse(file).unwrap();
+    let texts = crate::builds::GameTexts::from_files(crate::names::Names::default(), &[], b"", b"");
+    let made = crate::shop_builds::generate(&builds, &texts, crate::draft::Rank::Archon, None);
+    assert!(!made.files.is_empty() && made.tag.starts_with(install::GUIDES_FORMAT), "{:?}", made.tag);
+}
+
+#[test]
+fn an_archive_that_cannot_be_looked_at_stops_the_write() {
+    for play in [true, false] {
+        for picks in [&picks()[..1], &[]] {
+            let fake = fake_with_guides();
+            let engine = &fake.engine;
+            let archive = engine.dota.game_archive();
+            let away = archive.with_extension("away");
+            let files = [engine.state_file(), engine.dota.mod_package(), engine.dota.signatures(), engine.dota.gameinfo_branch()];
+            let before = files.each_ref().map(|file| std::fs::read(file).unwrap());
+            std::fs::rename(&archive, &away).unwrap();
+            let done = keeping_guides(engine, picks, play);
+            assert!(matches!(done, Err(Error::Io { action: "inspect", .. })), "{done:?}");
+            assert_eq!(files.each_ref().map(|file| std::fs::read(file).unwrap()), before, "something was written");
+            assert_eq!(guide(engine), [Some(GUIDE.to_vec()), Some(GUIDE.to_vec())]);
+            assert!(!engine.status().unwrap().package_is_current, "for the rest, it is an old package");
+            std::fs::rename(&away, &archive).unwrap();
+            assert_eq!(keeping_guides(engine, picks, play).unwrap(), (true, Guides::Kept));
+        }
+    }
+}
+
+#[test]
+fn guides_that_are_old_or_damaged_do_not_come_back() {
+    type Harm = fn(&Engine);
+    const NEXT_BUILD: &str = "ClientVersion=6974\r\nVersionDate=Nov 10 2026\r\n";
+    fn touch(engine: &Engine, longer: bool) {
+        let archive = std::fs::OpenOptions::new().write(true).open(engine.dota.game_archive()).unwrap();
+        let (len, at) = (archive.metadata().unwrap().len(), archive.metadata().unwrap().modified().unwrap());
+        if longer {
+            archive.set_len(len + 1).unwrap();
+        }
+        archive.set_modified(if longer { at } else { at + std::time::Duration::from_secs(60) }).unwrap();
+    }
+    fn tagged(engine: &Engine, tag: &str) {
+        engine.save(&Saved { shop_builds_tag: tag.to_string(), ..engine.load() }).unwrap();
+    }
+    let cases: [(&str, Harm); 13] = [
+        ("another build", |engine| std::fs::write(engine.dota.steam_inf(), NEXT_BUILD).unwrap()),
+        ("another build and older rules", |engine| {
+            older_rules(engine);
+            std::fs::write(engine.dota.steam_inf(), NEXT_BUILD).unwrap();
+        }),
+        ("an archive of another time", |engine| touch(engine, false)),
+        ("an archive of another size", |engine| touch(engine, true)),
+        ("an archive of another time and older rules", |engine| {
+            older_rules(engine);
+            touch(engine, false);
+        }),
+        ("guides of a newer kind", |engine| tagged(engine, "v2:100")),
+        ("guides of a kind that only starts alike", |engine| tagged(engine, "v10:100")),
+        ("guides of no known kind", |engine| tagged(engine, "100")),
+        ("a package without an id", |engine| engine.save(&Saved { package_id: String::new(), ..engine.load() }).unwrap()),
+        ("a damaged state.json", |engine| std::fs::write(engine.state_file(), "{").unwrap()),
+        ("a guide damaged in the package", |engine| {
+            let chunk = engine.dota.mod_dir().join("pak01_000.vpk");
+            let bytes = std::fs::read(&chunk).unwrap();
+            let at = bytes.windows(GUIDE.len()).position(|part| part == GUIDE).unwrap();
+            let changed = [&bytes[..at], b"X", &bytes[at + 1..]].concat();
+            std::fs::write(&chunk, changed).unwrap();
+        }),
+        ("a package that is not the one written", |engine| {
+            let other = [PackFile { path: "itembuilds/default_axe.txt", data: b"stale" }];
+            vpk::write_package(&engine.dota.mod_package(), &other).unwrap();
+        }),
+        ("a package without its data", |engine| std::fs::remove_file(engine.dota.mod_dir().join("pak01_000.vpk")).unwrap()),
+    ];
+    for (case, harm) in cases {
+        for play in [true, false] {
+            let fake = fake_with_guides();
+            harm(&fake.engine);
+            assert_eq!(keeping_guides(&fake.engine, &picks(), play).unwrap(), (true, Guides::TakenOut), "{case}");
+            assert_eq!(guide(&fake.engine), [None, None], "{case}");
+            assert_eq!(fake.engine.status().unwrap().shop_builds_tag, "", "{case}");
+            assert_eq!(keeping_guides(&fake.engine, &picks(), play).unwrap().1, Guides::NoneThere, "{case}: said once");
+        }
+    }
+}
+
+#[test]
+fn damage_elsewhere_in_the_package_does_not_cost_the_guides() {
+    let fake = fake_with_guides();
+    let chunk = fake.engine.dota.mod_dir().join("pak01_000.vpk");
+    let whole = std::fs::read(&chunk).unwrap();
+    let at = whole.windows(12).position(|part| part == b"\"items_game\"").unwrap();
+    let mut bytes = whole.clone();
+    bytes[at] ^= 1;
+    std::fs::write(&chunk, bytes).unwrap();
+    assert_eq!(keeping_guides(&fake.engine, &picks(), true).unwrap(), (true, Guides::Kept));
+    assert_eq!(std::fs::read(&chunk).unwrap(), whole);
+}
+
+#[test]
+fn guides_are_read_after_an_interrupted_write_is_put_right_and_behind_its_lock() {
+    let fake = fake_with_guides();
+    let live = fake.engine.dota.mod_dir();
+    let work = work_folder(&fake);
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("generation"), "uncommitted").unwrap();
+    std::fs::rename(&live, work.join("previous")).unwrap();
+    let newer = [PackFile { path: "itembuilds/default_axe.txt", data: b"newer" }];
+    std::fs::create_dir(&live).unwrap();
+    vpk::write_package(&live.join("pak01_dir.vpk"), &newer).unwrap();
+    assert_eq!(keeping_guides(&fake.engine, &picks(), true).unwrap(), (false, Guides::Kept));
+    assert_eq!(guide(&fake.engine), [Some(GUIDE.to_vec()), Some(GUIDE.to_vec())]);
+
+    let writer = fake.engine.begin_write().unwrap();
+    for play in [true, false] {
+        assert!(matches!(keeping_guides(&fake.engine, &[], play), Err(Error::Refused(_))));
+    }
+    drop(writer);
+    assert_eq!(keeping_guides(&fake.engine, &picks(), true).unwrap(), (false, Guides::Kept));
+}
+
+#[cfg(windows)]
+#[test]
+fn guides_that_cannot_be_read_right_now_stop_the_write() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for held in ["state.json", "pak01_dir.vpk", "pak01_000.vpk"] {
+        for play in [true, false] {
+            for picks in [&picks()[..1], &[]] {
+                let fake = fake_with_guides();
+                let engine = &fake.engine;
+                let path = if held == "state.json" { engine.state_file() } else { engine.dota.mod_dir().join(held) };
+                let files = [engine.state_file(), engine.dota.mod_package(), engine.dota.signatures(), engine.dota.gameinfo_branch()];
+                let before = files.each_ref().map(|file| std::fs::read(file).unwrap());
+                let nobody_else = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+                let done = keeping_guides(engine, picks, play);
+                drop(nobody_else);
+                assert!(matches!(done, Err(Error::Io { .. })), "{held}: {done:?}");
+                assert_eq!(files.each_ref().map(|file| std::fs::read(file).unwrap()), before, "{held}: something was written");
+                assert_eq!(guide(engine), [Some(GUIDE.to_vec()), Some(GUIDE.to_vec())], "{held}");
+                assert_eq!(keeping_guides(engine, picks, play).unwrap(), (true, Guides::Kept), "{held}");
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn loose_shop_builds_and_forget_applied_wait_out_briefly_held_files() {
-    use std::os::windows::fs::OpenOptionsExt;
+    use crate::fsutil::tests::hold;
     use std::time::Duration;
-
-    const FILE_SHARE_READ: u32 = 1;
-    let hold = |path: &Path| {
-        let file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(350));
-            drop(file);
-        })
-    };
 
     let fake = fake_install(&FILES);
     let dota = &fake.engine.dota;
@@ -1106,16 +1696,16 @@ fn loose_shop_builds_and_forget_applied_wait_out_briefly_held_files() {
         files: vec![("itembuilds/default_axe.txt".to_string(), b"\"itembuilds\" { \"v\" \"2\" }\n".to_vec())],
     };
 
-    fake.engine.apply_for_with_options(&[], &EffectsFor::Every, None, Some(&shop_v1)).unwrap();
+    fake.engine.apply_with(&[], &with_shop(&shop_v1)).unwrap();
     let loose_file = dota.mod_itembuilds_dir().join("default_axe.txt");
     assert!(loose_file.is_file());
 
-    let held_build = hold(&loose_file);
-    fake.engine.apply_for_with_options(&[], &EffectsFor::Every, None, Some(&shop_v2)).unwrap();
+    let held_build = hold(&loose_file, Duration::from_millis(350));
+    fake.engine.apply_with(&[], &with_shop(&shop_v2)).unwrap();
     held_build.join().unwrap();
     assert_eq!(std::fs::read(&loose_file).unwrap(), b"\"itembuilds\" { \"v\" \"2\" }\n");
 
-    let held_state = hold(&fake.engine.state_file());
+    let held_state = hold(&fake.engine.state_file(), Duration::from_millis(350));
     fake.engine.restore().unwrap();
     held_state.join().unwrap();
     assert!(!fake.engine.state_file().exists());
@@ -1129,8 +1719,7 @@ fn dead_stripped_refit_stand_ins_are_not_packed_after_placement() {
         "\t\t\t\t\t\"asset\"\t\t\"models/items/axe/tpl_lvl1/shoulder.vmdl\"\r\n",
         "\t\t\t\t\t\"modifier\"\t\t\"models/items/axe/tpl_lvl1/shoulder_refit.vmdl\"\r\n\t\t\t\t}\r\n",
     );
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let items_game = SAMPLE.replacen(marker, &format!("{marker}{refit}"), 1);
+    let items_game = sample_with(refit);
     let mut files: Vec<(&str, &[u8])> = FILES[..3].iter().map(|&path| (path, b"compiled".as_slice())).collect();
     files.push(("particles/_2econ/items/axe/vanguard/weapon.vpcf_c", b"the active effect"));
     files.push(("models/items/axe/tpl_lvl2/shoulder.vmdl_c", b"dead refit asset"));
@@ -1149,44 +1738,8 @@ fn dead_stripped_refit_stand_ins_are_not_packed_after_placement() {
 
 #[test]
 fn apply_redirects_cross_player_reverse_referenced_stock_models_in_archive() {
+    use crate::bodies::tests::fake_vmdl;
     use crate::kv3::{self, Value};
-
-    let fake_vmdl = |refs: &[&str], data: &[u8]| {
-        let mut rerl = Vec::new();
-        rerl.extend_from_slice(&8u32.to_le_bytes());
-        rerl.extend_from_slice(&(refs.len() as u32).to_le_bytes());
-        let str_base = 8 + 16 * refs.len();
-        let mut strings = Vec::new();
-        for (idx, path) in refs.iter().enumerate() {
-            let rid = resource::murmur64b(path.as_bytes(), 0xEDAB_CDEF);
-            let entry_at = 8 + 16 * idx;
-            let soff = (str_base + strings.len() - (entry_at + 8)) as u32;
-            rerl.extend_from_slice(&rid.to_le_bytes());
-            rerl.extend_from_slice(&soff.to_le_bytes());
-            rerl.extend_from_slice(&0u32.to_le_bytes());
-            strings.extend_from_slice(path.as_bytes());
-            strings.push(0);
-        }
-        rerl.extend_from_slice(&strings);
-        let rerl_start = 40usize;
-        let data_start = rerl_start + rerl.len();
-        let total = data_start + data.len();
-        let mut file = Vec::with_capacity(total);
-        file.extend_from_slice(&(total as u32).to_le_bytes());
-        file.extend_from_slice(&12u16.to_le_bytes());
-        file.extend_from_slice(&1u16.to_le_bytes());
-        file.extend_from_slice(&8u32.to_le_bytes());
-        file.extend_from_slice(&2u32.to_le_bytes());
-        file.extend_from_slice(b"RERL");
-        file.extend_from_slice(&((rerl_start - 20) as u32).to_le_bytes());
-        file.extend_from_slice(&(rerl.len() as u32).to_le_bytes());
-        file.extend_from_slice(b"DATA");
-        file.extend_from_slice(&((data_start - 32) as u32).to_le_bytes());
-        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        file.extend_from_slice(&rerl);
-        file.extend_from_slice(data);
-        file
-    };
 
     let axe_body = "models/heroes/axe/axe.vmdl";
     let axe_bare = "models/items/axe/bare/axe_bare.vmdl";
@@ -1206,8 +1759,7 @@ fn apply_redirects_cross_player_reverse_referenced_stock_models_in_archive() {
     let body_swap = format!(
         "\t\t\t\t\"asset_modifier1\"\r\n\t\t\t\t{{\r\n\t\t\t\t\t\"type\"\t\t\"entity_model\"\r\n\t\t\t\t\t\"asset\"\t\t\"{AXE}\"\r\n\t\t\t\t\t\"modifier\"\t\t\"{axe_bare}\"\r\n\t\t\t\t}}\r\n"
     );
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let items_game = SAMPLE.replacen(marker, &format!("{marker}{body_swap}"), 1);
+    let items_game = sample_with(&body_swap);
     let hero_txt = format!(
         "\"DOTAHeroes\"\n{{\n\t\"{AXE}\"\n\t{{\n\t\t\"Model\"\t\t\"{axe_body}\"\n\t\t\"ItemSlots\"\n\t\t{{\n\t\t\t\"0\" {{ \"SlotName\" \"weapon\" }}\n\t\t}}\n\t}}\n}}\n"
     );
@@ -1245,8 +1797,7 @@ fn apply_recovers_ability_prefixed_hero_sound_swaps_and_refreshes_corrupt_backup
     files.push((sound_path, &axe_sounds));
 
     let swap = "\t\t\t\t\"asset_modifier1\"\r\n\t\t\t\t{\r\n\t\t\t\t\t\"type\"\t\t\"sound\"\r\n\t\t\t\t\t\"asset\"\t\t\"Ability.CullingBlade\"\r\n\t\t\t\t\t\"modifier\"\t\t\"Ability.CullingBlade.Vanguard\"\r\n\t\t\t\t}\r\n";
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let items_game = SAMPLE.replacen(marker, &format!("{marker}{swap}"), 1);
+    let items_game = sample_with(swap);
 
     let fake = fake_install_of(&items_game, &files);
     fake.engine.apply(&picks()).unwrap();
@@ -1314,11 +1865,11 @@ fn write_loose_shop_builds_uses_clean_error_grammar_and_cleans_staging_on_error(
             tag: "v1:err".to_string(),
             files: vec![("itembuilds/default_bad?name.txt".to_string(), b"x".to_vec())],
         };
-        let err = fake.engine.apply_for_with_options(&[], &EffectsFor::Every, None, Some(&bad_shop)).unwrap_err();
+        let err = fake.engine.apply_with(&[], &with_shop(&bad_shop)).unwrap_err();
         assert!(matches!(err, Error::Io { action: "write", .. }), "expected 'write' grammar, got {err:?}");
         assert!(!staging.exists(), "staging dir must be cleaned up after write error");
     }
-    fake.engine.apply_for_with_options(&[], &EffectsFor::Every, None, Some(&shop)).unwrap();
+    fake.engine.apply_with(&[], &with_shop(&shop)).unwrap();
     assert!(target.join("default_axe.txt").is_file());
     assert!(!staging.exists());
 }
@@ -1333,8 +1884,7 @@ fn apply_strips_missing_particle_replacement_but_keeps_stand_in_particle() {
         "\t\t\t\t\t\"asset\"\t\t\"particles/vanilla_cast.vpcf\"\r\n",
         "\t\t\t\t\t\"modifier\"\t\t\"particles/econ/items/axe/vanguard/moved_cast.vpcf\"\r\n\t\t\t\t}\r\n",
     );
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let items_text = SAMPLE.replacen(marker, &format!("{marker}{extras}"), 1);
+    let items_text = sample_with(extras);
     let mut files: Vec<(&str, &[u8])> = FILES.iter().map(|&p| (p, b"compiled".as_slice())).collect();
     files.push(("particles/vanilla_cast.vpcf_c", b"vanilla-cast"));
     files.push(("particles/_2econ/items/axe/vanguard/moved_cast.vpcf_c", b"moved-cast-bytes"));
@@ -1386,43 +1936,15 @@ fn same_build_pak01_dir_hotfix_invalidates_package_is_current() {
 #[test]
 fn apply_packs_walk_trail_preload_vpcf_and_bakes_vanilla_and_swapped_hero_bodies() {
     use crate::kv3::{self, Compiled, Value, earlier};
+    use crate::resource::tests::build_multi_block_file;
 
     let compiled_vpcf = |version: u8, root: Value| {
-        let data = earlier::Document::made(version, 1, root).write().unwrap();
-        let total = (28 + data.len()) as u32;
-        let mut out = Vec::with_capacity(total as usize);
-        out.extend_from_slice(&total.to_le_bytes());
-        out.extend_from_slice(&12u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&8u32.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(b"DATA");
-        out.extend_from_slice(&8u32.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&data);
-        out
+        build_multi_block_file(&[(b"DATA", 4, &earlier::Document::made(version, 1, root).write().unwrap())])
     };
     let compiled_vmdl = |data_val: &Value, mdat_val: &Value| {
         let data = kv3::encode_block_uncompressed([1u8; 16], data_val).unwrap();
         let mdat = kv3::encode_block_uncompressed([2u8; 16], mdat_val).unwrap();
-        let data_start = 40usize;
-        let mdat_start = data_start + data.len();
-        let total = mdat_start + mdat.len();
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&(total as u32).to_le_bytes());
-        out.extend_from_slice(&12u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&8u32.to_le_bytes());
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(b"DATA");
-        out.extend_from_slice(&((data_start - 20) as u32).to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(b"MDAT");
-        out.extend_from_slice(&((mdat_start - 32) as u32).to_le_bytes());
-        out.extend_from_slice(&(mdat.len() as u32).to_le_bytes());
-        out.extend_from_slice(&data);
-        out.extend_from_slice(&mdat);
-        out
+        build_multi_block_file(&[(b"DATA", 1, &data), (b"MDAT", 1, &mdat)])
     };
 
     let axe_vmdl = compiled_vmdl(
@@ -1489,11 +2011,7 @@ fn apply_packs_walk_trail_preload_vpcf_and_bakes_vanilla_and_swapped_hero_bodies
             ("m_bShouldHitboxesFallbackToRenderBounds".to_string(), Value::Bool(false)),
         ]),
     );
-    let ef_root_vpcf = compiled_vpcf(
-        2,
-        Value::Object(vec![("_class".to_string(), Value::String(Some("CParticleSystemDefinition".to_string())))]),
-    );
-    let ef_child_vpcf = compiled_vpcf(
+    let ef_vpcf = compiled_vpcf(
         2,
         Value::Object(vec![("_class".to_string(), Value::String(Some("CParticleSystemDefinition".to_string())))]),
     );
@@ -1516,10 +2034,7 @@ fn apply_packs_walk_trail_preload_vpcf_and_bakes_vanilla_and_swapped_hero_bodies
         "\t\t\t\"system\"\t\t\"particles/econ/courier/courier_trail_01/courier_trail_01.vpcf\"\r\n",
         "\t\t}\r\n\t}\r\n",
     );
-    let marker = "\"modifier\"\t\t\"particles/econ/items/axe/vanguard/weapon.vpcf\"\r\n\t\t\t\t}\r\n";
-    let items_text = SAMPLE
-        .replacen(marker, &format!("{marker}{bg_and_skin}"), 1)
-        .replacen("\"prefabs\"", &format!("{attached_section}\t\"prefabs\""), 1);
+    let items_text = sample_with(bg_and_skin).replacen("\"prefabs\"", &format!("{attached_section}\t\"prefabs\""), 1);
 
     let tb = trails::kind("tb_footprints").unwrap();
     let tb_root_path = format!("{}_c", tb.system);
@@ -1533,14 +2048,14 @@ fn apply_packs_walk_trail_preload_vpcf_and_bakes_vanilla_and_swapped_hero_bodies
     files.push(("models/heroes/axe/axe.vmdl_c", &axe_vmdl));
     files.push((&tb_root_path, &tb_root_vpcf));
     files.push((&tb_child_path, &tb_child_vpcf));
-    files.push((ef_root_path, &ef_root_vpcf));
-    files.push((ef_child_path, &ef_child_vpcf));
+    files.push((ef_root_path, &ef_vpcf));
+    files.push((ef_child_path, &ef_vpcf));
 
     let fake = fake_install_of(&items_text, &files);
     let mut wanted = picks();
     wanted.push(Pick::world(trails::SLOT, "tb_footprints").styled(13));
     wanted.push(Pick::hero(AXE, apply::HERO_EFFECT_SLOT, "15").styled(12));
-    let applied = fake.engine.apply_for(&wanted, &EffectsFor::Picked).unwrap();
+    let applied = fake.engine.apply_with(&wanted, &ApplyOptions::default()).unwrap();
     assert!(
         applied.missing_files.is_empty(),
         "synthetic preload/trail/hero_fx aliases must not be reported missing: {:?}",
@@ -1565,14 +2080,14 @@ fn apply_packs_walk_trail_preload_vpcf_and_bakes_vanilla_and_swapped_hero_bodies
     let preload_refs = resource::references(&preload_bytes).unwrap();
     assert_eq!(preload_refs, vec!["models/items/axe/vanguard_misc/vanguard_misc.vmdl".to_string()]);
 
-    let patched_body = package.read("models/heroes/axe/axe.vmdl_c").unwrap().expect("baked vanilla hero body packed");
-    let blocks = resource::block_table(&patched_body, "vmdl").unwrap();
-    let data_blk = blocks.iter().find(|b| &b.name == b"DATA").unwrap();
-    let data_val = kv3::decode_block(&patched_body[data_blk.start..data_blk.end().unwrap()]).unwrap().value;
-    assert_eq!(data_val.get("m_nDefaultMeshGroupMask").and_then(Value::as_u64), Some(2));
-    let mdat_blk = blocks.iter().find(|b| &b.name == b"MDAT").unwrap();
-    let mdat_val = kv3::decode_block(&patched_body[mdat_blk.start..mdat_blk.end().unwrap()]).unwrap().value;
-    assert_eq!(mdat_val.get("m_material"), Some(&Value::String(Some("materials/axe/body_s1.vmat".to_string()))));
+    let is_baked = |package: &Archive, which: &str| {
+        let body = package.read("models/heroes/axe/axe.vmdl_c").unwrap().expect(which);
+        let blocks = resource::block_table(&body, which).unwrap();
+        let value = |name: &[u8; 4]| kv3::decode_block(blocks.iter().find(|b| &b.name == name).unwrap().bytes(&body, which).unwrap()).unwrap().value;
+        assert_eq!(value(b"DATA").get("m_nDefaultMeshGroupMask").and_then(Value::as_u64), Some(2), "{which}");
+        assert_eq!(value(b"MDAT").get("m_material"), Some(&Value::String(Some("materials/axe/body_s1.vmat".to_string()))), "{which}");
+    };
+    is_baked(&package, "the vanilla hero body");
 
     let swapped_bg_and_skin = concat!(
         "\t\t\t\t\"asset_modifier1\"\r\n\t\t\t\t{\r\n",
@@ -1588,20 +2103,13 @@ fn apply_packs_walk_trail_preload_vpcf_and_bakes_vanilla_and_swapped_hero_bodies
         "\t\t\t\t\t\"type\"\t\t\"model_skin\"\r\n",
         "\t\t\t\t\t\"skin\"\t\t\"1\"\r\n\t\t\t\t}\r\n",
     );
-    let swapped_items = SAMPLE.replacen(marker, &format!("{marker}{swapped_bg_and_skin}"), 1);
+    let swapped_items = sample_with(swapped_bg_and_skin);
     let mut swapped_files = files;
     swapped_files.push(("models/items/axe/bare/axe_bare.vmdl_c", &axe_vmdl));
     let fake_swapped = fake_install_of(&swapped_items, &swapped_files);
     fake_swapped.engine.apply(&[Pick::hero(AXE, "weapon", "9040")]).unwrap();
     let pkg_swapped = Archive::open(&fake_swapped.engine.dota.mod_package()).unwrap();
-    let patched_swapped = pkg_swapped.read("models/heroes/axe/axe.vmdl_c").unwrap().expect("baked swapped hero body packed");
-    let sw_blocks = resource::block_table(&patched_swapped, "vmdl").unwrap();
-    let sw_data = sw_blocks.iter().find(|b| &b.name == b"DATA").unwrap();
-    let sw_val = kv3::decode_block(&patched_swapped[sw_data.start..sw_data.end().unwrap()]).unwrap().value;
-    assert_eq!(sw_val.get("m_nDefaultMeshGroupMask").and_then(Value::as_u64), Some(2));
-    let sw_mdat = sw_blocks.iter().find(|b| &b.name == b"MDAT").unwrap();
-    let sw_mdat_val = kv3::decode_block(&patched_swapped[sw_mdat.start..sw_mdat.end().unwrap()]).unwrap().value;
-    assert_eq!(sw_mdat_val.get("m_material"), Some(&Value::String(Some("materials/axe/body_s1.vmat".to_string()))));
+    is_baked(&pkg_swapped, "the swapped hero body");
 }
 
 #[test]

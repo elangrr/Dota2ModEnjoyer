@@ -1,6 +1,8 @@
 use crate::support;
 
 const LONGEST: usize = 6000;
+const LEAST_OF_A_LINE: usize = 1000;
+const BREAK: usize = 3;
 const PROFILE: &str = "%USERPROFILE%";
 
 pub fn address(title: &str, details: Option<&str>) -> String {
@@ -18,40 +20,44 @@ fn address_with_profile(title: &str, details: Option<&str>, language: Option<&st
     };
     let title = scrub(title);
     let start = format!("{}/issues/new?title={}&body=", support::REPOSITORY, encode(&title));
-    let details = details.map(scrub);
-    let mut lines: Vec<&str> = details.as_deref().map(|details| details.lines().collect()).unwrap_or_default();
-    loop {
-        let cut = details.as_deref().is_some_and(|details| lines.len() < details.lines().count());
-        let address = format!("{start}{}", encode(&body(&lines, cut, language, dota_build)));
-        if address.len() <= LONGEST || lines.is_empty() {
-            return address;
-        }
-        if lines.len() > 1 {
-            lines.truncate(lines.len().saturating_sub(5).max(1));
-        } else {
-            let line = lines[0];
-            let (mut lo, mut hi) = (0usize, line.len());
-            let mut best = None;
-            while lo < hi {
-                let mid = lo + (hi - lo).div_ceil(2);
-                let mut boundary = mid;
-                while boundary > lo && !line.is_char_boundary(boundary) {
-                    boundary -= 1;
-                }
-                if boundary == lo {
-                    break;
-                }
-                let candidate = format!("{start}{}", encode(&body(&[&line[..boundary]], true, language, dota_build)));
-                if candidate.len() <= LONGEST {
-                    best = Some(candidate);
-                    lo = boundary;
-                } else {
-                    hi = boundary - 1;
-                }
-            }
-            return best.unwrap_or_else(|| format!("{start}{}", encode(&body(&[], true, language, dota_build))));
-        }
+    let details = details.map(scrub).unwrap_or_default();
+    let all: Vec<&str> = details.lines().collect();
+    let address = |lines: &[&str], cut: bool| format!("{start}{}", encode(&body(lines, cut, language, dota_build)));
+    let whole = address(&all, false);
+    if whole.len() <= LONGEST || all.is_empty() {
+        return whole;
     }
+    let mut left = (LONGEST + BREAK).saturating_sub(address(&[""], true).len());
+    let size = |line: &str| encoded_len(line) + BREAK;
+    let mut most = left.saturating_sub(BREAK);
+    let mut lines = all;
+    loop {
+        for line in &mut lines {
+            *line = start_of(line, most);
+        }
+        if most <= LEAST_OF_A_LINE || lines.iter().map(|line| size(line)).sum::<usize>() <= left {
+            break;
+        }
+        most = most.saturating_sub(100).max(LEAST_OF_A_LINE);
+    }
+    let fitting = lines
+        .iter()
+        .take_while(|line| {
+            let fits = size(line) <= left;
+            left = left.saturating_sub(size(line));
+            fits
+        })
+        .count();
+    address(&lines[..fitting], true)
+}
+
+fn start_of(line: &str, most: usize) -> &str {
+    let mut size = 0;
+    let end = line.char_indices().find(|(at, letter)| {
+        size += encoded_len(&line[*at..at + letter.len_utf8()]);
+        size > most
+    });
+    end.map_or(line, |(at, _)| &line[..at])
 }
 
 fn body(details: &[&str], cut: bool, language: Option<&str>, dota_build: Option<&str>) -> String {
@@ -157,21 +163,24 @@ fn starts_with_tokens(text: &str, wanted: &[Token], doubled_sep: bool) -> Option
     Some(bytes)
 }
 
-#[cfg(test)]
-fn starts_with(text: &str, wanted: &[char]) -> Option<usize> {
-    let tokens: Vec<Token> = wanted.iter().map(|&ch| Token::Char(ch)).collect();
-    starts_with_tokens(text, &tokens, false)
-}
-
 fn encode(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len() * 3);
     for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => encoded.push(char::from(byte)),
-            _ => encoded.push_str(&format!("%{byte:02X}")),
+        if stays(byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
         }
     }
     encoded
+}
+
+fn encoded_len(text: &str) -> usize {
+    text.bytes().map(|byte| if stays(byte) { 1 } else { 3 }).sum()
+}
+
+fn stays(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte)
 }
 
 pub fn title_of(said: &str) -> String {
@@ -206,8 +215,8 @@ mod tests {
         let out = profile_out(r"Data in D:\People\İbrahim Işık\AppData\Local\Dota2ModEnjoyer and d:/PEOPLE/İbrahim Işık/x", profile);
         assert_eq!(out, r"Data in %USERPROFILE%\AppData\Local\Dota2ModEnjoyer and %USERPROFILE%/x");
         assert_eq!(profile_out(r"D:\People\İbrahim", profile), r"D:\People\İbrahim");
-        assert_eq!(starts_with("İstanbul", &['i', '\u{307}', 's']), Some("İs".len()));
-        assert_eq!(starts_with("İ", &['i']), None, "half a letter is no match");
+        assert_eq!(starts_with_tokens("İstanbul", &['i', '\u{307}', 's'].map(Token::Char), false), Some("İs".len()));
+        assert_eq!(starts_with_tokens("İ", &[Token::Char('i')], false), None, "half a letter is no match");
     }
 
     #[test]
@@ -234,6 +243,72 @@ mod tests {
         assert!(address.len() <= LONGEST, "{}", address.len());
         assert!(address.contains(&encode("   0: some::function")) && !address.contains(&encode("   1999: some")));
         assert!(address.contains(&encode("cut short")));
+    }
+
+    fn details_in(address: &str) -> String {
+        let (_, body) = address.split_once("&body=").unwrap();
+        let mut bytes = Vec::new();
+        let mut rest = body.as_bytes();
+        while let [first, after @ ..] = rest {
+            if *first == b'%' {
+                bytes.push(u8::from_str_radix(std::str::from_utf8(&after[..2]).unwrap(), 16).unwrap());
+                rest = &after[2..];
+            } else {
+                bytes.push(*first);
+                rest = after;
+            }
+        }
+        let body = String::from_utf8(bytes).expect("no letter is cut in two");
+        body.split("```").nth(1).unwrap_or_default().trim().to_string()
+    }
+
+    fn missing_models(count: usize, folder: &str) -> String {
+        let error = dme_core::Error::MissingModels((0..count).map(|number| format!("models/items/{folder}/some_hero_item_{number}/some_hero_item_{number}.vmdl_c")).collect());
+        format!("Dota 2 Mod Enjoyer 1.3.1\nWhile putting the picks in the game: {error}\n{error:?}\nDota 2 build 7052 in D:\\Dota\nData in {PROFILE_PATH}\\AppData\\Local\\Dota2ModEnjoyer")
+    }
+
+    #[test]
+    fn an_error_that_names_many_files_keeps_its_start_and_the_lines_after_it() {
+        for (folder, title) in [("axe", "Play did not work".to_string()), ("топор", "Не вышло ".repeat(10))] {
+            for count in [1, 40, 400, 4000] {
+                let url = address_with_profile(&title, Some(&missing_models(count, folder)), None, None, Some(PROFILE_PATH));
+                assert!(url.len() <= LONGEST, "{count} {folder}: {}", url.len());
+                let details = details_in(&url);
+                let lines: Vec<&str> = details.lines().collect();
+                assert_eq!(lines[0], "Dota 2 Mod Enjoyer 1.3.1");
+                assert!(lines[1].starts_with(&format!("While putting the picks in the game: This copy of Dota does not have the models these picks need: models/items/{folder}/some_hero_item_0/")), "{details}");
+                assert!(lines[2].starts_with(&format!("MissingModels([\"models/items/{folder}/some_hero_item_0/")), "{details}");
+                assert_eq!(lines[3..5], [r"Dota 2 build 7052 in D:\Dota", r"Data in %USERPROFILE%\AppData\Local\Dota2ModEnjoyer"]);
+                assert_eq!(lines.len(), if count == 1 { 5 } else { 6 }, "{details}");
+                assert!(count == 1 || url.len() > LONGEST - 300, "{count} {folder}: {}", url.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_message_of_a_crash_keeps_its_start_and_the_first_of_where_in_the_code() {
+        let trace: Vec<String> = (0..60).map(|number| format!("  {number}: some::function::in::the::code::of::the::app::or::of::a::library")).collect();
+        let text = format!("Dota 2 Mod Enjoyer 1.3.1\nSomething went wrong inside the app: {}\n\nWhere in the code:\n{}", "🐉 беда ".repeat(900), trace.join("\n"));
+        let url = address_with_profile("The app closed last time", Some(&text), None, None, None);
+        assert!(url.len() <= LONGEST, "{}", url.len());
+        let details = details_in(&url);
+        assert!(details.contains("wrong inside the app: 🐉 беда 🐉 беда") && details.contains("Where in the code:\n  0: some::function") && !details.contains(" 59: "), "{details}");
+        assert!(details.ends_with("has all of it."), "{details}");
+    }
+
+    #[test]
+    fn details_are_cut_only_when_they_do_not_fit_and_a_title_too_long_leaves_them_out() {
+        let room = LONGEST - address_with_profile("", Some("a"), None, None, None).len() + 1;
+        let fits = address_with_profile("", Some(&"a".repeat(room)), None, None, None);
+        assert!(fits.len() == LONGEST && !fits.contains(&encode("cut short")));
+        let over = address_with_profile("", Some(&"a".repeat(room + 1)), None, None, None);
+        assert!(over.len() <= LONGEST && over.contains(&encode("cut short")));
+        let titled = address_with_profile(&"a".repeat(LONGEST), Some("the error"), None, None, None);
+        assert!(titled.contains(&encode("**Version:**")) && !titled.contains(&encode("the error")));
+        for text in ["", "Az09-_.~", "a b/c?&=#\n", "é…🐉"] {
+            assert_eq!(encoded_len(text), encode(text).len());
+        }
+        assert_eq!((start_of("aéb", 6), start_of("aéb", 7), start_of("aéb", 8)), ("a", "aé", "aéb"));
     }
 
     #[test]

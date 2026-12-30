@@ -1,9 +1,87 @@
+use std::cmp::Reverse;
 use std::path::Path;
 
-use dme_core::apply::{EffectsFor, Pick};
-use dme_core::catalog::Catalog;
-use dme_core::fsutil;
+use dme_core::apply::{self, EffectsFor, HERO_EFFECT_SLOT, PERSONA_SELECTOR, Pick};
+use dme_core::catalog::{Catalog, Hero, Set};
+use dme_core::loadout::Loadout;
+use dme_core::{fsutil, items};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemPreset {
+    HighRarity,
+    SurpriseMe,
+}
+
+impl ItemPreset {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::HighRarity => tr!(HighRarity),
+            Self::SurpriseMe => tr!(SurpriseMe),
+        }
+    }
+
+    pub fn pick(self, catalog: &Catalog, current: &Loadout) -> (Loadout, usize) {
+        let mut next = current.clone();
+        let mut heroes = 0;
+        for hero in &catalog.heroes {
+            let gear: Vec<_> = current.of(Some(&hero.id)).filter(|p| !p.slot.eq_ignore_ascii_case(HERO_EFFECT_SLOT)).collect();
+            let worn = |set: &Set| set.pieces.iter().all(|piece| gear.iter().any(|p| p.slot.eq_ignore_ascii_case(&piece.slot) && p.item == piece.item));
+            let unchanged = |set: &Set| gear.len() == set.pieces.len() && worn(set);
+            let choices = hero.sets.iter().filter(|set| fits(hero, set, &next));
+            let chosen = match self {
+                Self::HighRarity => choices.filter_map(|set| {
+                    let rank = set.rarity?;
+                    let rarity = catalog.rarities.get(rank)?;
+                    (!rarity.id.eq_ignore_ascii_case("seasonal")).then_some((rank, set))
+                }).max_by_key(|(rank, set)| (*rank, worn(set), set.pieces.len(), Reverse(&set.key))).map(|(_, set)| set),
+                Self::SurpriseMe => {
+                    let mut sets: Vec<_> = choices.collect();
+                    if sets.iter().any(|set| !unchanged(set)) {
+                        sets.retain(|set| !unchanged(set));
+                    }
+                    fastrand::choice(sets)
+                }
+            };
+            let Some(set) = chosen else { continue };
+            heroes += 1;
+            if unchanged(set) {
+                continue;
+            }
+            for piece in gear {
+                next.clear(Some(&hero.id), &piece.slot);
+            }
+            for piece in &set.pieces {
+                next.set(piece.clone());
+            }
+        }
+        (next, heroes)
+    }
+}
+
+fn fits(hero: &Hero, set: &Set, loadout: &Loadout) -> bool {
+    let mut persona = None;
+    for (i, piece) in set.pieces.iter().enumerate() {
+        if piece.hero.as_deref() != Some(&hero.id) || set.pieces[..i].iter().any(|p| p.slot.eq_ignore_ascii_case(&piece.slot)) {
+            return false;
+        }
+        let Some(slot) = hero.slots.iter().find(|slot| slot.id == piece.slot) else { return false };
+        let Some(entry) = slot.entry(&piece.item) else { return false };
+        if slot.is_preview_only() || !entry.gaps.is_empty() || !entry.has_style(piece.style)
+            || slot.shared_with.iter().any(|other| loadout.get(Some(&other.id), &slot.id).is_some())
+        {
+            return false;
+        }
+        if slot.id == PERSONA_SELECTOR {
+            let Some(number) = entry.persona else { return false };
+            persona = Some(number);
+        }
+    }
+    !set.pieces.is_empty() && set.pieces.iter().all(|piece| match items::persona_number_of(&piece.slot) {
+        Some(number) => persona == Some(number),
+        None => persona.is_none() || !apply::persona_takes_the_place_of(&piece.slot),
+    })
+}
 
 pub const LONGEST_NAME: usize = 40;
 
@@ -116,6 +194,105 @@ pub fn same_scope(a: &EffectsFor, b: &EffectsFor) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dme_core::catalog::{Entry, Gap, Rarity, Sharer, Slot};
+
+    fn outfit(hero: &str, rank: usize, pieces: &[(&str, &str)]) -> Set {
+        let picks = pieces.iter().map(|(slot, id)| Pick::hero(hero, slot, id)).collect();
+        Set { key: pieces[0].1.into(), name: String::new(), picture: None, pieces: picks, rarity: Some(rank) }
+    }
+
+    fn with_sets(id: &str, sets: Vec<Set>) -> Hero {
+        let entry = |item: &str| Entry {
+            id: item.into(), name: item.into(), picture: None, styles: Vec::new(), rarity: None,
+            worn_in: None, persona: None, gaps: Vec::new(),
+        };
+        let mut slots: Vec<Slot> = Vec::new();
+        for p in sets.iter().flat_map(|set| &set.pieces) {
+            if !slots.iter().any(|s| s.id == p.slot) {
+                slots.push(Slot {
+                    id: p.slot.clone(), name: p.slot.clone(), default: entry(&format!("{id}_{}", p.slot)),
+                    items: vec![], effects: Default::default(), shared_with: vec![],
+                });
+            }
+            let slot = slots.iter_mut().find(|s| s.id == p.slot).unwrap();
+            slot.items.push(Entry { persona: (p.slot == PERSONA_SELECTOR).then_some(1), ..entry(&p.item) });
+        }
+        Hero { id: id.into(), name: id.into(), sets, slots, aliases: Vec::new(), picture: None, attribute: None }
+    }
+
+    fn with_heroes(heroes: Vec<Hero>) -> Catalog {
+        let rarities = ["mythical", "immortal", "arcana", "seasonal"].map(|id| Rarity { id: id.into(), name: id.into(), color: [0; 3] });
+        let mut catalog = Catalog { heroes, rarities: rarities.into(), ..Default::default() };
+        catalog.rebuild_indexes();
+        catalog
+    }
+
+    #[test]
+    fn highest_rarity_is_per_set_and_per_hero_and_never_fills_spare_slots_with_other_gear() {
+        let mut axe = with_sets("axe", vec![
+            outfit("axe", 0, &[("weapon", "1"), ("back", "2"), ("arms", "3")]),
+            outfit("axe", 1, &[("weapon", "4"), ("head", "5")]),
+            outfit("axe", 3, &[("weapon", "6"), ("head", "7")]),
+        ]);
+        axe.slots[0].items[0].rarity = Some(2);
+        let catalog = with_heroes(vec![axe, with_sets("io", vec![outfit("io", 0, &[("head", "9")])]), with_sets("kez", vec![])]);
+        let unchanged = [
+            Pick::world("courier", "12").with_effect(Some(15)).styled(3),
+            Pick::hero("axe", HERO_EFFECT_SLOT, "15").styled(4),
+            Pick::hero("kez", "head", "10"),
+        ];
+        let mut old = Loadout::from_picks(unchanged.clone());
+        old.set_effects_for(EffectsFor::These(vec!["axe".into()]));
+        old.set(Pick::hero("axe", "back", "2"));
+        old.set(Pick::hero("axe", "weapon", "1").with_effect(Some(15)));
+        let (picks, n) = ItemPreset::HighRarity.pick(&catalog, &old);
+        assert_eq!(n, 2);
+        assert_eq!(picks.effects_for(), old.effects_for());
+        assert_eq!(picks.picks(), [unchanged.as_slice(), &catalog.heroes[0].sets[1].pieces, &catalog.heroes[1].sets[0].pieces].concat());
+        assert_eq!(ItemPreset::HighRarity.pick(&catalog, &picks).0, picks);
+    }
+
+    #[test]
+    fn equal_rarities_keep_a_worn_set_and_surprise_me_switches_to_another_whole_set() {
+        let catalog = with_heroes(vec![with_sets("am", vec![
+            outfit("am", 1, &[("head", "1"), ("weapon", "2"), ("back", "3")]),
+            outfit("am", 1, &[(PERSONA_SELECTOR, "4"), ("head_persona_1", "5")]),
+        ])]);
+        let sets = &catalog.heroes[0].sets;
+        let normal = Loadout::from_picks(sets[0].pieces.clone());
+        let persona = Loadout::from_picks(sets[1].pieces.clone());
+        assert_eq!(ItemPreset::HighRarity.pick(&catalog, &Loadout::default()).0, normal);
+        assert_eq!(ItemPreset::HighRarity.pick(&catalog, &persona).0, persona);
+        assert_eq!(ItemPreset::SurpriseMe.pick(&catalog, &normal).0, persona);
+        assert_eq!(ItemPreset::SurpriseMe.pick(&catalog, &persona).0, normal);
+    }
+
+    #[test]
+    fn an_unusable_piece_disqualifies_the_set_and_a_shared_slot_is_never_stolen() {
+        let mut hero = with_sets("a", vec![
+            outfit("a", 2, &[("back", "1"), ("pet", "2")]),
+            outfit("a", 2, &[("head", "3"), ("arms", "4")]),
+            outfit("a", 2, &[("arms", "5"), ("arms", "6")]),
+            outfit("a", 2, &[(PERSONA_SELECTOR, "7"), ("head_persona_2", "8")]),
+            outfit("a", 2, &[(PERSONA_SELECTOR, "7"), ("head", "9")]),
+            outfit("a", 2, &[("weapon", "10")]),
+            outfit("a", 0, &[("head", "11")]),
+        ]);
+        hero.slots.iter_mut().find(|s| s.id == "pet").unwrap().shared_with.push(Sharer { id: "b".into(), name: "B".into() });
+        hero.slots.iter_mut().find(|s| s.id == "arms").unwrap().items[0].gaps.push(Gap::Files);
+        hero.slots.retain(|s| s.id != "weapon");
+        let mut catalog = with_heroes(vec![hero]);
+        let old = Loadout::from_picks([Pick::hero("b", "pet", "12"), Pick::hero("a", "back", "1")]);
+        for (i, set) in catalog.heroes[0].sets.iter().enumerate() {
+            assert_eq!(fits(&catalog.heroes[0], set, &old), i == 6, "set {i}");
+        }
+        let wanted = Loadout::from_picks([Pick::hero("b", "pet", "12"), Pick::hero("a", "head", "11")]);
+        for preset in [ItemPreset::HighRarity, ItemPreset::SurpriseMe] {
+            assert_eq!(preset.pick(&catalog, &old), (wanted.clone(), 1));
+        }
+        catalog.heroes[0].sets.pop();
+        assert_eq!(ItemPreset::HighRarity.pick(&catalog, &old), (old, 0));
+    }
 
     #[test]
     fn a_name_in_other_capitals_is_the_same_name_in_every_alphabet() {

@@ -450,7 +450,7 @@ fn paint_slot_base(
         };
         painter.rect_filled(rect, corner, fill);
         let ink = if filling {
-            if ban_style { accent } else { theme::accent_text() }
+            accent
         } else if ban_style {
             theme::text_dim().gamma_multiply(0.7)
         } else {
@@ -480,10 +480,32 @@ fn team_pick_width(available: f32) -> (f32, f32) {
     (wide, team_total)
 }
 
+fn side_ink(enemy: bool) -> Color32 {
+    if enemy { theme::bad() } else { theme::good() }
+}
+
+fn team_header(ui: &mut Ui, label: &str, enemy: bool, active: bool, filled: usize, can_choose: bool) -> bool {
+    let sense = if can_choose { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), sense);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, can_choose, active, label));
+    let painter = ui.painter_at(rect);
+    let ink = side_ink(enemy);
+    if active || (can_choose && response.hovered()) {
+        painter.rect_filled(rect, CornerRadius::same(6), ink.gamma_multiply(if active { 0.14 } else { 0.08 }));
+    }
+    let left = rect.left_center();
+    painter.rect_filled(Rect::from_center_size(left + vec2(2.0, 0.0), vec2(4.0, 17.0)), CornerRadius::same(2), ink);
+    let color = if active { ink } else { theme::text() };
+    painter.text(left + vec2(12.0, 0.0), Align2::LEFT_CENTER, label, theme::heavy(13.0), color);
+    painter.text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, format!("{filled} / {SEATS}"), theme::heavy(12.0), theme::text_dim());
+    theme::focus_ring(ui, &response, rect);
+    can_choose && response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 fn seats(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, draft: &mut Draft, role: Option<Role>, mode: Mode, answer: &mut Answer) {
     let phases = if mode == Mode::CaptainsMode { &CM_PICK_PHASES } else { &PHASES };
     let phase_names = if mode == Mode::CaptainsMode { &CM_PICK_PHASE_NAMES } else { &PHASE_NAMES };
-    let (wide, _) = team_pick_width(ui.available_width());
+    let (wide, team_total) = team_pick_width(ui.available_width());
     let size = vec2(wide, (wide * 0.56).round());
     let own = draft.own_seat(role);
     let active_cm_pick = (mode == Mode::CaptainsMode)
@@ -499,18 +521,19 @@ fn seats(ui: &mut Ui, catalog: &Catalog, pictures: &mut Pictures, draft: &mut Dr
         for enemy in [false, true] {
             let can_move = if enemy { team_has_free } else { enemy_has_free };
             ui.vertical(|ui| {
-                if mode == Mode::AllPick {
-                    let label = if enemy { tr!(EnemySide) } else { tr!(PickSide) };
-                    let free = draft.side(enemy).iter().position(Option::is_none);
-                    let button = egui::Button::selectable(draft.seat.enemy == enemy, egui::RichText::new(label).small());
-                    if ui.add_enabled(free.is_some(), button).clicked()
-                        && let Some(place) = free
-                    {
-                        let same_role = Seat { enemy, place: draft.seat.place };
-                        clicked = Some(if draft.at(same_role).is_none() { same_role } else { Seat { enemy, place } });
-                    }
+                ui.set_width(team_total);
+                let free = draft.side(enemy).iter().position(Option::is_none);
+                let filled = draft.side(enemy).iter().flatten().count();
+                let (label, active) = if mode == Mode::AllPick {
+                    (if enemy { tr!(EnemySide) } else { tr!(PickSide) }, draft.seat.enemy == enemy && free.is_some())
                 } else {
-                    ui.label(dim(if enemy { tr!(TheEnemy) } else { tr!(YourTeam) }).small());
+                    (if enemy { tr!(TheEnemy) } else { tr!(YourTeam) }, draft.cm_active_step().is_some_and(|s| draft.cm_enemy(s) == enemy))
+                };
+                if team_header(ui, label, enemy, active, filled, mode == Mode::AllPick && free.is_some())
+                    && let Some(place) = free
+                {
+                    let same_role = Seat { enemy, place: draft.seat.place };
+                    clicked = Some(if draft.at(same_role).is_none() { same_role } else { Seat { enemy, place } });
                 }
                 ui.horizontal(|ui| {
                     for (phase, places) in phases.iter().enumerate() {
@@ -681,7 +704,7 @@ struct Did {
 fn seat_button(ui: &mut Ui, pictures: &mut Pictures, look: &SeatLook, hero: Option<&Hero>, id: Option<&str>) -> Did {
     let (rect, response) = ui.allocate_exact_size(look.size, Sense::click());
     let narrow = look.size.x < 70.0;
-    let side = if narrow { 15.0 } else { 22.0 };
+    let side = if narrow { 17.0 } else { 23.0 };
     let plate = Rect::from_min_size(pos2(rect.left() + 4.0, rect.bottom() - side - 4.0), vec2(side, side));
     let badge = ui.interact(plate, response.id.with("role"), Sense::click());
     let (taken, filling) = (id.is_some(), look.filling);
@@ -691,13 +714,18 @@ fn seat_button(ui: &mut Ui, pictures: &mut Pictures, look: &SeatLook, hero: Opti
         && !badge.hovered()
         && !ui.rect_contains_pointer(plate)
         && !build_badge.as_ref().is_some_and(|b| b.hovered() || ui.rect_contains_pointer(build_plate));
-    paint_slot_base(ui, pictures, rect, &response, seat_hovered, 9, hero, taken, filling, theme::accent(), "+", if narrow { 15.0 } else { 20.0 }, false);
+    paint_slot_base(ui, pictures, rect, &response, seat_hovered, 7, hero, taken, filling, side_ink(look.enemy), "+", if narrow { 15.0 } else { 21.0 }, false);
+    theme::focus_ring(ui, &response, rect);
+    theme::focus_ring(ui, &badge, plate);
+    if let Some(build) = &build_badge {
+        theme::focus_ring(ui, build, build_plate);
+    }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let corner = CornerRadius::same(if narrow { 4 } else { 6 });
         let over = badge.hovered();
         let fill = match (look.yours, over) {
-            (true, _) => theme::accent(),
+            (true, _) => theme::calm(),
             (false, true) => Color32::from_black_alpha(240),
             (false, false) => Color32::from_black_alpha(190),
         };
@@ -710,7 +738,7 @@ fn seat_button(ui: &mut Ui, pictures: &mut Pictures, look: &SeatLook, hero: Opti
 
         if let Some(build_resp) = &build_badge {
             let b_over = build_resp.hovered();
-            let b_fill = if b_over { theme::accent() } else { Color32::from_black_alpha(190) };
+            let b_fill = if b_over { theme::calm() } else { Color32::from_black_alpha(190) };
             painter.rect_filled(build_plate, corner, b_fill);
             if b_over {
                 painter.rect_stroke(build_plate, corner, Stroke::new(1.0, Color32::from_white_alpha(150)), StrokeKind::Inside);
@@ -722,7 +750,7 @@ fn seat_button(ui: &mut Ui, pictures: &mut Pictures, look: &SeatLook, hero: Opti
         if look.yours && !narrow {
             let words = painter.layout_no_wrap(tr!(You).to_string(), theme::heavy(10.0), Color32::WHITE);
             let tag = Rect::from_min_size(rect.min + vec2(4.0, 4.0), words.size() + vec2(10.0, 4.0));
-            painter.rect_filled(tag, CornerRadius::same(7), theme::accent());
+            painter.rect_filled(tag, CornerRadius::same(7), theme::calm());
             painter.galley(tag.min + vec2(5.0, 2.0), words, Color32::WHITE);
         }
     }
@@ -1250,7 +1278,8 @@ fn hero_row(ui: &mut Ui, pictures: &mut Pictures, input: RowInput<'_>, widest: f
         );
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(theme::ROUND), theme::card().lerp_to_gamma(theme::card_hover(), lit));
-        tiles::fill_with(painter, pictures, hero_picture, portrait, 8, 1.0);
+        tiles::fill_with(painter, pictures, hero_picture, portrait, 6, 1.0);
+        theme::focus_ring(ui, &response, rect);
 
         if show_cross {
             let ink = if hide_hovered { theme::text() } else { theme::text_dim() };

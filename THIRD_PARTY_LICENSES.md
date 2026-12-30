@@ -8,7 +8,7 @@ Dota 2 Mod Enjoyer is licensed under the GNU General Public License, version 3 o
 
 ## Rust libraries
 
-Both Windows programs are compiled from Rust crates pinned in [Cargo.lock](Cargo.lock). Direct dependencies include `eframe`, `clap`, `anyhow`, `serde`, `serde_json`, `thiserror`, `ed25519-compact`, `sha1`, `sha2`, `md-5`, `crc32fast`, `memchr`, `miniz_oxide`, `png`, `raw-window-handle`, `windows-sys`, and `winreg` (with `tempfile` for tests).
+Both Windows programs are compiled from Rust crates pinned in [Cargo.lock](Cargo.lock). Direct dependencies include `eframe`, `fastrand`, `clap`, `anyhow`, `serde`, `serde_json`, `thiserror`, `ed25519-compact`, `sha1`, `sha2`, `md-5`, `crc32fast`, `memchr`, `miniz_oxide`, `png`, `raw-window-handle`, `windows-sys`, and `winreg` (with `tempfile` for tests).
 
 The table below lists the license families used by the third-party crates compiled into the Windows binaries.
 

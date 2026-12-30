@@ -1485,12 +1485,12 @@ normal Dota" refuse to write then (3.9), and everything else only changes `picks
 
 ### 3.13 The app
 
-The app is one window. Down its left side are the logo and the names of its pages, each under
-a small drawing of what it is: Heroes, World, My picks, Draft and Builds at the top; Support,
-Settings and Help at the bottom, which open in front of the page. A bar along the bottom has a badge and one
-sentence saying where things stand, "Back to normal Dota", and Play. The side and the bar are
-panels of frosted glass: sheets that let through what is behind them, a little lighter at the
-top, with a rim that catches the light. On Windows 11 22H2 (build 22621) and newer with desktop composition on, what is behind the whole window is the
+The app is one window. In the wide sidebar, Collection groups Heroes, World and My picks.
+Match tools groups Draft and Builds. My picks shows the number of picks. At smaller sizes
+the names move below their icons. Support, Settings and Help open in front of the page.
+The bottom bar keeps the game status, "Back to normal Dota" and Play in reach. The status
+badge shrinks to a dot when space is tight. The bar and sidebar use the current theme.
+On Windows 11 22H2 (build 22621) and newer with desktop composition on, what is behind the whole window is the
 desktop, blurred by Windows itself (the "acrylic" it draws for its own panels, asked for with
 `DWMWA_SYSTEMBACKDROP_TYPE`), darkened by night and lightened by day, under a faint veil of
 the look's colour that keeps text readable. Elsewhere it is the look's own plain colour. Either
@@ -1502,7 +1502,7 @@ and starts itself again with `--no-glass`: the plain backdrop from then on. Whil
 see-through window the app also writes a marker file (`trying-glass`) and removes it on the
 second frame once the first paint completes, so even a native driver or overlay crash during
 startup or the first draw switches the next start to a plain window automatically. Settings also
-offers a "Plain window (turn off frosted glass)" checkbox directly.
+offers a "Plain window (turn off frosted glass)" switch under General.
 Nothing in the window scrolls under a panel. Play and the buttons like it are a calm shade of
 the app's colour; the page in view has a quiet sheet and a short mark of that colour beside its
 name. The app has two looks, Night and Day, and a switch with a sun and a moon at the
@@ -1512,13 +1512,15 @@ both. Text is set in Inter (`assets/fonts`), titles in its heavier cut. The badg
 says in two or three words whether the game has the picks: "Mods on", "Not in the game yet",
 "Normal Dota", "Old picks in the game", "Dota updating" or "Needs attention".
 
-- Heroes is a grid of heroes, each a card that is all picture with the name on it. Chips above it show only the heroes of one main attribute, which
-  a hero's own file names with `AttributePrimary`, or only the heroes with picks. A hero's tile
-  has a dot in the colour of its attribute. A hero's page has the list of its slots on the left, with a row
+- Heroes shows portraits with names and a mark in the colour of each hero's main attribute
+  (`AttributePrimary`). The filters show all heroes, one attribute, or heroes with picks.
+  Two buttons beside search switch between large portraits and a compact grid without losing
+  the search or filter. The choice lives in `settings.json` as `compact_heroes`, false by default.
+  A hero's page has the list of its slots on the left, with a row
   for whole sets at the top, and on the right what can go in the row that is open. The first tile
-  is always the default. Styles of the picked item or whole set are chosen in a visual style bar
-  above the tiles with style thumbnails, previous and next arrows, horizontal scrolling, and
-  set-wide style syncing on Whole sets. "Share", beside
+  is always the default. The style strip above the tiles brings the current style into view.
+  Short windows use a menu of styles to keep the items in reach. Both layouts have previous
+  and next arrows and apply a set style to the matching pieces on Whole sets. "Share", beside
   "Reset hero", copies a share code of the hero's picks (3.23).
 - World is the same page for the world slots. At the very top sit Hero trails & emblems
   (`Group::HeroOverlays`: Walk trail first, then Emblem, 3.19), so opening World lands directly on
@@ -1531,12 +1533,29 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
   pointer rests on it. Where the effects of events, an emblem, or a walk trail would go on no hero
   (3.21), the page of each says so in the open, with a button that gives them to every hero, and
   the bar at the bottom says so in the place of "ready" or "in the game".
-- My picks lists everything that is picked, the world's picks first and then each hero's. Per-hero
+- My picks lists the world's picks first and then each hero's. A hero wearing exactly one
+  set's pieces, allowing other styles and a whole-hero effect, has a link to that set in
+  Whole sets. Search finds hero names and aliases, slots, items, whole sets and their rarity.
+  While filtering, group resets disappear and Clear all and both item presets are disabled.
+  Play, Check and apply, Share and saving a preset still use the whole selection.
+  The empty page links to Heroes and World. Per-hero
   whole-hero special effects (`hero_effect`) display under the localized Special effect label with
   the effect name (and chosen Prismatic colour name when set), the hero portrait or gem icon, and a
   click opens that hero's Whole sets view. A click on any pick opens its page, and its cross takes
-  it off. Above the list are the presets:
-  picks kept under a name in `presets.json`, beside the app's settings, along with which heroes
+  it off.
+- Item presets work even on an empty selection. They use each hero's Whole sets in the
+  current catalog. High Rarity compares set rarities, skipping Seasonal costumes and sets
+  with no known rank. Ties favour a set already worn, then the one with more pieces, then
+  the first key in order, independent of language. Surprise me picks a random complete
+  outfit for each hero, leaving the current outfit out when another is available.
+  A missing item, a warning about missing files, an unavailable style, a duplicate or
+  occupied shared slot, or a mismatched persona rules out the entire set. Heroes with
+  no usable choice keep their picks. A new outfit replaces all of that hero's picks except
+  the whole-hero effect. An unchanged outfit keeps its styles. World picks and the choice
+  of effect recipients stay. As with picking by hand, starting over while picks are put
+  away replaces them. The app saves the result once and offers Undo for the whole change.
+  Saving a roll under a name keeps the actual items so it can be used again.
+- Saved presets are picks kept under a name in `presets.json`, beside the app's settings, along with which heroes
   get event effects, emblems and walk trails (`effects_for`; older presets and share codes omit
   it and leave the current recipient list untouched). A click on a preset opens its preview card,
   which lists its owners and counts, missing items, effect recipients, and how many current picks
@@ -1547,8 +1566,9 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
   around it in any alphabet, replaces the matching preset. "Share" copies a share code of what
   is picked (3.23), and "Use a code" opens a box to paste a code in: it says what the code has,
   and picks it, which can be undone, or keeps it as a preset.
-- Every page has one search box, and what is typed goes there without the box being clicked
-  first, whatever was clicked last. Escape empties it. While the Special Effects browser (below)
+- Type to search, or press Ctrl+F to focus search. The cross in the field clears it and keeps
+  the keyboard there. Escape clears the text. Naming a preset takes priority over search.
+  Escape dismisses the preset card or its question before clearing a filter. While the Special Effects browser (below)
   is open, both are for the browser's own box, unless the page's box has the keyboard. Escape
   empties the box it is for, then the browser's, and then closes the browser. A sheet in front of
   the page has the keys to itself, so that Enter, Escape and Ctrl+Z change nothing behind it. On the grid of heroes the best fit comes first: a hero whose short name was typed in full or
@@ -1571,8 +1591,8 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
   clears the inline effect search first, then closes the effect browser, then closes the modal;
   only **Equip** / **Apply changes** mutates `loadout`.
 - Once an item is picked in a slot that has effects to put on it, or when Whole sets is open for
-  a hero, a searchable Special Effects browser above the tiles chooses an effect, or removes it
-  (3.15), with All, Hero and Courier category filters and vivid default-colour dots on colorable
+  a hero, the Special effect browser uses the space of the item grid. Done returns to the
+  items. The effect choices (3.15) have search, category filters and default-colour dots on colorable
   Ethereal effects. When a colorable whole-hero special effect is active on Whole sets, an inline
   one-click Prismatic Gem colour swatch row (Default plus 16 colour circles) lets the player pick
   a colour and keeps it when switching between colorable effects. The Special Effects card also
@@ -1585,7 +1605,7 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
   The mark is also on what typing finds, on the rows of a hero's page and on My picks.
 - The page of a slot whose default item several heroes share says so and names them. A pick
   there takes the place of what another of those heroes had picked.
-- Low-end PC mode is a checkbox in the settings (3.18). It is kept with the app's own settings
+- Low-end PC mode is a switch in the settings (3.18). It is kept with the app's own settings
   and is no pick.
 - In a hero's list, under what the hero wears, a few words say where the slots for ability
   effects begin (3.11). The "?" of such a slot's page says what a pick there does and, once an
@@ -1627,21 +1647,23 @@ says in two or three words whether the game has the picks: "Mods on", "Not in th
   to give it a star, and, in a build that names them (`crates/dme-app/src/support.rs`), where
   the maker takes donations: a page for PayPal, and wallets whose addresses are copied with a
   click. The app opens `https` addresses only, and asks for nothing by itself.
-- "Draft" on the left side opens the draft helper (5). `--open draft` shows it in a picture.
-- "Builds" on the left side opens the build helper (6). `--open builds:axe:offlane` shows
+- Draft (5) shows team counts and marks the team and seat being filled.
+  `--open draft` shows it in a picture.
+- Builds (6) offers shortcuts to Start, Core items, Skills and available Talents when a build
+  needs scrolling. `--open builds:axe:offlane` shows
   the build of a hero in a role in a picture, and `--open builds` the page with no hero.
-- "Settings" on the left side opens the settings page, with: the language of the window (3.28);
-  "My Hero Pool" (5.5); which heroes get the effects of events and an emblem (3.21), as every
-  hero, the heroes picked for, or heroes chosen from a list; under Play and launch, In-game shop
-  builds (6.6), Dota launch options (`-map dota`, `-novid`, `-high`, `-console`, `-nojoy`,
-  Graphics API choice between Default, DirectX 11 and Vulkan, validated custom launch options,
-  and Low-end PC mode, 3.18); under Window and behavior, startup page (`Heroes`, `Draft` or
-  `Builds`), "Minimize window after Play" and "Plain window (turn off frosted glass)" (3.13);
-  under Updates, "Auto-mend after Dota updates" (3.27, on by default) and "Update automatically"
-  (4.2, off by default); under Files and maintenance, where Dota and the app data live, buttons
-  to open either folder in Windows Explorer, "Rebuild cache" (`catalog::clear_cache` plus a fresh
-  VPK and picture reload) and "Reset settings" with confirmation (preserving picks, presets,
-  Dota folder and language); and the version and license. `--open settings` shows it in a picture.
+- Settings has four tabs that stay visible while their contents scroll. Clicking a switch
+  or its description changes it once. `--open settings` shows General in a picture.
+  - General has the language (3.28), startup page (Heroes, Draft or Builds), "Minimize
+    window after Play" and "Plain window (turn off frosted glass)".
+  - Heroes & effects has My Hero Pool (5.5) and the choice of heroes for event effects,
+    emblems and trails (3.21). The hero pool link on Draft opens this tab directly.
+  - Play & launch has shop builds (6.6), the graphics API, launch options and Low-end PC
+    mode (3.18).
+  - Updates & files has "Auto-mend after Dota updates" (3.27, on by default), "Update
+    automatically" (4.2, off by default) and links to the Dota and app data folders.
+    Rebuild cache clears the catalog and reloads the VPK and pictures. Reset settings asks
+    for confirmation and keeps picks, presets, the Dota folder and the language.
 
 The app reads the game's files on a thread of its own and pictures on three to six more, based on
 the computer's CPU cores. Only that first

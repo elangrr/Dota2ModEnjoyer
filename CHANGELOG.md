@@ -2,6 +2,15 @@
 
 The newest version comes first. After an update, the app shows once what is new in it.
 
+## 1.5.0
+
+- Redesigned Night and Day themes with a responsive sidebar that shows your pick count and adapts to smaller windows.
+- Added High Rarity and Surprise me item presets in My picks to dress every hero in a complete set with one-step Undo.
+- Added a compact hero grid option and search in My picks by hero, set, rarity, slot or item, with set links straight to styles.
+- Improved style selectors and special effect browsing so long names stay readable and narrow windows have more room for items.
+- Reorganized Settings into four tabs and kept Draft's hero pool shortcut pointed straight at your pool.
+- Improved Draft team counts and active seat highlights, added Builds section jump buttons, and gave Worked and Crashed runs distinct colors in History.
+
 ## 1.4.0
 
 - Right-click an item or set to preview it and compare styles side by side.

@@ -80,6 +80,7 @@ pub fn list_box(ui: &mut Ui, pictures: &mut Pictures, line: &Line, wide: f32) ->
         let arrow = vec![tip + vec2(-4.5, -5.5), tip + vec2(4.5, -5.5), tip];
         painter.add(egui::Shape::convex_polygon(arrow, theme::text_dim(), Stroke::NONE));
     }
+    theme::focus_ring(ui, &response, rect);
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -161,6 +162,7 @@ pub fn halves<const N: usize>(ui: &mut Ui, salt: &str, high: f32, words: [&str; 
         left += wide[index];
         let mut response = ui.interact(half, egui::Id::unique(salt).with(index), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let chosen = index == on;
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), chosen, words[index]));
         if ui.is_rect_visible(half) {
             if chosen {
                 ui.painter().rect_filled(half, CornerRadius::same(7), theme::accent().gamma_multiply(if theme::is_day() { 0.18 } else { 0.26 }));
@@ -170,6 +172,7 @@ pub fn halves<const N: usize>(ui: &mut Ui, salt: &str, high: f32, words: [&str; 
             let ink = if chosen { theme::accent_text() } else { theme::text() };
             let pos = half.center() - galley.size() / 2.0;
             ui.painter().galley_with_override_text_color(pos, galley, ink);
+            theme::focus_ring(ui, &response, half);
         }
         if let Some(hints) = hints {
             response = response.on_hover_text(hints[index]);

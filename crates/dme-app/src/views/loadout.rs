@@ -13,11 +13,13 @@ use eframe::egui::{self, Align, Align2, Color32, CornerRadius, CursorIcon, FontI
 use super::heroes::fits_either;
 use super::rarity::RarityMask;
 use super::tiles::{self, Detail, Look, Tile, WHOLE, fit};
-use super::{dim, effect_search_id, fits, question_mark, rarity, search_id, title_bar, widgets};
+use super::{dim, effect_search_id, fits, question_mark, rarity, title_bar, widgets};
+#[cfg(test)]
+use super::search_id;
 use crate::pictures::Pictures;
 use crate::theme;
 
-const LIST_WIDTH: f32 = 310.0;
+const LIST_WIDTH: f32 = 288.0;
 pub(super) const ROW_HEIGHT: f32 = 60.0;
 const ITEM_LOOK: Look = Look { picture: vec2(150.0, 100.0), name_lines: 2, note: false, name_over: false };
 const SET_LOOK: Look = Look { picture: vec2(110.0, 167.0), name_lines: 3, note: true, name_over: false };
@@ -94,7 +96,7 @@ fn choice_cache_id() -> egui::Id {
 
 pub fn show(ui: &mut Ui, mut page: Page<'_>) -> Answer {
     page.open_a_row_that_exists();
-    let list_width = (ui.available_width() * 0.36).clamp(220.0, LIST_WIDTH);
+    let list_width = (ui.available_width() * 0.325).clamp(210.0, LIST_WIDTH);
     let mut answer = Answer::default();
     egui::Panel::left("slots")
         .exact_size(list_width)
@@ -138,7 +140,7 @@ fn slot_title_bar(ui: &mut Ui, title: &str, note: Option<&str>, search: &mut Str
         });
         ui.add_space(4.0);
         let search_w = (avail - 14.0).clamp(180.0, 260.0);
-        ui.add(egui::TextEdit::singleline(search).id(search_id()).hint_text(hint).desired_width(search_w));
+        super::search_field(ui, super::search_id(), search, hint, search_w);
         ui.add_space(4.0);
     }
 }
@@ -180,6 +182,7 @@ impl<'a> Page<'a> {
                     picture: worn.and_then(|set| set.picture.as_deref()).or(hero.picture.as_deref()),
                     band: worn.and_then(|set| rarity::color(self.rarities, set.rarity)),
                     open: *self.row == Row::Sets,
+                    in_picks: false,
                     clear_hint: tr!(BackToDefaultLook),
                     has_warning: worn.is_some_and(|set| set_has_gaps(set, self.slots)),
                     color_dot: hero_fx.and_then(|(effect, style)| effect_color(effect, style)),
@@ -236,6 +239,7 @@ impl<'a> Page<'a> {
                     picture,
                     band: picked.and_then(|(_, entry)| rarity::color(self.rarities, entry.rarity)),
                     open: matches!(&*self.row, Row::Slot(id) if *id == slot.id),
+                    in_picks: false,
                     clear_hint: tr!(BackToDefault),
                     has_warning: picked.is_some_and(|(_, entry)| !entry.gaps.is_empty()),
                     color_dot,
@@ -366,24 +370,19 @@ impl<'a> Page<'a> {
     }
 
     fn sets(&mut self, ui: &mut Ui, hero: &Hero) -> Answer {
-        slot_title_bar(ui, tr!(WholeSets), None, self.search, tr!(FindSetHint));
+        let hero_fx_pool = hero_effects_pool(self.slots);
+        let browsing = !hero_fx_pool.is_empty() && browsing_effects(ui, &hero.id, "sets");
         let existing = ui.data(|data| data.get_temp::<Arc<ChoiceCache>>(choice_cache_id()));
         let meta = self.slot_meta(existing.as_ref(), &hero.sets, |s| s.rarity, Some(&hero.sets));
-        if ui.available_height() < 460.0 && (meta.present.iter().take(2).count() > 1 || !self.asked.is_empty()) {
-            let label = if self.asked.is_empty() { tr!(FilterRarity).to_string() } else { format!("{} ({})", tr!(FilterRarity), self.asked.len()) };
-            let trigger = ui.button(label);
-            egui::Popup::from_toggle_button_response(&trigger).show(|ui| {
-                ui.set_width(320.0);
-                rarity::chips(ui, self.rarities, &meta.present, self.asked);
-            });
-        } else {
+        if !browsing {
+            slot_title_bar(ui, tr!(WholeSets), None, self.search, tr!(FindSetHint));
             rarity::chips(ui, self.rarities, &meta.present, self.asked);
         }
 
         let hero_id = Some(hero.id.as_str());
         let mut answer = Answer::default();
 
-        if let Some(worn) = worn_set(hero, self.loadout)
+        if !browsing && let Some(worn) = worn_set(hero, self.loadout)
             && let Some(plan) = set_style_plan(worn, self.slots, self.loadout, hero_id)
             && let Some(target) = style_selector_card(
                 ui,
@@ -397,7 +396,6 @@ impl<'a> Page<'a> {
             answer.changed |= apply_set_style(worn, self.slots, self.loadout, hero_id, target);
         }
 
-        let hero_fx_pool = hero_effects_pool(self.slots);
         let mut to_the_trails = false;
         if !hero_fx_pool.is_empty() {
             let active_fx = self.loadout.hero_effect_with_style(&hero.id);
@@ -420,6 +418,9 @@ impl<'a> Page<'a> {
                 answer.changed = true;
             }
             to_the_trails = card_action.open_global_trail;
+            if card_action.browsing && !to_the_trails {
+                return answer;
+            }
         } else if let Some(trail) = &self.global_trail {
             let max_w = ui.available_width().max(0.0);
             to_the_trails = global_trail_shortcut_pill(ui, trail, max_w).clicked();
@@ -435,7 +436,7 @@ impl<'a> Page<'a> {
         let default_first = cache.default_first;
 
         let bare = !self.loadout.of(hero_id).any(|pick| !pick.slot.eq_ignore_ascii_case(HERO_EFFECT_SLOT));
-        let look = if ui.available_height() < 280.0 {
+        let look = if ui.available_height() < 350.0 {
             Look { picture: vec2(110.0, 112.0), name_lines: 2, ..SET_LOOK }
         } else {
             SET_LOOK
@@ -503,7 +504,10 @@ impl<'a> Page<'a> {
             () if !slot.shared_with.is_empty() && note_of(slot).is_none() => Some(shared_note(slot)),
             () => note_of(slot).map(str::to_string),
         };
-        slot_title_bar(ui, &slot.name, note.as_deref().filter(|_| !in_the_open), self.search, tr!(SearchHint));
+        let browsing = current_entry.is_some() && !slot.effects.is_empty() && browsing_effects(ui, hero_id.unwrap_or("world"), &slot.id);
+        if !browsing {
+            slot_title_bar(ui, &slot.name, note.as_deref().filter(|_| !in_the_open), self.search, tr!(SearchHint));
+        }
         if let Some(note) = note.filter(|_| in_the_open) {
             ui.label(dim(note));
             ui.add_space(6.0);
@@ -511,7 +515,7 @@ impl<'a> Page<'a> {
         let for_heroes = self.hero.is_none() && (slot.is_for_an_event() || slot.is_for_an_emblem()
             || slot.is_for_trails() || matches!(slot.id.as_str(), "head_effect" | "death_effect"));
         if for_heroes && let Some(entry) = current_entry {
-            ui.label(RichText::new(&entry.name).strong().color(theme::accent()));
+            ui.label(RichText::new(&entry.name).strong().color(theme::accent_text()));
         }
         if for_heroes && let Some(why) = reaching_nobody(self.loadout) {
             ui.horizontal_wrapped(|ui| {
@@ -526,10 +530,12 @@ impl<'a> Page<'a> {
         }
         let existing = ui.data(|data| data.get_temp::<Arc<ChoiceCache>>(choice_cache_id()));
         let meta = self.slot_meta(existing.as_ref(), &slot.items, |e| e.rarity, None);
-        rarity::chips(ui, self.rarities, &meta.present, self.asked);
+        if !browsing {
+            rarity::chips(ui, self.rarities, &meta.present, self.asked);
+        }
 
         if let (Some(pick), Some(entry)) = (&current, current_entry) {
-            if !entry.styles.is_empty() {
+            if !browsing && !entry.styles.is_empty() {
                 let chosen = if is_color_styles(&entry.styles) {
                     let swatches: Vec<ColorSwatch<'_>> = entry
                         .styles
@@ -585,6 +591,9 @@ impl<'a> Page<'a> {
                     let choice = next_fx.map(|(id, _)| id).or_else(|| pick.default_courier_effect().map(|_| 0));
                     self.loadout.set(pick.clone().with_effect(choice));
                     changed = true;
+                }
+                if card_action.browsing {
+                    return changed;
                 }
             }
             if let Some(warning) = gaps_note(&entry.gaps) {
@@ -1073,6 +1082,7 @@ fn style_selector_card(
 ) -> Option<u32> {
     let mut selected: Option<u32> = None;
     let base_id = ui.make_persistent_id(("style_card", &salt));
+    let compact = ui.available_height() < 410.0;
     let active_pos = active.and_then(|idx| choices.iter().position(|choice| choice.index == idx));
     let total = choices.len();
     let prefix = match (kind, active_pos) {
@@ -1097,36 +1107,68 @@ fn style_selector_card(
             let inner_w = ui.available_width().max(0.0);
             ui.set_width(inner_w);
 
-            let stepped = choice_head(ui, base_id, &prefix, active_name, None, choices.len() > 1);
+            let mut trigger = None;
+            let stepped = if compact {
+                let top = ui.next_widget_position();
+                let step = ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| choice_head(ui, base_id, &prefix, active_name, None, choices.len() > 1)).inner
+                }).inner;
+                let rect = Rect::from_min_size(top, vec2((inner_w - 60.0).max(0.0), 24.0));
+                let open = ui.interact(rect, base_id.with("choose"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let ink = if open.hovered() { theme::accent_text() } else { theme::text_dim() };
+                paint_v_triangle(ui.painter(), rect.left_center() + vec2(6.0, 0.0), false, ink);
+                theme::focus_ring(ui, &open, rect);
+                open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &prefix));
+                trigger = Some(open.on_hover_text(active_name));
+                step
+            } else {
+                choice_head(ui, base_id, &prefix, active_name, None, choices.len() > 1)
+            };
             if let Some(delta) = stepped {
                 selected = step_style_index(choices, active, delta);
             }
 
-            ui.add_space(6.0);
-
             let visual = has_distinct_pictures(choices.iter().map(|choice| choice.picture));
-            egui::ScrollArea::horizontal()
-                .id_salt(("style_strip", &salt))
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for (pos, choice) in choices.iter().enumerate() {
-                            let chosen = active == Some(choice.index);
-                            let response = if visual {
-                                style_visual_card(ui, pictures, pos, total, choice, chosen)
-                            } else {
-                                style_compact_pill(ui, pos, choice, chosen)
-                            };
-                            if response.clicked() && !chosen {
-                                selected = Some(choice.index);
-                            }
-                            if stepped.is_some() && selected == Some(choice.index) {
-                                response.scroll_to_me(Some(Align::Center));
-                            }
-                        }
+            let mut strip = |ui: &mut Ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let key = base_id.with(("last_visible", compact));
+                let frame = ui.ctx().cumulative_frame_nr();
+                let reveal = ui.data_mut(|data| {
+                    let last = data.get_temp::<(u64, Option<u32>)>(key);
+                    data.insert_temp(key, (frame, active));
+                    last.is_none_or(|(when, style)| frame > when + 1 || style != active)
+                });
+                for (pos, choice) in choices.iter().enumerate() {
+                    let chosen = active == Some(choice.index);
+                    let response = if visual {
+                        style_visual_card(ui, pictures, pos, total, choice, chosen)
+                    } else {
+                        style_compact_pill(ui, pos, choice, chosen)
+                    };
+                    theme::focus_ring(ui, &response, response.rect);
+                    if response.clicked() && !chosen {
+                        selected = Some(choice.index);
+                    }
+                    if reveal && chosen {
+                        response.scroll_to_me(Some(Align::Center));
+                    }
+                }
+            };
+            if let Some(trigger) = trigger {
+                egui::Popup::from_toggle_button_response(&trigger).show(|ui| {
+                    ui.set_width(inner_w.clamp(210.0, 500.0));
+                    egui::ScrollArea::vertical().id_salt(("style_menu", &salt)).max_height(188.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(&mut strip);
                     });
                 });
+            } else {
+                ui.add_space(3.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt(("style_strip", &salt))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| { ui.horizontal(&mut strip); });
+            }
         });
     ui.add_space(6.0);
     selected
@@ -1249,6 +1291,11 @@ struct EffectPickerState {
 
 fn effect_picker_state_id() -> egui::Id {
     egui::Id::unique("special effect picker state")
+}
+
+fn browsing_effects(ui: &Ui, owner: &str, row: &str) -> bool {
+    ui.data(|data| data.get_temp::<EffectPickerState>(effect_picker_state_id()))
+        .is_some_and(|state| state.open && state.owner == owner && state.row == row)
 }
 
 fn effect_matches_category(effect: &Effect, category: EffectCategory, on_a_hero: bool) -> bool {
@@ -1480,8 +1527,11 @@ fn global_trail_shortcut_pill(ui: &mut Ui, trail: &GlobalTrail<'_>, max_w: f32) 
     response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
 }
 
+const EFFECT_ROW_HEIGHT: f32 = 40.0;
+
 fn effect_choice_card(ui: &mut Ui, effect: &Effect, selected: bool, show_tag: bool, on_a_hero: bool, size: Vec2) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), selected, &effect.name));
     let mut elided = false;
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
@@ -1504,6 +1554,12 @@ fn effect_choice_card(ui: &mut Ui, effect: &Effect, selected: bool, show_tag: bo
         }
 
         let name_left = rect.left() + 22.0;
+        let name_font = if selected { theme::heavy(13.0) } else { FontId::proportional(13.0) };
+        let name_ink = if selected { theme::accent_text() } else { theme::text() };
+        let galley = widgets::ellipsized_galley(&painter, &effect.name, name_font, name_ink, right - name_left, 2);
+        elided = galley.elided;
+        painter.galley(pos2(name_left, rect.center().y - galley.size().y / 2.0), galley.clone(), name_ink);
+
         if show_tag {
             let tag = if effect.for_couriers {
                 tr!(EffectTagCourier)
@@ -1516,23 +1572,16 @@ fn effect_choice_card(ui: &mut Ui, effect: &Effect, selected: bool, show_tag: bo
             let tag_ink = if effect.for_couriers { courier_dot_color() } else { theme::accent_text() };
             let tag_galley = painter.layout_no_wrap(tag.to_string(), FontId::proportional(10.5), tag_ink);
             let tag_w = tag_galley.size().x + 10.0;
-            if right - tag_w - 6.0 - name_left >= 64.0 {
+            if name_left + galley.size().x + 6.0 + tag_w <= right {
                 let pill = Rect::from_min_size(pos2(right - tag_w, rect.center().y - 9.0), vec2(tag_w, 18.0));
                 let pill_fill = tag_base.gamma_multiply(if theme::is_day() { 0.14 } else { 0.18 });
                 painter.rect_filled(pill, CornerRadius::same(9), pill_fill);
                 painter.galley(pos2(pill.left() + 5.0, pill.center().y - tag_galley.size().y / 2.0), tag_galley, tag_ink);
-                right = pill.left() - 6.0;
             }
         }
 
-        let name_room = (right - name_left).max(0.0);
-        let name_font = if selected { theme::heavy(theme::SMALL + 0.5) } else { FontId::proportional(theme::SMALL + 0.5) };
-        let name_ink = if selected { theme::accent_text() } else { theme::text() };
-        let galley = widgets::ellipsized_galley(&painter, &effect.name, name_font, name_ink, name_room, 1);
-        elided = galley.elided;
-        painter.galley(pos2(name_left, rect.center().y - galley.size().y / 2.0), galley, name_ink);
-
         painter.rect_stroke(rect, round, stroke, StrokeKind::Inside);
+        theme::focus_ring(ui, &response, rect);
     }
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let ethereal_note = on_a_hero && effect.colorable;
@@ -1544,23 +1593,11 @@ fn effect_choice_card(ui: &mut Ui, effect: &Effect, selected: bool, show_tag: bo
     }
 }
 
-fn effect_search_input(ui: &mut Ui, search: &mut String, total_w: f32, clear_id: egui::Id) {
-    let pad = ui.spacing().button_padding.x * 2.0 + 8.0;
-    let clear_w = if search.is_empty() { 0.0 } else { 22.0 + ui.spacing().item_spacing.x };
-    let edit_w = (total_w - pad - clear_w).max(0.0);
-    ui.add(egui::TextEdit::singleline(search).id(effect_search_id()).hint_text(tr!(SearchEffects)).desired_width(edit_w));
-    if !search.is_empty() {
-        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-        if clear_cross(ui, rect, clear_id, 4.0, 1.5, theme::text_dim(), tr!(RemoveEffect)).clicked() {
-            search.clear();
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct EffectCardAction {
     next: Option<Option<(u32, u32)>>,
     open_global_trail: bool,
+    browsing: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1588,6 +1625,7 @@ fn special_effect_card(
         };
     }
 
+    let was_open = state.open;
     if state.open && widgets::has_keys(ui) && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         if !state.search.is_empty() {
             state.search.clear();
@@ -1605,14 +1643,8 @@ fn special_effect_card(
     let active_style = active.map_or(0, |(_, style)| style);
     let active_effect = active_id.and_then(|id| pool.iter().find(|effect| effect.id == id));
     let active_color = active_effect.filter(|_| allow_prismatic).and_then(|effect| effect_color(effect, active_style));
-    let compact_color = allow_prismatic && pane_avail_h < 380.0 && active_effect.is_some_and(|e| e.colorable);
-    let active_label = active_effect.map(|effect| {
-        if allow_prismatic && !compact_color {
-            effect_in_words(effect, active_style)
-        } else {
-            Cow::Borrowed(effect.name.as_str())
-        }
-    });
+    let compact_color = allow_prismatic && (pane_avail_h < 410.0 || ui.available_width() < 545.0) && active_effect.is_some_and(|e| e.colorable);
+    let active_label = active_effect.map(|effect| effect.name.as_str());
     let mut action = EffectCardAction::default();
     let base_id = ui.make_persistent_id(("special_effect_card", owner_key, row_key));
     let border = if active_effect.is_some() { Stroke::new(1.5, theme::accent()) } else { Stroke::new(1.0, theme::line()) };
@@ -1702,7 +1734,7 @@ fn special_effect_card(
                         Some(label) => {
                             let dot_pad = if active_color.is_some() && pill_room >= 44.0 { 13.0 } else { 0.0 };
                             let text_room = (pill_room - 16.0 - dot_pad).max(12.0);
-                            let galley = widgets::ellipsized_galley(&painter, label.as_ref(), theme::heavy(theme::SMALL), theme::accent_text(), text_room, 1);
+                            let galley = widgets::ellipsized_galley(&painter, *label, theme::heavy(theme::SMALL), theme::accent_text(), text_room, 1);
                             badge_elided = galley.elided;
                             let pill_w = (galley.size().x + 16.0 + dot_pad).min(pill_room);
                             let pill = Rect::from_min_size(pos2(pill_left, left_rect.center().y - 11.0), vec2(pill_w, 22.0));
@@ -1764,11 +1796,15 @@ fn special_effect_card(
             }
 
             let left_resp = left_resp.on_hover_cursor(CursorIcon::PointingHand);
-            let compact = inner_w < 560.0 || pane_avail_h < 380.0;
-            if badge_elided && let Some(label) = &active_label {
-                left_resp.on_hover_text(label.as_ref());
-            } else if compact && let Some(hint) = whole_set_hint {
-                left_resp.on_hover_text(hint);
+            if badge_elided || whole_set_hint.is_some() {
+                left_resp.on_hover_ui(|ui| {
+                    if badge_elided && let Some(label) = &active_label {
+                        ui.label(*label);
+                    }
+                    if let Some(hint) = whole_set_hint {
+                        ui.label(hint);
+                    }
+                });
             }
 
             if let Some(effect) = active_effect.filter(|_| compact_color) {
@@ -1787,39 +1823,8 @@ fn special_effect_card(
                     }
                 });
             }
-            match (whole_set_hint.filter(|_| !compact), global_trail.filter(|_| !compact_color)) {
-                (Some(hint), Some(trail)) => {
-                    ui.add_space(3.0);
-                    let hint_w = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(theme::SMALL - 0.5), theme::text_dim()).size().x;
-                    let pill_w = global_trail_pill_width(ui, trail);
-                    if hint_w + pill_w + 14.0 <= inner_w {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(hint).size(theme::SMALL - 0.5).color(theme::text_dim()));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if global_trail_shortcut_pill(ui, trail, pill_w.min(inner_w)).clicked() {
-                                    action.open_global_trail = true;
-                                }
-                            });
-                        });
-                    } else {
-                        ui.label(RichText::new(hint).size(theme::SMALL - 0.5).color(theme::text_dim()));
-                        ui.add_space(4.0);
-                        if global_trail_shortcut_pill(ui, trail, inner_w).clicked() {
-                            action.open_global_trail = true;
-                        }
-                    }
-                }
-                (Some(hint), None) => {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(hint).size(theme::SMALL - 0.5).color(theme::text_dim()));
-                }
-                (None, Some(trail)) => {
-                    ui.add_space(4.0);
-                    if global_trail_shortcut_pill(ui, trail, inner_w).clicked() {
-                        action.open_global_trail = true;
-                    }
-                }
-                (None, None) => {}
+            if !compact_color && let Some(trail) = global_trail {
+                action.open_global_trail = global_trail_shortcut_pill(ui, trail, inner_w).clicked();
             }
             if whole_set_hint.is_none() && on_a_hero && active_effect.is_some_and(|effect| effect.colorable) {
                 ui.add_space(2.0);
@@ -1829,10 +1834,6 @@ fn special_effect_card(
             if allow_prismatic && !compact_color
                 && let Some(effect) = active_effect.filter(|effect| effect.colorable)
             {
-                ui.add_space(5.0);
-                let (div_rect, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
-                ui.painter().line_segment([div_rect.left_center(), div_rect.right_center()], Stroke::new(1.0, theme::line().gamma_multiply(0.65)));
-                ui.add_space(5.0);
                 let swatches = hero_effect_swatches(effect);
                 if let Some(next_style) = prismatic_swatch_strip(ui, &swatches, active_style, None) {
                     action.next = Some(Some((effect.id, next_style)));
@@ -1840,11 +1841,7 @@ fn special_effect_card(
             }
 
             if state.open {
-                ui.add_space(6.0);
-                let (div_rect, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
-                ui.painter().line_segment([div_rect.left_center(), div_rect.right_center()], Stroke::new(1.0, theme::line().gamma_multiply(0.75)));
-                ui.add_space(6.0);
-
+                ui.separator();
                 let (all_n, primary_n, secondary_n) = effect_category_counts(pool, on_a_hero);
                 let all_label = tr!(AllCount, count = all_n);
                 let primary_label = if on_a_hero { tr!(HeroEffectsCount, count = primary_n) } else { tr!(CourierEffectsCount, count = primary_n) };
@@ -1855,13 +1852,13 @@ fn special_effect_card(
                     (EffectCategory::Secondary, secondary_label.as_str()),
                 ];
                 let tabs_w: f32 = tabs.iter().map(|(_, label)| effect_tab_width(ui, label)).sum::<f32>() + 12.0;
-                let single_row = inner_w >= 520.0 && (inner_w - tabs_w - 18.0) >= 160.0;
+                let single_row = inner_w - tabs_w - 18.0 >= 160.0;
 
                 if single_row {
                     let search_total_w = (inner_w - tabs_w - 18.0).clamp(160.0, 260.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        effect_search_input(ui, &mut state.search, search_total_w, base_id.with("clear_search"));
+                        super::search_field(ui, effect_search_id(), &mut state.search, tr!(SearchEffects), search_total_w);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             for (cat, label) in tabs.into_iter().rev() {
@@ -1874,7 +1871,7 @@ fn special_effect_card(
                 } else {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        effect_search_input(ui, &mut state.search, inner_w, base_id.with("clear_search"));
+                        super::search_field(ui, effect_search_id(), &mut state.search, tr!(SearchEffects), inner_w);
                     });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
@@ -1896,8 +1893,7 @@ fn special_effect_card(
                     ui.add_space(4.0);
                 } else {
                     const CARD_GAP: f32 = 6.0;
-                    const CARD_H: f32 = 36.0;
-                    let max_height = (pane_avail_h * 0.45).clamp(130.0, 220.0);
+                    let max_height = (ui.available_height() - 10.0).max(EFFECT_ROW_HEIGHT);
                     let grid_w = (inner_w - 14.0).max(0.0);
                     let cols = effect_grid_columns(grid_w);
                     let card_w = ((grid_w - CARD_GAP * (cols.saturating_sub(1) as f32)) / cols as f32).max(0.0);
@@ -1909,12 +1905,12 @@ fn special_effect_card(
                             .id_salt(("effect_grid", owner_key, row_key))
                             .max_height(max_height)
                             .auto_shrink([false, true])
-                            .show_rows(ui, CARD_H, rows, |ui, visible| {
+                            .show_rows(ui, EFFECT_ROW_HEIGHT, rows, |ui, visible| {
                                 for row in visible {
                                     ui.horizontal(|ui| {
                                         for &effect in &filtered[row * cols..((row + 1) * cols).min(filtered.len())] {
                                             let selected = active_id == Some(effect.id);
-                                            if effect_choice_card(ui, effect, selected, show_tag, on_a_hero, vec2(card_w, CARD_H)).clicked() {
+                                            if effect_choice_card(ui, effect, selected, show_tag, on_a_hero, vec2(card_w, EFFECT_ROW_HEIGHT)).clicked() {
                                                 if selected {
                                                     action.next = Some(None);
                                                 } else {
@@ -1939,6 +1935,10 @@ fn special_effect_card(
             }
         });
 
+    if was_open != state.open {
+        ui.ctx().request_discard("Reflow the effect browser and item grid");
+    }
+    action.browsing = state.open;
     ui.data_mut(|data| data.insert_temp(state_id, state));
     ui.add_space(6.0);
     action
@@ -2058,6 +2058,7 @@ pub(super) struct RowLook<'a> {
     pub picture: Option<&'a str>,
     pub band: Option<Color32>,
     pub open: bool,
+    pub in_picks: bool,
     pub clear_hint: &'a str,
     pub has_warning: bool,
     pub color_dot: Option<[u8; 3]>,
@@ -2079,9 +2080,9 @@ pub(super) fn row_with_effect<'a>(
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), ROW_HEIGHT), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
-        let fill = if look.open {
+        let fill = if look.open || (look.in_picks && response.hovered()) {
             theme::card_hover()
-        } else if response.hovered() {
+        } else if look.in_picks || response.hovered() {
             theme::card()
         } else {
             Color32::TRANSPARENT
@@ -2092,7 +2093,12 @@ pub(super) fn row_with_effect<'a>(
             painter.rect_filled(bar, CornerRadius::same(2), theme::accent());
         }
 
-        let thumb = Rect::from_min_size(rect.min + vec2(12.0, 8.0), vec2(66.0, 44.0));
+        let narrow = rect.width() < 250.0;
+        let thumb = if narrow {
+            Rect::from_min_size(rect.min + vec2(8.0, 10.0), vec2(40.0, 40.0))
+        } else {
+            Rect::from_min_size(rect.min + vec2(12.0, 8.0), vec2(66.0, 44.0))
+        };
         tiles::paint_well(&painter, thumb, 4, look.picture.is_some());
         if let Some((texture, size)) = look.picture.and_then(|path| pictures.get(path)) {
             let tint = if look.picked { Color32::WHITE } else { Color32::from_gray(120) };
@@ -2108,10 +2114,12 @@ pub(super) fn row_with_effect<'a>(
             paint_effect_badge(&painter, thumb);
         }
 
-        let left = thumb.right() + 10.0;
-        let width = (rect.right() - left - if look.picked { 38.0 } else { 10.0 }).max(0.0);
-        let label = widgets::ellipsized_galley(&painter, look.label, FontId::proportional(theme::SMALL), theme::text_dim(), width, 1);
-        painter.galley(pos2(left, rect.top() + 11.0), label, theme::text_dim());
+        let left = thumb.right() + if narrow { 7.0 } else { 10.0 };
+        let width = (rect.right() - left - if look.picked { 36.0 } else { 10.0 }).max(0.0);
+        let label_color = if look.open { theme::accent_text() } else { theme::text() };
+        let label = widgets::ellipsized_galley(&painter, look.label, theme::heavy(13.0), label_color, width, 1);
+        let label_cut = label.elided;
+        painter.galley(pos2(left, rect.top() + 11.0), label, label_color);
         let color = if look.picked { theme::text() } else { theme::text_dim() };
         let (value_left, value_width) = match look.color_dot.filter(|_| width >= 24.0) {
             Some(rgb) => {
@@ -2121,9 +2129,20 @@ pub(super) fn row_with_effect<'a>(
             None => (left, width),
         };
         let value = value();
-        let mut job = widgets::ellipsized_job(value.as_ref(), FontId::proportional(theme::BODY), color, value_width, 1);
+        let mut job = widgets::ellipsized_job(value.as_ref(), FontId::proportional(13.5), color, value_width, 1);
         job.wrap.break_anywhere = true;
-        painter.galley(pos2(value_left, rect.top() + 29.0), painter.layout_job(job), color);
+        let name = painter.layout_job(job);
+        if label_cut || name.elided || look.has_warning {
+            response.clone().on_hover_ui(|ui| {
+                ui.label(theme::title(look.label, 14.0));
+                ui.label(value.as_ref());
+                if look.has_warning && let Some(note) = warning() {
+                    ui.label(RichText::new(note).color(theme::warn()));
+                }
+            });
+        }
+        painter.galley(pos2(value_left, rect.top() + 30.0), name, color);
+        theme::focus_ring(ui, &response, rect);
     }
 
     let mut cleared = false;
@@ -2133,19 +2152,14 @@ pub(super) fn row_with_effect<'a>(
         cleared = cross.clicked();
     }
     let clicked = response.clicked() && !cleared;
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    if look.has_warning {
-        response.on_hover_ui(|ui| {
-            if let Some(warning) = warning() {
-                ui.label(warning);
-            }
-        });
-    }
+    response.on_hover_cursor(CursorIcon::PointingHand);
     RowAnswer { clicked, cleared }
 }
 
-pub(super) fn clear_cross(ui: &mut Ui, rect: Rect, id: egui::Id, arm: f32, stroke_width: f32, idle_color: Color32, hint: &str) -> egui::Response {
+pub(crate) fn clear_cross(ui: &mut Ui, rect: Rect, id: egui::Id, arm: f32, stroke_width: f32, idle_color: Color32, hint: &str) -> egui::Response {
     let cross = ui.interact(rect, id, Sense::click());
+    cross.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), hint));
+    theme::focus_ring(ui, &cross, rect);
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if cross.hovered() {
@@ -2161,7 +2175,7 @@ pub(super) fn clear_cross(ui: &mut Ui, rect: Rect, id: egui::Id, arm: f32, strok
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::page_frame;
+    use super::super::tests::{click, page_frame};
     use super::*;
 
     const AXE: &str = "npc_dota_hero_axe";
@@ -2371,10 +2385,6 @@ mod tests {
             out.push(Effect { id: 15 + i, name, for_couriers: true, colorable: true, default_color: Some(rgb) });
         }
         out
-    }
-
-    fn click(at: Pos2) -> [Vec<egui::Event>; 2] {
-        [true, false].map(|pressed| vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }])
     }
 
     fn run_click(ctx: &egui::Context, screen: Rect, at: Pos2, mut draw: impl FnMut(&mut Ui)) {
@@ -2787,6 +2797,29 @@ mod tests {
     }
 
     #[test]
+    fn long_effect_names_stay_distinguishable_in_the_smallest_cards_with_tags_and_checkmarks() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 200.0));
+        for selected in [false, true] {
+            for name in ["Champion's Aura 2013", "Champion's Aura 2014", "Trail of the Lotus Blossom"] {
+                let effect = Effect { id: 1, name: name.into(), for_couriers: true, colorable: true, default_color: None };
+                let mut card = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    card = effect_choice_card(ui, &effect, selected, true, true, vec2(175.0, EFFECT_ROW_HEIGHT)).rect;
+                });
+                out.textures_delta.clear();
+                let text = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == name => Some(t),
+                    _ => None,
+                }).expect("effect name");
+                assert!(!text.galley.elided, "{name}");
+                assert!(card.contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+            }
+        }
+    }
+
+    #[test]
     fn headless_special_effect_card_and_style_selector_interact_and_fit_all_viewports() {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx, false);
@@ -3084,6 +3117,38 @@ mod tests {
                 assert!(courier_tabs_w <= 400.0, "courier tabs too wide for 760px in {}: {courier_tabs_w}px", language.code);
             }
         });
+    }
+
+    #[test]
+    fn the_last_equipped_style_is_visible_on_entry_in_the_strip_and_the_short_window_menu() {
+        use egui::epaint::Shape;
+        for height in [520.0, 350.0] {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx, false);
+            let mut pictures = Pictures::test_inert(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(430.0, height));
+            let styles: Vec<_> = (1..=17).map(|index| StyleChoice { index, name: Cow::Owned(format!("Style {index}")), picture: None }).collect();
+            let mut draw = |ui: &mut Ui| {
+                assert_eq!(style_selector_card(ui, &mut pictures, "courier", StyleKind::Item, &styles, Some(17)), None);
+            };
+            page_frame(&ctx, screen, Vec::new(), &mut draw);
+            if height < 410.0 {
+                run_click(&ctx, screen, pos2(53.0, 21.0), &mut draw);
+            }
+            let mut last = None;
+            for _ in 0..24 {
+                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    egui::CentralPanel::no_frame().show(ui, &mut draw);
+                });
+                last = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if text.galley.text() == "Style 17" && text.pos.y > 32.0 => {
+                        Some(clipped.clip_rect.contains(text.visual_bounding_rect().center()))
+                    }
+                    _ => None,
+                });
+            }
+            assert_eq!(last, Some(true), "selected choice below the header at height {height}");
+        }
     }
 
     #[test]

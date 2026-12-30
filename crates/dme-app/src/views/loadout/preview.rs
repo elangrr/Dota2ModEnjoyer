@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, Align2, Color32, CornerRadius, CursorIcon, FontI
 
 use super::super::{dim, effect_search_id, rarity, search_id, tiles::{self, WHOLE, fit}, widgets};
 use super::{
-    ColorSwatch, EffectCategory, Page, Row, SetStylePlan, StyleChoice, StyleKind, apply_set_style, choice_colors, choice_head, clear_cross,
+    ColorSwatch, EFFECT_ROW_HEIGHT, EffectCategory, Page, Row, SetStylePlan, StyleChoice, StyleKind, apply_set_style, choice_colors, choice_head, clear_cross,
     clear_other_personas, effect_category_counts, effect_category_tab, effect_choice_card, effect_color, effect_grid_columns, effect_in_words,
     equip_persona_for, filter_effects, gaps_note, has_distinct_pictures, hero_effect_swatches, hero_effects_pool, is_color_styles,
     make_way, paint_color_dot, paint_sparkle, pick_of, prismatic_swatch_strip, rgb_color, set_gaps_note, set_style_plan,
@@ -150,7 +150,7 @@ pub(super) fn open_item(ctx: &egui::Context, hero: Option<&Hero>, slot: &Slot, l
 
 pub(super) fn tile_inspect_button(ui: &mut Ui, tile_response: &egui::Response, look: tiles::Look) -> bool {
     const PAD: f32 = 8.0;
-    const BTN: f32 = 22.0;
+    const BTN: f32 = 26.0;
     let well = Rect::from_min_size(tile_response.rect.min + vec2(PAD, PAD), look.picture);
     let btn = Rect::from_min_size(pos2(well.right() - BTN - 4.0, well.bottom() - BTN - 8.0), vec2(BTN, BTN));
     let response = ui.interact(btn, tile_response.id.with("inspect"), Sense::click());
@@ -168,10 +168,14 @@ pub(super) fn tile_inspect_button(ui: &mut Ui, tile_response: &egui::Response, l
         };
         painter.rect_filled(btn, round, fill);
         painter.rect_stroke(btn, round, border, StrokeKind::Inside);
-        paint_magnifier(painter, btn.center(), 4.3, ink);
+        paint_magnifier(painter, btn.center(), INSPECT_LENS, ink);
+        theme::focus_ring(ui, &response, btn);
     }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!(PreviewHint)));
     response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr!(PreviewHint)).clicked()
 }
+
+const INSPECT_LENS: f32 = 5.0;
 
 fn paint_magnifier(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
     let lens = center + vec2(-1.4, -1.4);
@@ -883,14 +887,7 @@ fn preview_effect_section(
                 ui.add_space(6.0);
 
                 ui.horizontal(|ui| {
-                    let edit_w = (inner_w - if state.effect_search.is_empty() { 12.0 } else { 42.0 }).clamp(40.0, inner_w);
-                    ui.add(egui::TextEdit::singleline(&mut state.effect_search).id(preview_effect_search_id()).hint_text(tr!(SearchEffects)).desired_width(edit_w));
-                    if !state.effect_search.is_empty() {
-                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                        if clear_cross(ui, r, ui.make_persistent_id("preview_fx_search_clear"), 4.0, 1.5, theme::text_dim(), tr!(RemoveEffect)).clicked() {
-                            state.effect_search.clear();
-                        }
-                    }
+                    crate::views::search_field(ui, preview_effect_search_id(), &mut state.effect_search, tr!(SearchEffects), inner_w);
                 });
                 ui.add_space(4.0);
                 let (all_n, primary_n, secondary_n) = effect_category_counts(pool, on_a_hero);
@@ -916,7 +913,6 @@ fn preview_effect_section(
                     ui.label(dim(tr!(NoMatchingEffects)));
                 } else {
                     const CARD_GAP: f32 = 6.0;
-                    const CARD_H: f32 = 34.0;
                     let grid_w = (inner_w - 14.0).max(0.0);
                     let cols = effect_grid_columns(grid_w).min(2);
                     let card_w = ((grid_w - CARD_GAP * (cols.saturating_sub(1) as f32)) / cols as f32).max(0.0);
@@ -929,12 +925,12 @@ fn preview_effect_section(
                             .id_salt("preview_effect_grid")
                             .max_height(max_h)
                             .auto_shrink([false, true])
-                            .show_rows(ui, CARD_H, rows, |ui, visible| {
+                            .show_rows(ui, EFFECT_ROW_HEIGHT, rows, |ui, visible| {
                                 for row in visible {
                                     ui.horizontal(|ui| {
                                         for &effect in &filtered[row * cols..((row + 1) * cols).min(filtered.len())] {
                                             let selected = active_id == Some(effect.id);
-                                            if effect_choice_card(ui, effect, selected, show_tag, on_a_hero, vec2(card_w, CARD_H)).clicked() {
+                                            if effect_choice_card(ui, effect, selected, show_tag, on_a_hero, vec2(card_w, EFFECT_ROW_HEIGHT)).clicked() {
                                                 state.effect_touched = true;
                                                 if selected {
                                                     state.effect = None;
@@ -1781,7 +1777,7 @@ mod tests {
         let lens = shapes
             .iter()
             .find_map(|c| match &c.shape {
-                Shape::Circle(circle) if circle.center.x > super::super::LIST_WIDTH && (circle.radius - 4.3).abs() < 0.2 => Some(circle.center),
+                Shape::Circle(circle) if circle.center.x > super::super::LIST_WIDTH && (circle.radius - INSPECT_LENS).abs() < 0.2 => Some(circle.center),
                 _ => None,
             })
             .expect("inspect button magnifier drawn on tile");

@@ -102,6 +102,7 @@ pub fn tile_with<'a>(
 
 fn draw_tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>, has_warning: bool) -> (Response, bool) {
     let (rect, response) = ui.allocate_exact_size(look.size(), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), tile.picked, tile.name));
     let mut name_cut_short = false;
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
@@ -148,7 +149,14 @@ fn draw_tile(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>, 
         }
         if tile.picked {
             painter.rect_stroke(rect, CornerRadius::same(theme::ROUND), Stroke::new(2.0, theme::accent()), StrokeKind::Inside);
+            let center = well.left_bottom() + vec2(13.0, -15.0);
+            painter.circle_filled(center, 9.0, theme::calm());
+            let points = [vec2(-4.0, 0.0), vec2(-1.0, 3.0), vec2(4.0, -3.0)].map(|p| center + p);
+            painter.add(egui::Shape::line(points.to_vec(), Stroke::new(1.9, Color32::WHITE)));
+        } else {
+            painter.rect_stroke(rect, theme::ROUND, Stroke::new(1.0, theme::line().lerp_to_gamma(theme::text_dim(), lit)), StrokeKind::Inside);
         }
+        theme::focus_ring(ui, &response, rect);
     }
     (response.on_hover_cursor(CursorIcon::PointingHand), name_cut_short)
 }
@@ -187,39 +195,65 @@ pub fn fill_with(painter: &egui::Painter, pictures: &mut Pictures, picture: Opti
     }
 }
 
+pub(super) fn facet(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let v = |x, y| center + vec2(x, y) * size;
+    let top = v(0.0, -1.0);
+    let right = v(0.88, -0.48);
+    let base = v(0.0, 1.0);
+    let left = v(-0.88, -0.48);
+    let light = color.lerp_to_gamma(Color32::WHITE, 0.26);
+    let shade = color.lerp_to_gamma(Color32::BLACK, 0.24);
+    let face = |points, ink| painter.add(egui::Shape::convex_polygon(points, ink, Stroke::NONE));
+    face(vec![left, top, right, center], light);
+    face(vec![left, center, base, v(-0.88, 0.48)], color);
+    face(vec![right, v(0.88, 0.48), base, center], shade);
+}
+
 fn card(ui: &mut Ui, pictures: &mut Pictures, look: Look, tile: &Tile<'_>) -> Response {
-    const ROUND: u8 = 12;
+    const ROUND: u8 = theme::ROUND;
     let (rect, response) = ui.allocate_exact_size(look.size(), Sense::click());
     if ui.is_rect_visible(rect) {
         let lit = ui.ctx().animate_bool_with_time(response.id.with("lit"), response.hovered(), 0.14);
         let painter = ui.painter_at(rect.expand(2.0));
         let corners = CornerRadius::same(ROUND);
         fill_with(&painter, pictures, tile.picture, rect, ROUND, 1.0 + 0.05 * lit);
-        let dark = Color32::from_black_alpha(215);
-        let top = rect.bottom() - rect.height() * 0.55;
+        let dark = Color32::from_black_alpha(234);
+        let top = rect.bottom() - rect.height() * 0.67;
         let flat = rect.bottom() - f32::from(ROUND);
         let shade_rect = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), flat));
         painter.add(egui::Shape::mesh(gradient_mesh(shade_rect, Color32::TRANSPARENT, dark)));
         painter.rect_filled(Rect::from_min_max(pos2(rect.left(), flat), rect.max), CornerRadius { nw: 0, ne: 0, sw: ROUND, se: ROUND }, dark);
 
-        let name = widgets::ellipsized_galley(&painter, tile.name, theme::heavy(14.0), Color32::WHITE, rect.width() - 20.0, 1);
-        painter.galley(pos2(rect.left() + 10.0, rect.bottom() - 8.0 - name.size().y), name, Color32::WHITE);
-
-        if let Some(color) = tile.mark {
-            let at = pos2(rect.left() + 13.0, rect.top() + 13.0);
-            painter.circle_filled(at, 6.5, Color32::from_black_alpha(170));
-            painter.circle_filled(at, 4.5, color);
+        let compact = rect.width() < 154.0;
+        let inset = if compact { 7.0 } else { 10.0 };
+        let left = rect.left() + inset;
+        let name_left = if tile.mark.is_some() { left + 18.0 } else { left };
+        let width = rect.right() - name_left - inset;
+        let mut name = widgets::ellipsized_galley(&painter, tile.name, theme::heavy(if compact { 12.5 } else { 14.5 }), Color32::WHITE, width, 1);
+        if name.elided {
+            name = widgets::ellipsized_galley(&painter, tile.name, theme::heavy(if compact { 12.0 } else { 13.0 }), Color32::WHITE, width, 2);
         }
+        let elided = name.elided;
+        let name_top = rect.bottom() - inset - name.size().y;
+        if let Some(color) = tile.mark {
+            facet(&painter, pos2(left + 6.0, name_top + name.size().y / 2.0), 6.5, color);
+        }
+        painter.galley(pos2(name_left, name_top), name, Color32::WHITE);
+
         if let Some(badge) = tile.badge {
             let text = painter.layout_no_wrap(badge.to_string(), theme::heavy(11.0), Color32::WHITE);
             let plate = Rect::from_min_size(pos2(rect.right() - text.size().x - 22.0, rect.top() + 8.0), text.size() + vec2(14.0, 6.0));
-            painter.rect_filled(plate, CornerRadius::same(10), theme::accent());
+            painter.rect_filled(plate, CornerRadius::same(5), theme::calm());
             painter.galley(plate.min + vec2(7.0, 3.0), text, Color32::WHITE);
         }
         if tile.picked {
             painter.rect_stroke(rect, corners, Stroke::new(2.0, theme::accent()), StrokeKind::Inside);
         } else {
-            painter.rect_stroke(rect, corners, Stroke::new(1.0, Color32::from_white_alpha((26.0 + 60.0 * lit) as u8)), StrokeKind::Inside);
+            painter.rect_stroke(rect, corners, Stroke::new(1.0, Color32::from_white_alpha((32.0 + 98.0 * lit) as u8)), StrokeKind::Inside);
+        }
+        theme::focus_ring(ui, &response, rect);
+        if elided {
+            return response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tile.name);
         }
     }
     response.on_hover_cursor(CursorIcon::PointingHand)

@@ -487,7 +487,7 @@ impl Report {
             return Some((Tone::Warn, tr!(CompatFooterWarnings, count = notices)));
         }
         if self.placement_status == PlacementStatus::Pending {
-            return Some((Tone::Plain, tr!(CompatPlacementChecking).to_string()));
+            return Some((Tone::Plain, tr!(CompatFooterModels).to_string()));
         }
         None
     }

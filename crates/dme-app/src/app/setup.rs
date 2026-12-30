@@ -98,21 +98,19 @@ impl App {
         let facts = self.facts(ctx);
         let can_apply = facts.can_play() && self.game.is_some() && !panel.waiting();
         let mut action = None;
-        let width = (ctx.content_rect().width() - 72.0).clamp(320.0, 560.0);
+        let width = (ctx.content_rect().width() - 100.0).clamp(320.0, 660.0);
         let close = modal_sheet(ctx, "setup", width, tr!(SetupTitle), tr!(Close), true, |ui| {
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for (tab, label) in [(Tab::Files, tr!(CheckFiles)), (Tab::Test, tr!(TestMods)), (Tab::History, tr!(RecentPicks))] {
-                    if ui.selectable_label(panel.tab == tab, label).clicked() {
-                        panel.tab = tab;
-                        if tab == Tab::Files && !panel.waiting() {
-                            action = Some(Action::Scan);
-                        }
-                    }
+            let tabs = [Tab::Files, Tab::Test, Tab::History];
+            let names = [tr!(CheckFiles), tr!(TestMods), tr!(RecentPicks)];
+            if let Some(i) = crate::views::widgets::halves(ui, "setup sections", 36.0, names, None, panel.tab as usize) {
+                panel.tab = tabs[i];
+                if panel.tab == Tab::Files && !panel.waiting() {
+                    action = Some(Action::Scan);
                 }
-            });
-            ui.separator();
-            let height = (ctx.content_rect().height() - 212.0).clamp(160.0, 490.0);
+            }
+            ui.add_space(4.0);
+            let height = (ctx.content_rect().height() - 236.0).clamp(160.0, 490.0);
             egui::ScrollArea::vertical().id_salt(("setup body", panel.tab as u8)).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 7.0;
                 ui.add_space(2.0);
@@ -308,7 +306,7 @@ impl App {
             .filter(|&num| runs.iter().any(|r| r.number == num && r.worked == Some(false)))
             .or_else(|| runs.iter().find(|r| r.worked == Some(false)).map(|r| r.number));
         ui.horizontal_wrapped(|ui| {
-            ui.strong(tr!(RunRecent));
+            ui.label(theme::title(tr!(RunRecent), 16.0));
             ui.label(dim(tr!(TestTell)).small());
         });
         for run in runs {
@@ -332,8 +330,15 @@ impl App {
                         (false, tr!(TestCrashed), theme::bad()),
                     ] {
                         let on = run.worked == Some(worked);
-                        let text = if on { RichText::new(label).color(active_color).strong() } else { RichText::new(label) };
-                        if ui.selectable_label(on, text).on_hover_text(hint).clicked() {
+                        let button = if on {
+                            egui::Button::new(RichText::new(label).color(active_color).strong())
+                                .selected(true)
+                                .fill(active_color.gamma_multiply(0.10))
+                                .stroke(Stroke::new(1.0, active_color))
+                        } else {
+                            egui::Button::new(dim(label))
+                        };
+                        if ui.add(button).on_hover_text(hint).clicked() {
                             let next = (!on).then_some(worked);
                             *action = Some(Action::Rate(run.number, next));
                         }
@@ -374,7 +379,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width().max(0.0));
                 ui.spacing_mut().item_spacing.y = 5.0;
-                ui.label(RichText::new(tr!(DiagTitle)).strong());
+                ui.label(theme::title(tr!(DiagTitle), 17.0));
                 ui.label(dim(tr!(DiagDisclaimer)).small());
 
                 match &diagnosis.outcome {

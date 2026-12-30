@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, TextStyle, pos2, vec2};
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, TextStyle, pos2};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,33 +45,33 @@ struct Palette {
 }
 
 const NIGHT: Palette = Palette {
-    background: Color32::from_rgb(0x0e, 0x10, 0x14),
-    panel: Color32::from_rgb(0x1a, 0x1d, 0x23),
-    card: Color32::from_rgb(0x1f, 0x23, 0x2b),
-    card_hover: Color32::from_rgb(0x2a, 0x2f, 0x39),
-    card_picked: Color32::from_rgb(0x3a, 0x2b, 0x27),
-    line: Color32::from_rgb(0x33, 0x39, 0x45),
-    text: Color32::from_rgb(0xe8, 0xea, 0xee),
-    text_dim: Color32::from_rgb(0x9a, 0xa3, 0xb2),
-    accent_text: Color32::from_rgb(0xf6, 0x8a, 0x66),
-    good: Color32::from_rgb(0x5c, 0xc2, 0x8a),
-    warn: Color32::from_rgb(0xe6, 0xa8, 0x3c),
-    bad: Color32::from_rgb(0xf0, 0x62, 0x6e),
+    background: Color32::from_rgb(0x0b, 0x12, 0x1a),
+    panel: Color32::from_rgb(0x11, 0x1c, 0x27),
+    card: Color32::from_rgb(0x19, 0x27, 0x35),
+    card_hover: Color32::from_rgb(0x23, 0x37, 0x4a),
+    card_picked: Color32::from_rgb(0x37, 0x2a, 0x25),
+    line: Color32::from_rgb(0x30, 0x43, 0x54),
+    text: Color32::from_rgb(0xef, 0xf5, 0xfc),
+    text_dim: Color32::from_rgb(0xaf, 0xc0, 0xd1),
+    accent_text: Color32::from_rgb(0xff, 0xab, 0x76),
+    good: Color32::from_rgb(0x63, 0xd9, 0xb3),
+    warn: Color32::from_rgb(0xff, 0xc0, 0x69),
+    bad: Color32::from_rgb(0xff, 0x7d, 0x89),
 };
 
 const DAY: Palette = Palette {
-    background: Color32::from_rgb(0xec, 0xee, 0xf2),
-    panel: Color32::from_rgb(0xfb, 0xfb, 0xfd),
+    background: Color32::from_rgb(0xe9, 0xef, 0xf5),
+    panel: Color32::from_rgb(0xf7, 0xfa, 0xff),
     card: Color32::from_rgb(0xff, 0xff, 0xff),
-    card_hover: Color32::from_rgb(0xf3, 0xf4, 0xf8),
-    card_picked: Color32::from_rgb(0xfd, 0xe9, 0xe2),
-    line: Color32::from_rgb(0xd3, 0xd8, 0xe1),
-    text: Color32::from_rgb(0x1b, 0x20, 0x30),
-    text_dim: Color32::from_rgb(0x5b, 0x64, 0x75),
-    accent_text: Color32::from_rgb(0xc8, 0x42, 0x1c),
-    good: Color32::from_rgb(0x17, 0x80, 0x4c),
-    warn: Color32::from_rgb(0xa5, 0x65, 0x08),
-    bad: Color32::from_rgb(0xc2, 0x2f, 0x3f),
+    card_hover: Color32::from_rgb(0xe0, 0xeb, 0xf4),
+    card_picked: Color32::from_rgb(0xff, 0xed, 0xdf),
+    line: Color32::from_rgb(0xce, 0xd9, 0xe4),
+    text: Color32::from_rgb(0x14, 0x25, 0x37),
+    text_dim: Color32::from_rgb(0x48, 0x60, 0x79),
+    accent_text: Color32::from_rgb(0xaa, 0x43, 0x15),
+    good: Color32::from_rgb(0x08, 0x76, 0x58),
+    warn: Color32::from_rgb(0x90, 0x53, 0x00),
+    bad: Color32::from_rgb(0xb8, 0x28, 0x40),
 };
 
 #[cfg(not(test))]
@@ -128,19 +128,19 @@ pub fn bad() -> Color32 {
 }
 
 pub const fn accent() -> Color32 {
-    Color32::from_rgb(0xe5, 0x5a, 0x34)
+    Color32::from_rgb(0xf8, 0x86, 0x4b)
 }
 
 pub const fn calm() -> Color32 {
-    Color32::from_rgb(0xc4, 0x69, 0x4a)
+    Color32::from_rgb(0xb6, 0x49, 0x1b)
 }
 
 pub const fn well() -> Color32 {
-    Color32::from_rgb(0x12, 0x14, 0x18)
+    Color32::from_rgb(0x0a, 0x12, 0x1c)
 }
 
-pub const ROUND: u8 = 10;
-pub const GLASS_ROUND: u8 = 16;
+pub const ROUND: u8 = 7;
+pub const GLASS_ROUND: u8 = 10;
 
 pub const BODY: f32 = 15.0;
 pub const SMALL: f32 = 12.5;
@@ -368,7 +368,7 @@ pub enum Backdrop {
 }
 
 fn veil() -> Color32 {
-    if is_day() { Color32::from_rgba_unmultiplied(0xee, 0xf0, 0xf4, 60) } else { Color32::from_rgba_unmultiplied(0x0e, 0x10, 0x14, 70) }
+    background().gamma_multiply(if is_day() { 0.72 } else { 0.78 })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -421,11 +421,11 @@ pub fn paint_backdrop(painter: &egui::Painter, room: Rect, backdrop: Backdrop) {
                 } else {
                     Vec::new()
                 };
-                let (warm, cool) = if day { (0.13, 0.12) } else { (0.20, 0.09) };
+                let (warm, cool) = if day { (0.06, 0.10) } else { (0.07, 0.13) };
                 let quieter = if backdrop == Backdrop::Own { 1.0 } else { 0.5 };
                 let glows = [
                     glow(w * 0.10, h * 0.06, reach * 0.42, accent().gamma_multiply(warm * quieter)),
-                    glow(w * 0.94, h * 0.98, reach * 0.46, Color32::from_rgb(0x78, 0x8c, 0xbe).gamma_multiply(cool * quieter)),
+                    glow(w * 0.74, h * 0.04, reach * 0.68, Color32::from_rgb(0x3e, 0x9e, 0xb5).gamma_multiply(cool * quieter)),
                 ];
                 slot.insert(BackdropCache { key, stand_in, glows })
             }
@@ -473,22 +473,13 @@ fn glow_mesh(middle: Pos2, reach: f32, color: Color32) -> egui::Mesh {
 
 pub fn paint_glass(painter: &egui::Painter, rect: Rect, round: u8) {
     let corners = CornerRadius::same(round);
-    let day = is_day();
-    for step in 1..=4_u8 {
-        let grown = rect.expand(f32::from(step) * 2.0).translate(vec2(0.0, f32::from(step) * 1.5));
-        let shade = Color32::from_black_alpha(if day { 6 } else { 14 } / step);
-        painter.rect_filled(grown, CornerRadius::same(round.saturating_add(step * 2)), shade);
-    }
-    let fill = if day { Color32::from_white_alpha(140) } else { Color32::from_white_alpha(14) };
-    painter.rect_filled(rect, corners, fill);
-    let upper = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + rect.height().min(160.0) / 2.0));
-    painter.rect_filled(upper, CornerRadius { nw: round, ne: round, sw: 0, se: 0 }, Color32::from_white_alpha(if day { 40 } else { 5 }));
-    let rim = if day { Color32::from_white_alpha(210) } else { Color32::from_white_alpha(24) };
-    painter.rect_stroke(rect, corners, Stroke::new(1.0, rim), StrokeKind::Inside);
-    let inset = f32::from(round) * 0.8;
-    if rect.width() > inset * 2.0 {
-        let light = if day { Color32::WHITE } else { Color32::from_white_alpha(58) };
-        painter.line_segment([pos2(rect.left() + inset, rect.top() + 0.5), pos2(rect.right() - inset, rect.top() + 0.5)], Stroke::new(1.0, light));
+    painter.rect_filled(rect, corners, panel().gamma_multiply(0.91));
+    painter.rect_stroke(rect, corners, Stroke::new(1.0, line()), StrokeKind::Inside);
+}
+
+pub fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: Rect) {
+    if response.has_focus() && !response.hovered() {
+        ui.painter().rect_stroke(rect, ROUND, Stroke::new(2.0, accent_text()), StrokeKind::Inside);
     }
 }
 

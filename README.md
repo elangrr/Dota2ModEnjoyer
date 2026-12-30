@@ -7,12 +7,12 @@
 </p>
 
 <p align="center">
-  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/a23d203e86e370d39c517c108e7213a04684cf7143aeae2462476193bc98c891"><img src="https://img.shields.io/badge/VirusTotal-1%20of%2070%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 1 of 70 scanners flag it" height="40"></a><!-- /virustotal -->
+  <!-- virustotal --><a href="https://www.virustotal.com/gui/file/438cf4521394620052ef76dde9bbcefef8b259b12ae05935aa41c1203c546e73"><img src="https://img.shields.io/badge/VirusTotal-1%20of%2070%20scanners%20flag%20it-dfb317?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal: 1 of 70 scanners flag it" height="40"></a><!-- /virustotal -->
   &nbsp;
   <a href="#support-us"><img src="assets/buttons/donate.svg" alt="Support us" height="40"></a>
 </p>
 
-<p align="center"><img src="assets/promo.gif" alt="A short film of the app: pick a hero, a whole set in one click, night and day, the Draft page, the Builds page, then Play" width="640"></p>
+<p align="center"><img src="assets/screens/heroes.jpg" alt="Heroes in Night mode with search, filters, and the Play button" width="860"></p>
 
 > [!CAUTION]
 > Use at your own risk. This app edits two of Dota 2's own files, which may break Valve's terms
@@ -24,6 +24,14 @@
 2. Close Dota 2 if it is open. The app finds the game by itself.
 3. Choose a hero and click what it should wear.
 4. Press **Play**. Your picks are put in the game and Dota starts.
+
+On **Heroes**, start typing a hero or item name. The two grid buttons beside the search box
+switch between larger portraits and a compact view. The app remembers your choice. Use
+**With picks** to get back to heroes you have already dressed.
+
+To put an effect on a hero, open **Whole sets** and choose **Special effect**. Search by
+name or filter by type. Choose **Done** to get back to the sets. In a short window, click
+the style name to see the choices or use the arrows to step through them.
 
 To prepare the game without starting it, open **My picks** and choose **Check and apply**.
 It checks and installs the current selection. The page also shows what you added, changed or
@@ -47,19 +55,29 @@ a paid certificate. Click **More info**, then **Run anyway**.
 
 Only you see your picks, and you do not need to own the items.
 
-The app speaks English and Russian (Русский). It follows the language of Windows, and you can
-change it at the top of Settings.
+The app speaks English and Russian (Русский). It follows the language of Windows. You can
+change it in **Settings → General**. **Heroes & effects** has your hero pool and effect
+recipients. **Play & launch** has the game options. **Updates & files** has the folder and
+repair tools.
 
 ## Screenshots
 
-<p align="center"><img src="assets/demo.webp" alt="The app being used: finding a hero, picking a set and a courier, and the list of picks" width="820"></p>
-
 | | |
 |---|---|
-| ![The hero grid](assets/screens/heroes.jpg) | ![A hero's page with a set picked](assets/screens/hero.jpg) |
-| Every hero, with search and filters | A whole set in one click, or piece by piece |
+| ![Juggernaut with a style and a prismatic color selected](assets/screens/hero.jpg) | ![Finding a special effect for a hero](assets/screens/effects.jpg) |
+| Change a set's style and color | Browse effects for the whole hero |
+| ![Previewing a set and its pieces](assets/screens/preview.jpg) | ![My picks grouped by hero and World](assets/screens/picks.jpg) |
+| Inspect pieces before equipping | Pick one set per hero and save the result |
 
 ![A hero's page by day, with a set picked](assets/screens/day.jpg)
+
+<details>
+<summary>Video walkthroughs of the earlier layout</summary>
+
+<p align="center"><img src="assets/promo.gif" alt="Choosing a set and using Draft and Builds" width="640"></p>
+<p align="center"><img src="assets/demo.webp" alt="Finding a hero, choosing a set and a courier, and reviewing picks" width="820"></p>
+
+</details>
 
 ## What you can change
 
@@ -90,12 +108,27 @@ In a small window, click **Rarity** to filter sets or the current color name to 
 hero effect's color. Click the magnifying glass or right-click any set or item tile (or
 left-click a **view only** item) to preview larger artwork, compare two styles side by side,
 switch styles or Prismatic colors with the Left and Right arrow keys, inspect individual set
-pieces, and stage special effects before equipping. Just type to search for heroes, items,
-sets and World slots. **My picks** lists everything you picked.
-There you can save your picks — including which heroes get your World effects — as a preset,
-click a preset to preview what it would change before using, replacing, renaming or forgetting
-it, and press **Share** to copy a short code that a friend pastes under **Use a code** to get
-the same look.
+pieces, and stage special effects before equipping.
+
+Open **My picks → Item presets** to dress every hero who has a usable set.
+
+* **High Rarity** picks each hero's rarest whole set. Seasonal costumes are left out.
+* **Surprise me** chooses a random whole set for each hero. Click again for different sets
+  wherever another choice is available.
+
+Both replace the hero's gear in one go. Spare slots go back to default. World picks and
+whole-hero effects stay. Use **Undo** to go back, or **Save as preset** to keep a roll.
+The game changes when you press **Play** or **Check and apply**.
+
+Search **My picks** by hero, set, set rarity, slot or item. Click a set name to see its
+styles. Press **Ctrl+F** to focus the search box and **Esc** to clear it. While searching
+you can remove individual picks. Clear the search to use an item preset, reset a hero or
+clear everything. **Play**, **Check and apply**, **Share** and **Save as preset** always
+use your full selection.
+
+Save your picks and the heroes who get your World effects as a preset. Click a preset to
+preview its changes before using, replacing, renaming or forgetting it. **Share** copies a
+short code that a friend can paste under **Use a code** to get the same look.
 
 ## Draft and builds
 
@@ -113,7 +146,7 @@ mid, or the enemy's offlaner and soft support for a carry, and suggests heroes t
 lane more often. For a carry or an offlaner, the enemy core in the lane counts more than the
 support.
 
-In Settings, under **My Hero Pool**, you choose the heroes you play, and your own list then
+In **Settings → Heroes & effects → My Hero Pool**, choose the heroes you play. Your own list then
 shows only those. Switch between **All Pick** and **Captain's Mode** (the patch 7.40+ 24-step
 ban/pick order with a First Pick toggle and live mid-draft ban recommendations). In All Pick,
 before the first pick the page names heroes to ban, lists the best heroes this week for your role
@@ -124,8 +157,9 @@ hero to the other team, and jump straight from any seat or suggestion to its bui
 
 ![The Draft page, with the heroes for the last pick in mid](assets/screens/draft.jpg)
 
-**Builds** shows on one screen what players of a hero buy and skill in your rank and role, with
-one-click played-role pills, item gold costs, and a **Copy build** button. Core items come in the
+**Builds** shows what players of a hero buy and skill in your rank and role. Choose a role to
+see item costs and **Copy build**. When the build is longer than the window, use **Start**,
+**Core items**, **Skills** or **Talents** to jump to a section. Core items come in the
 order they are bought, with how many of 100 players buy each. Other items move up and highlight
 when they are bought more often against the enemy heroes of your draft, and a live matchup bar at
 the top summarizes how the hero fares against the draft and in lane with a quick **Draft** button
@@ -210,6 +244,7 @@ link opens the full result for that file. A release that Microsoft's scanner fla
 
 | Version | The app | The command-line tool |
 |---|---|---|
+| 1.5.0 | [1 of 70 scanners flag it](https://www.virustotal.com/gui/file/438cf4521394620052ef76dde9bbcefef8b259b12ae05935aa41c1203c546e73) | [1 of 70 scanners flag it](https://www.virustotal.com/gui/file/3d7becd487e87763347ee5d7ab66a5d412ceffc21c2fbcc4887d906b0dd54d26) |
 | 1.4.0 | [1 of 70 scanners flag it](https://www.virustotal.com/gui/file/a23d203e86e370d39c517c108e7213a04684cf7143aeae2462476193bc98c891) | [0 of 70 scanners flag it](https://www.virustotal.com/gui/file/5e7785e81d9afd9007892171b5340df6dc21b92c1f91abb0ba5badba7a5fbc6d) |
 | 1.3.1 | [1 of 69 scanners flag it](https://www.virustotal.com/gui/file/394fc5d16299585d7e738de1d64362cb5d0cbfa35b68757cf6fc8ea25d770146) | [0 of 69 scanners flag it](https://www.virustotal.com/gui/file/3fd1a30d7e9148bb1a7e8cfda3b737a4032f3626788277ef46ad6fbedd0de387) |
 | 1.3.0 | [2 of 70 scanners flag it](https://www.virustotal.com/gui/file/33d688677e7811f0dc8012d4557127f44d6980d168af902f8bbb8dfa011c3224) | [0 of 67 scanners flag it](https://www.virustotal.com/gui/file/5128eec80899f8e2aec8a6e03a9c89c9443f4ac075869152404ba98f34935bec) |

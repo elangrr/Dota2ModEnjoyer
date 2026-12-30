@@ -70,10 +70,37 @@ pub fn chips(ui: &mut Ui, rarities: &[Rarity], present: &RarityMask, asked: &mut
     if shown.iter().filter(|&place| place < rarities.len()).take(2).count() < 2 && asked.is_empty() {
         return;
     }
+    if ui.available_height() < 470.0 || ui.available_width() < 520.0 {
+        let label = if asked.is_empty() { tr!(FilterRarity).to_string() } else { format!("{} ({})", tr!(FilterRarity), asked.len()) };
+        ui.horizontal(|ui| {
+            let trigger = ui.add(egui::Button::new(format!("{label}     ")).selected(!asked.is_empty()));
+            let tip = trigger.rect.right_center() + vec2(-15.0, 2.5);
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![tip + vec2(-4.5, -5.5), tip + vec2(4.5, -5.5), tip],
+                theme::text_dim(),
+                Stroke::NONE,
+            ));
+            egui::Popup::from_toggle_button_response(&trigger)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_width(330.0);
+                    chip_row(ui, rarities, &shown, asked);
+                });
+            if !asked.is_empty() && ui.add(egui::Button::new(dim(tr!(ShowAll))).frame(false)).clicked() {
+                asked.clear();
+            }
+        });
+    } else {
+        chip_row(ui, rarities, &shown, asked);
+    }
+    ui.add_space(3.0);
+}
+
+fn chip_row(ui: &mut Ui, rarities: &[Rarity], shown: &RarityMask, asked: &mut BTreeSet<usize>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for place in shown.iter().filter(|&place| place < rarities.len()) {
-            let on = asked_mask.contains(place);
+            let on = asked.contains(&place);
             if chip(ui, &rarities[place], on).clicked() {
                 match on {
                     true => asked.remove(&place),
@@ -85,7 +112,6 @@ pub fn chips(ui: &mut Ui, rarities: &[Rarity], present: &RarityMask, asked: &mut
             asked.clear();
         }
     });
-    ui.add_space(4.0);
 }
 
 fn chip(ui: &mut Ui, rarity: &Rarity, on: bool) -> Response {
@@ -104,10 +130,18 @@ pub fn pill(ui: &mut Ui, name: &str, color: Color32, on: bool) -> Response {
             (theme::card(), theme::line(), theme::text_dim())
         };
         let painter = ui.painter();
-        let round = CornerRadius::same(13);
+        let round = CornerRadius::same(7);
         painter.rect_filled(rect, round, fill);
         painter.rect_stroke(rect, round, Stroke::new(1.0, line), StrokeKind::Inside);
-        painter.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 4.5, color);
+        let mark = pos2(rect.left() + 13.0, rect.center().y);
+        if on {
+            let pen = Stroke::new(1.8, theme::text());
+            painter.line_segment([mark - vec2(5.0, 0.0), mark + vec2(-1.5, 3.5)], pen);
+            painter.line_segment([mark + vec2(-1.5, 3.5), mark + vec2(5.0, -4.0)], pen);
+        } else {
+            painter.circle_filled(mark, 4.5, color);
+        }
+        theme::focus_ring(ui, &response, rect);
         painter.galley_with_override_text_color(pos2(rect.left() + 24.0, rect.center().y - name.size().y / 2.0), name, ink);
     }
     response.on_hover_cursor(CursorIcon::PointingHand)

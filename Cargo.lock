@@ -508,10 +508,11 @@ dependencies = [
 
 [[package]]
 name = "dme-app"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "dme-core",
  "eframe",
+ "fastrand",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -521,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "dme-cli"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -531,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "dme-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "crc32fast",
  "ed25519-compact",

@@ -10,7 +10,10 @@ use super::tiles::{self, Detail, Look, Tile};
 use super::{CatalogStamp, Open, dim, fits, hash_picks, rarity, title_bar, widgets};
 use crate::pictures::Pictures;
 
-const LOOK: Look = Look { picture: vec2(176.0, 104.0), name_lines: 1, note: false, name_over: true };
+use crate::theme;
+
+const LOOK: Look = Look { picture: vec2(154.0, 97.0), name_lines: 1, note: false, name_over: true };
+const COMPACT: Look = Look { picture: vec2(116.0, 72.0), ..LOOK };
 const FOUND_LOOK: Look = Look { picture: vec2(150.0, 100.0), name_lines: 2, note: true, name_over: false };
 
 const LETTERS_FOR_ITEMS: usize = 3;
@@ -27,24 +30,47 @@ impl Filter {
         self.attribute.is_none_or(|attribute| hero.attribute == Some(attribute)) && (!self.picked || pick_count > 0)
     }
 
-    fn chips(&mut self, ui: &mut Ui, any_picks: bool) {
+    fn chips(&mut self, ui: &mut Ui, count: usize, any_picks: bool) {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.spacing_mut().item_spacing = vec2(4.0, 5.0);
+            if hero_filter(ui, &tr!(AllCount, count), None, *self == Self::default()) {
+                *self = Self::default();
+            }
             for attribute in Attribute::ALL {
                 let on = self.attribute == Some(attribute);
-                if rarity::pill(ui, crate::lang::words::attribute(attribute), color_of(attribute), on).clicked() {
+                if hero_filter(ui, crate::lang::words::attribute(attribute), Some(color_of(attribute)), on) {
                     self.attribute = (!on).then_some(attribute);
                 }
             }
-            if (any_picks || self.picked) && rarity::pill(ui, tr!(WithPicks), crate::theme::accent(), self.picked).clicked() {
+            if (any_picks || self.picked) && hero_filter(ui, tr!(WithPicks), Some(theme::accent()), self.picked) {
                 self.picked = !self.picked;
-            }
-            if *self != Filter::default() && ui.add(egui::Button::new(dim(tr!(ShowAll))).frame(false)).clicked() {
-                *self = Filter::default();
             }
         });
         ui.add_space(4.0);
     }
+}
+
+fn hero_filter(ui: &mut Ui, label: &str, mark: Option<Color32>, selected: bool) -> bool {
+    let text = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), theme::text());
+    let pad = if mark.is_some() { 38.0 } else { 22.0 };
+    let (rect, button) = ui.allocate_exact_size(vec2(text.size().x + pad, 32.0), egui::Sense::click());
+    button.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
+    let painter = ui.painter();
+    if selected || button.hovered() {
+        painter.rect_filled(rect, 6, if selected { theme::card() } else { theme::card_hover() });
+    }
+    if selected {
+        let line = rect.center_bottom() - vec2(0.0, 1.0);
+        painter.rect_filled(egui::Rect::from_center_size(line, vec2(rect.width() - 14.0, 2.0)), 1, mark.unwrap_or_else(theme::accent));
+    }
+    if let Some(ink) = mark {
+        tiles::facet(painter, rect.left_center() + vec2(14.0, 0.0), 6.0, ink);
+    }
+    let ink = if selected || button.hovered() { theme::text() } else { theme::text_dim() };
+    let origin = rect.right_center() - vec2(text.size().x + 11.0, text.size().y / 2.0);
+    painter.galley_with_override_text_color(origin, text, ink);
+    theme::focus_ring(ui, &button, rect);
+    button.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn color_of(attribute: Attribute) -> Color32 {
@@ -69,6 +95,7 @@ pub struct Hit {
 
 #[derive(Default)]
 pub struct Found {
+    filter: Filter,
     wanted: String,
     hits_catalog: CatalogStamp,
     hits: Vec<Hit>,
@@ -157,19 +184,59 @@ impl Found {
     }
 }
 
-pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pictures, search: &mut String, found: &mut Found, filter: &mut Filter) -> Option<Open> {
-    title_bar(ui, tr!(PickAHero), None, Some((search, tr!(FindHint))), |_| {});
-    found.sync_pick_counts(catalog, loadout);
-    filter.chips(ui, found.has_hero_picks());
+fn density_picker(ui: &mut Ui, compact: &mut bool) {
+    let (room, _) = ui.allocate_exact_size(vec2(76.0, 34.0), egui::Sense::hover());
+    ui.painter().rect_filled(room, theme::ROUND, theme::panel());
+    ui.painter().rect_stroke(room, theme::ROUND, egui::Stroke::new(1.0, theme::line()), egui::StrokeKind::Inside);
+    for (small, hint) in [(false, tr!(HeroPortraits)), (true, tr!(CompactHeroes))] {
+        let center = room.center() + vec2(if small { 18.0 } else { -18.0 }, 0.0);
+        let rect = egui::Rect::from_center_size(center, vec2(35.0, 28.0));
+        let button = ui.interact(rect, ui.scope_id().with(("grid size", small)), egui::Sense::click());
+        let active = small == *compact;
+        button.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), active, hint));
+        if active || button.hovered() {
+            ui.painter().rect_filled(rect, 5, if active { theme::card_picked() } else { theme::card_hover() });
+        }
+        let ink = if active { theme::accent_text() } else { theme::text_dim() };
+        let cells = if small { 3 } else { 2 };
+        let step = 18.0 / cells as f32;
+        for y in 0..cells {
+            for x in 0..cells {
+                let offset = vec2(x as f32 * step - 8.0, y as f32 * step - 8.0);
+                ui.painter().rect_filled(egui::Rect::from_min_size(center + offset, egui::Vec2::splat(step - 2.0)), 1, ink);
+            }
+        }
+        theme::focus_ring(ui, &button, rect);
+        if button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+            *compact = small;
+        }
+    }
+}
 
-    found.sync_heroes(catalog, loadout, search, *filter);
+pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pictures, search: &mut String, found: &mut Found, compact: &mut bool) -> Option<Open> {
+    title_bar(ui, tr!(PickAHero), None, Some((search, tr!(FindHint))), |ui| density_picker(ui, compact));
+    let look = if *compact { COMPACT } else { LOOK };
+    found.sync_pick_counts(catalog, loadout);
+    let any_picks = found.has_hero_picks();
+    found.filter.chips(ui, catalog.heroes.len(), any_picks);
+
+    found.sync_heroes(catalog, loadout, search, found.filter);
     if found.hero_indices.is_empty() && found.hits.is_empty() {
         let few = found.wanted.chars().count() < LETTERS_FOR_ITEMS;
-        ui.label(dim(match (found.any_named, few) {
-            (true, _) => tr!(NoHeroOfKind),
-            (false, true) => tr!(NoHeroTypeMore),
-            (false, false) => tr!(NothingHasThat),
-        }));
+        ui.add_space((ui.available_height() * 0.23).max(0.0));
+        ui.vertical_centered(|ui| {
+            ui.label(theme::title(match (found.any_named, few) {
+                (true, _) => tr!(NoHeroOfKind),
+                (false, true) => tr!(NoHeroTypeMore),
+                (false, false) => tr!(NothingHasThat),
+            }, 17.0));
+            ui.add_space(6.0);
+            if ui.button(tr!(ResetHeroSearch)).clicked() {
+                found.filter = Filter::default();
+                search.clear();
+                ui.memory_mut(|m| m.request_focus(super::search_id()));
+            }
+        });
         return None;
     }
     let open_hero = |hero: &Hero| Open { hero: Some(hero.id.clone()), row: Row::Sets, search: String::new() };
@@ -196,15 +263,15 @@ pub fn show(ui: &mut Ui, catalog: &Catalog, loadout: &Loadout, pictures: &mut Pi
         tiles::tile(ui, pictures, look, &tile).clicked().then(|| open_hero(hero))
     };
     if found.hits.is_empty() {
-        tiles::grid(ui, "heroes", found.hero_indices.len(), LOOK, |ui, index, look| clicked = hero_tile(ui, index, look, pictures).or(clicked.take()));
+        tiles::grid(ui, ("heroes", *compact), found.hero_indices.len(), look, |ui, index, look| clicked = hero_tile(ui, index, look, pictures).or(clicked.take()));
         return clicked;
     }
 
     if !found.hero_indices.is_empty() {
         heading(ui, tr!(HeroesHeading));
-        let max_h = (ui.available_height() * 0.35).max(LOOK.size().y + 8.0);
+        let max_h = (ui.available_height() * 0.35).max(look.size().y + 8.0);
         egui::ScrollArea::vertical().id_salt("found heroes").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-            tiles::flow(ui, found.hero_indices.len(), LOOK, |ui, index, look| clicked = hero_tile(ui, index, look, pictures).or(clicked.take()));
+            tiles::flow(ui, found.hero_indices.len(), look, |ui, index, look| clicked = hero_tile(ui, index, look, pictures).or(clicked.take()));
         });
     }
     ui.add_space(6.0);
@@ -465,6 +532,36 @@ mod tests {
     }
 
     #[test]
+    fn changing_density_preserves_both_filters_and_all_shows_every_hero_again() {
+        use super::super::tests::{click, page_frame};
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 200.0));
+        let mut filter = Filter { attribute: Some(Attribute::Strength), picked: true };
+        let mut compact = false;
+        let mut draw = |events| {
+            page_frame(&ctx, screen, events, |ui| {
+                density_picker(ui, &mut compact);
+                filter.chips(ui, 12, true);
+            });
+            (compact, filter)
+        };
+        let initial = draw(Vec::new());
+        for events in click(egui::pos2(56.0, 17.0)) {
+            draw(events);
+        }
+        assert_eq!(draw(Vec::new()), (true, initial.1));
+        for events in click(egui::pos2(25.0, 51.0)) {
+            draw(events);
+        }
+        assert_eq!(draw(Vec::new()), (true, Filter::default()));
+        for events in click(egui::pos2(20.0, 17.0)) {
+            draw(events);
+        }
+        assert_eq!(draw(Vec::new()), (false, Filter::default()));
+    }
+
+    #[test]
     fn enter_opens_the_first_that_fits_but_not_behind_a_sheet_or_a_popup() {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx, false);
@@ -472,7 +569,7 @@ mod tests {
         axe.slots = vec![slot("Weapon", &["Red Mist Reaper"])];
         let mut catalog = Catalog { heroes: vec![axe, hero("Lina", &[])], ..Catalog::default() };
         catalog.rebuild_indexes();
-        let (loadout, mut pictures, mut state, mut filter) = (Loadout::default(), Pictures::new(&ctx), Found::default(), Filter::default());
+        let (loadout, mut pictures, mut state, mut compact) = (Loadout::default(), Pictures::new(&ctx), Found::default(), false);
         let mut enter = |typed: &str, sheet: bool, popup: bool| {
             let (mut search, mut opened) = (typed.to_string(), None);
             for events in [Vec::new(), vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]] {
@@ -481,7 +578,7 @@ mod tests {
                     if popup {
                         egui::Popup::open_id(ui.ctx(), egui::Id::unique("a popup"));
                     }
-                    egui::CentralPanel::default().show(ui, |ui| opened = show(ui, &catalog, &loadout, &mut pictures, &mut search, &mut state, &mut filter));
+                    egui::CentralPanel::default().show(ui, |ui| opened = show(ui, &catalog, &loadout, &mut pictures, &mut search, &mut state, &mut compact));
                     if sheet {
                         egui::Modal::new(egui::Id::unique("a sheet")).show(ui.ctx(), |ui| ui.label("sheet"));
                     }

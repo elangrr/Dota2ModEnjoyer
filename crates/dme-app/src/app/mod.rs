@@ -73,13 +73,21 @@ impl From<StartupTab> for Tab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum SettingsSection {
+    General,
+    Heroes,
+    Play,
+    Maintenance,
+}
+
 pub(super) enum Sheet {
     Setup(Box<setup::Panel>),
     Compatibility(compatibility::SheetState),
     Help,
     Settings {
         pool: views::settings::PoolState,
-        to_pool: bool,
+        section: SettingsSection,
         confirm_reset: bool,
     },
     Support,
@@ -87,8 +95,8 @@ pub(super) enum Sheet {
 }
 
 impl Sheet {
-    pub(super) fn settings(to_pool: bool) -> Sheet {
-        Sheet::Settings { pool: Default::default(), to_pool, confirm_reset: false }
+    pub(super) fn settings(section: SettingsSection) -> Sheet {
+        Sheet::Settings { pool: Default::default(), section, confirm_reset: false }
     }
 
     pub(super) fn share() -> Sheet {
@@ -267,7 +275,6 @@ pub struct App {
     pub(super) found: views::heroes::Found,
     pub(super) presets: Presets,
     pub(super) preset_bar: views::picks::PresetBar,
-    hero_filter: views::heroes::Filter,
     hero_row: Row,
     world_row: Row,
     pub(super) item_search: String,
@@ -365,7 +372,6 @@ impl App {
             recovery: None,
             no_settings,
             preset_bar: Default::default(),
-            hero_filter: views::heroes::Filter::default(),
             hero_row: Row::Sets,
             world_row: Row::Sets,
             item_search: String::new(),
@@ -576,7 +582,7 @@ impl App {
             Some("compatibility") => self.open_compatibility(None),
             Some("history") => self.open_setup(true),
             Some("help") => self.sheet = Some(Sheet::Help),
-            Some("settings") => self.sheet = Some(Sheet::settings(false)),
+            Some("settings") => self.sheet = Some(Sheet::settings(SettingsSection::General)),
             Some("support") => self.sheet = Some(Sheet::Support),
             Some("share") => self.sheet = Some(Sheet::share()),
             _ => {}
@@ -647,10 +653,16 @@ impl App {
     }
 
     fn type_to_search(&mut self, ctx: &egui::Context) {
-        if self.catalog.is_none() || self.modal_open() || self.tab == Tab::Picks {
+        if self.catalog.is_none() || self.modal_open() {
             return;
         }
         let search = match self.tab {
+            Tab::Picks => {
+                if !self.loadout.is_empty() {
+                    self.preset_bar.type_to_search(ctx);
+                }
+                return;
+            }
             Tab::Heroes if self.hero.is_none() => &mut self.hero_search,
             Tab::Draft => &mut self.draft.search,
             Tab::Builds => &mut self.build.search,
@@ -716,6 +728,8 @@ impl App {
                     self.save_preset(Some(place));
                 } else if let Some((place, name)) = answer.rename_preset {
                     self.rename_preset(place, &name);
+                } else if let Some(preset) = answer.item_preset {
+                    self.use_item_preset(&catalog, preset);
                 } else if let Some(place) = answer.use_preset {
                     self.use_preset(&catalog, place);
                 } else if let Some(place) = answer.forget_preset {
@@ -730,12 +744,22 @@ impl App {
                 }
                 if let Some(open) = answer.open {
                     self.go(open);
+                } else if answer.browse_heroes {
+                    self.tab = Tab::Heroes;
+                    self.hero = None;
+                    self.hero_search.clear();
+                    self.item_search.clear();
                 }
             }
             Tab::Heroes => match self.hero.as_deref().and_then(|id| catalog.hero(id)) {
                 Some(hero) => self.hero_page(ui, &catalog, hero),
                 None => {
-                    let clicked = views::heroes::show(ui, &catalog, &self.loadout, &mut self.pictures, &mut self.hero_search, &mut self.found, &mut self.hero_filter);
+                    let mut compact = self.settings.compact_heroes;
+                    let clicked = views::heroes::show(ui, &catalog, &self.loadout, &mut self.pictures, &mut self.hero_search, &mut self.found, &mut compact);
+                    if compact != self.settings.compact_heroes {
+                        self.settings.compact_heroes = compact;
+                        self.save_settings();
+                    }
                     if let Some(open) = clicked && !self.modal_open() {
                         self.go(open);
                     }
@@ -1037,7 +1061,7 @@ impl App {
             self.banner = Some(Banner::new(Tone::Good, tr!(CopiedForTeam, line)));
         }
         if answer.open_pool {
-            self.sheet = Some(Sheet::settings(true));
+            self.sheet = Some(Sheet::settings(SettingsSection::Heroes));
         }
         if answer.try_again || self.draft.take_refresh() {
             self.numbers.refresh(ui.ctx());
@@ -1225,7 +1249,8 @@ impl eframe::App for App {
             self.type_to_search(ui.ctx());
             self.nav(ui, frame);
             self.footer(ui);
-            let panel_frame = egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 16, top: 16, bottom: 6 });
+            let pad = if ui.available_width() >= 900.0 { 20 } else { 12 };
+            let panel_frame = egui::Frame::new().inner_margin(egui::Margin { left: pad, right: pad, top: pad, bottom: 6 });
             egui::CentralPanel::default().frame(panel_frame).show(ui, |ui| self.content(ui));
             if std::mem::take(&mut self.picks_changed) {
                 self.picks_were_changed();

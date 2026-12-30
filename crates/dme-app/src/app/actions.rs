@@ -11,7 +11,7 @@ use dme_core::shop_builds::ShopBuilds;
 use eframe::egui;
 
 use super::{App, Banner, PRESETS_FILE, SETTINGS_FILE};
-use crate::presets::{Presets, place_of, settled_scope};
+use crate::presets::{ItemPreset, Presets, place_of, settled_scope};
 use crate::status::{Busy, Tone};
 use crate::support;
 use crate::views;
@@ -160,8 +160,7 @@ impl App {
 
     pub(super) fn use_preset(&mut self, catalog: &Catalog, place: usize) {
         let Some(preset) = self.presets.all().get(place).cloned() else { return };
-        let (before, saved_before) = (self.loadout.clone(), self.saved.clone());
-        let effects_for = preset.effects_for.as_ref().map_or_else(|| before.effects_for().clone(), |scope| settled_scope(catalog, scope).0);
+        let effects_for = preset.effects_for.as_ref().map_or_else(|| self.loadout.effects_for().clone(), |scope| settled_scope(catalog, scope).0);
         let (picked, gone) = settled_picks(catalog, &preset.picks, &effects_for);
         if picked.is_empty() {
             self.banner = Some(Banner::new(Tone::Warn, tr!(PresetNothingInGame, name = preset.name)));
@@ -172,7 +171,25 @@ impl App {
             1 => tr!(PresetPickedWithoutOne, name = preset.name),
             many => tr!(PresetPickedWithout, name = preset.name, count = many),
         };
-        self.loadout = picked;
+        self.apply_preset(picked, text);
+    }
+
+    pub(super) fn use_item_preset(&mut self, catalog: &Catalog, preset: ItemPreset) {
+        let (picked, heroes) = preset.pick(catalog, &self.loadout);
+        if heroes == 0 {
+            self.banner = Some(Banner::new(Tone::Warn, tr!(NoUsableSets)));
+        } else if picked == self.loadout {
+            if !self.banner.as_ref().is_some_and(|b| b.undo.is_some()) {
+                self.banner = Some(Banner::new(Tone::Plain, tr!(SameSets)));
+            }
+        } else {
+            self.apply_preset(picked, tr!(SetsPicked, name = preset.name(), count = heroes));
+        }
+    }
+
+    fn apply_preset(&mut self, picked: Loadout, text: String) {
+        let before = std::mem::replace(&mut self.loadout, picked);
+        let saved_before = std::mem::take(&mut self.saved);
         if self.save_picks() {
             self.preset_bar.close();
             self.banner = Some(Banner::with_undo(text, before));
@@ -461,6 +478,44 @@ mod tests {
         };
         catalog.rebuild_indexes();
         catalog
+    }
+
+    #[test]
+    fn item_presets_save_once_keep_named_presets_and_leave_undo_on_a_second_click() {
+        use dme_core::catalog::{Rarity, Set};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::chrome::headless::app(&egui::Context::default(), dir.path(), Default::default());
+        let mut catalog = preset_test_catalog();
+        catalog.rarities.push(Rarity { id: "arcana".into(), name: "Arcana".into(), color: [0; 3] });
+        catalog.heroes[0].sets.push(Set {
+            key: "set".into(), name: "Axe".into(), picture: None, pieces: vec![Pick::hero(AXE, "weapon", "9040")], rarity: Some(0),
+        });
+        let before = Loadout::from_picks([Pick::hero(AXE, "weapon", "9041"), Pick::world("courier", "10003")]);
+        app.loadout = before.clone();
+        assert!(app.save_picks());
+        app.preset_bar.name = ItemPreset::HighRarity.name().into();
+        app.save_preset(None);
+        let presets = app.presets.clone();
+        let rev = app.loadout_rev;
+        let path = app.engine.as_ref().unwrap().loadout_file();
+        app.use_item_preset(&catalog, ItemPreset::HighRarity);
+        app.use_item_preset(&catalog, ItemPreset::HighRarity);
+        assert_eq!(app.loadout_rev, rev + 1);
+        assert_eq!(app.loadout.get(Some(AXE), "weapon").unwrap().item, "9040");
+        assert_eq!(app.loadout.get(None, "courier"), before.get(None, "courier"));
+        assert_eq!(Loadout::load(&path).unwrap(), app.loadout);
+        assert_eq!(app.banner.take().unwrap().undo, Some(before.clone()));
+        assert_eq!(app.presets, presets);
+        assert_eq!(Presets::load(&app.data_dir.join(PRESETS_FILE)).unwrap(), presets);
+
+        app.loadout = before.clone();
+        assert!(app.save_picks());
+        std::fs::write(&path, b"{broken").unwrap();
+        app.use_item_preset(&catalog, ItemPreset::SurpriseMe);
+        assert_eq!(app.loadout, before);
+        assert_eq!(app.saved, before);
+        assert_eq!(app.banner.unwrap().tone, Tone::Warn);
+        assert_eq!(std::fs::read(path).unwrap(), b"{broken");
     }
 
     #[test]

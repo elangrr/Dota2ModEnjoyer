@@ -7,6 +7,7 @@ pub enum Icon {
     Heroes,
     World,
     Picks,
+    Die,
     Draft,
     Builds,
     Support,
@@ -87,6 +88,12 @@ pub fn paint(painter: &egui::Painter, icon: Icon, room: Rect, color: Color32) {
             for row in [6.0, 12.0, 18.0] {
                 painter.add(line(&[[9.5, row], [20.0, row]]));
                 painter.add(line(&[[3.5, row], [4.8, row + 1.3], [7.0, row - 1.1]]));
+            }
+        }
+        Icon::Die => {
+            painter.rect_stroke(room.shrink(2.0 * scale), 4, stroke, egui::StrokeKind::Inside);
+            for (x, y) in [(7.5, 7.5), (16.5, 7.5), (12.0, 12.0), (7.5, 16.5), (16.5, 16.5)] {
+                painter.circle_filled(at(x, y), 1.65 * scale, color);
             }
         }
         Icon::Draft => {

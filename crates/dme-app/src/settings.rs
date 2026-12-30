@@ -66,6 +66,8 @@ pub struct Settings {
     pub seen_version: Option<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub no_glass: bool,
+    #[serde(deserialize_with = "or_default", skip_serializing_if = "is_default")]
+    pub compact_heroes: bool,
     #[serde(deserialize_with = "or_default", skip_serializing_if = "Rank::is_default")]
     pub draft_rank: Rank,
     #[serde(deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
@@ -127,6 +129,7 @@ impl Default for Settings {
             theme: crate::theme::Theme::default(),
             seen_version: None,
             no_glass: false,
+            compact_heroes: false,
             draft_rank: Rank::default(),
             draft_role: None,
             draft_style: Style::default(),
@@ -311,6 +314,7 @@ mod tests {
             theme: crate::theme::Theme::Day,
             seen_version: Some("0.2.3".to_string()),
             no_glass: true,
+            compact_heroes: true,
             draft_rank: Rank::Immortal,
             draft_role: Some(Role::Mid),
             draft_style: Style::Lane,
@@ -395,6 +399,7 @@ mod tests {
             auto_update: true,
             theme: crate::theme::Theme::Day,
             no_glass: true,
+            compact_heroes: true,
             draft_rank: Rank::Immortal,
             draft_role: Some(Role::Carry),
             draft_style: Style::Lane,

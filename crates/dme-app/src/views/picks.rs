@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dme_core::apply::{self, EffectsFor, HERO_EFFECT_SLOT, Pick};
-use dme_core::catalog::{Catalog, Hero};
+use dme_core::catalog::{Catalog, Hero, Set};
 use dme_core::loadout::Loadout;
 use dme_core::trails;
 use eframe::egui::{self, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -11,7 +11,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, CursorIcon, FontId, Layou
 use super::loadout::{ROW_HEIGHT, Row, RowLook, clear_cross, effect_color, effect_in_words, gaps_note, in_words, row_with_effect, trail_color};
 use super::{CatalogStamp, FNV_OFFSET, Open, dim, fnv1a_bytes, fnv1a_u64, hash_picks, hash_strings, hero_name_of, rarity, title_bar};
 use crate::pictures::Pictures;
-use crate::presets::{LONGEST_NAME, Preset, Presets, place_of, same_scope, settled_scope};
+use crate::presets::{ItemPreset, LONGEST_NAME, Preset, Presets, place_of, same_scope, settled_scope};
 use crate::theme;
 
 const PICK_WIDTH: f32 = 300.0;
@@ -24,6 +24,7 @@ pub struct Answer {
     pub save: bool,
     pub replace_preset: Option<usize>,
     pub rename_preset: Option<(usize, String)>,
+    pub item_preset: Option<ItemPreset>,
     pub use_preset: Option<usize>,
     pub forget_preset: Option<usize>,
     pub share: bool,
@@ -31,11 +32,13 @@ pub struct Answer {
     pub take_code: bool,
     pub apply: bool,
     pub history: bool,
+    pub browse_heroes: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct PresetBar {
     pub name: String,
+    filter: String,
     pub open: Option<usize>,
     pub asked: Option<Asked>,
 }
@@ -47,7 +50,21 @@ pub enum Asked {
     Forget,
 }
 
+const NEW_NAME: &str = "new preset name";
+const RENAME: &str = "rename preset";
+
 impl PresetBar {
+    pub fn type_to_search(&mut self, ctx: &egui::Context) {
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let editing = ctx.memory(|m| [NEW_NAME, RENAME].into_iter().any(|name| {
+            let id = egui::Id::unique(name);
+            m.has_focus(id) || (escape && m.had_focus_last_frame(id))
+        }));
+        if !editing && !(escape && self.open.is_some()) {
+            super::type_to_search(ctx, &mut self.filter);
+        }
+    }
+
     pub fn close(&mut self) {
         (self.open, self.asked) = (None, None);
     }
@@ -125,7 +142,14 @@ struct PicksCache {
     delta: (usize, usize, usize),
     settled: Arc<SettledPresets>,
     preset_changes: Vec<PresetChanges>,
-    groups: Vec<(Option<usize>, Vec<Pick>)>,
+    groups: Vec<PickGroup>,
+}
+
+#[derive(Debug)]
+struct PickGroup {
+    owner: Option<usize>,
+    set: Option<usize>,
+    picks: Vec<Pick>,
 }
 
 fn picks_cache_id() -> egui::Id {
@@ -151,7 +175,7 @@ fn hash_scope(effects_for: &EffectsFor) -> u64 {
     }
 }
 
-fn group_active_picks(catalog: &Catalog, loadout: &Loadout) -> Vec<(Option<usize>, Vec<Pick>)> {
+fn group_active_picks(catalog: &Catalog, loadout: &Loadout) -> Vec<PickGroup> {
     let mut world = Vec::new();
     let mut by_hero: HashMap<usize, Vec<Pick>> = HashMap::new();
     for pick in loadout.picks() {
@@ -168,10 +192,12 @@ fn group_active_picks(catalog: &Catalog, loadout: &Loadout) -> Vec<(Option<usize
     hero_groups.sort_unstable_by_key(|(index, _)| *index);
     let mut groups = Vec::with_capacity(usize::from(!world.is_empty()) + hero_groups.len());
     if !world.is_empty() {
-        groups.push((None, world));
+        groups.push(PickGroup { owner: None, set: None, picks: world });
     }
     for (index, picks) in hero_groups {
-        groups.push((Some(index), picks));
+        let gear = picks.iter().filter(|p| !p.slot.eq_ignore_ascii_case(HERO_EFFECT_SLOT)).count();
+        let set = catalog.heroes[index].sets.iter().position(|s| s.pieces.len() == gear && loadout.wears(&s.pieces));
+        groups.push(PickGroup { owner: Some(index), set, picks });
     }
     groups
 }
@@ -230,8 +256,9 @@ pub fn show(
     let mut answer = Answer::default();
     let mut clear_all = false;
     title_bar(ui, tr!(MyPicks), Some(tr!(PresetsNote)), None, |ui| {
-        let button = ui.add_enabled(!loadout.is_empty(), egui::Button::new(tr!(ClearAll)));
-        clear_all = button.on_hover_text(tr!(ClearAllHint)).clicked();
+        let button = ui.add_enabled(!loadout.is_empty() && bar.filter.trim().is_empty(), egui::Button::new(tr!(ClearAll)));
+        clear_all = button.on_hover_text(tr!(ClearAllHint))
+            .on_disabled_hover_text(if loadout.is_empty() { tr!(PickFirst) } else { tr!(ClearFilterFirst) }).clicked();
         let share = ui.add_enabled(!loadout.is_empty(), egui::Button::new(tr!(Share)));
         answer.share = share.on_hover_text(tr!(ShareHint)).on_disabled_hover_text(tr!(PickFirst)).clicked();
         answer.take_code = ui.button(tr!(UseCode)).on_hover_text(tr!(UseCodeHint)).clicked();
@@ -248,57 +275,138 @@ pub fn show(
         ui.data_mut(|data| data.insert_temp(picks_cache_id(), Arc::clone(&cache)));
     }
 
-    if let Some(game) = game {
-        let (added, changed, removed) = cache.delta;
-        let scope_changed = game.effects_for != *loadout.effects_for() && loadout.picks().iter().any(dme_core::apply::is_for_heroes);
-        if !loadout.is_empty() || removed > 0 {
-            ui.horizontal_wrapped(|ui| {
+    if !loadout.is_empty() || cache.delta.2 > 0 {
+        ui.horizontal_wrapped(|ui| {
+            if !loadout.is_empty() {
+                super::search_field(ui, super::search_id(), &mut bar.filter, tr!(FindPick), 222.0);
+            }
+            if let Some(game) = game {
+                let (added, changed, removed) = cache.delta;
+                let scope_changed = game.effects_for != *loadout.effects_for() && loadout.picks().iter().any(dme_core::apply::is_for_heroes);
                 if !loadout.is_empty() {
                     let button = ui.add_enabled(can_apply, egui::Button::new(tr!(ApplyOnly)));
                     answer.apply = button.on_hover_text(tr!(ApplyOnlyHint)).clicked();
                 }
                 if added + changed + removed > 0 {
-                    ui.label(RichText::new(tr!(SelectionDiff, added, changed, removed)).color(theme::accent_text()).small());
+                    ui.label(dim(tr!(SelectionDiff)).small());
+                    for (count, label, ink) in [
+                        (added, tr!(ChangesAdded, added), theme::good()),
+                        (changed, tr!(ChangesChanged, changed), theme::accent_text()),
+                        (removed, tr!(ChangesRemoved, removed), theme::warn()),
+                    ] {
+                        if count > 0 {
+                            ui.label(RichText::new(label).color(ink).strong().small());
+                        }
+                    }
                 } else if !scope_changed {
                     ui.label(dim(tr!(PicksUnchanged)).small());
                 }
                 if scope_changed {
                     ui.label(dim(tr!(ScopeDiff)).small());
                 }
-            });
-        }
+            }
+        });
+        ui.add_space(4.0);
     }
-    preset_bar(ui, presets.all(), &cache.preset_changes, bar, loadout, &mut answer);
-    preset_card(ui, presets, &cache, bar, loadout, &mut answer);
+    let has_sets = catalog.heroes.iter().any(|hero| !hero.sets.is_empty());
+    if has_sets || !loadout.is_empty() || !presets.all().is_empty() {
+        egui::Frame::new()
+            .fill(theme::panel())
+            .stroke(Stroke::new(1.0, theme::line()))
+            .corner_radius(CornerRadius::same(theme::ROUND))
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if has_sets {
+                    answer.item_preset = item_presets(ui, bar.filter.trim().is_empty());
+                }
+                if !loadout.is_empty() || !presets.all().is_empty() {
+                    preset_bar(ui, presets.all(), &cache.preset_changes, bar, loadout, &mut answer);
+                }
+            });
+        preset_card(ui, presets, &cache, bar, loadout, &mut answer);
+    }
 
     if loadout.is_empty() {
-        ui.add_space((ui.available_height() * 0.2).max(0.0));
+        bar.filter.clear();
+        ui.add_space(((ui.available_height() - 160.0) * 0.4).max(0.0));
         ui.vertical_centered(|ui| {
-            ui.label(crate::theme::title(tr!(NothingPicked), 20.0));
+            let (icon, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
+            super::icons::paint(ui.painter(), super::icons::Icon::Picks, icon, theme::accent_text());
+            ui.add_space(6.0);
+            ui.label(theme::title(tr!(NothingPicked), 20.0));
             ui.add_space(4.0);
             ui.label(dim(match loadout.kept_away().len() {
                 0 => tr!(NothingPickedHow).to_string(),
                 1 => tr!(OneAway).to_string(),
                 many => tr!(ManyAway, count = many),
             }));
+            if loadout.kept_away().is_empty() {
+                ui.add_space(10.0);
+                ui.allocate_ui(vec2(264.0, 36.0), |ui| {
+                    ui.horizontal(|ui| {
+                        answer.browse_heroes = ui.add_sized([128.0, 36.0], egui::Button::new(tr!(NavHeroes))).clicked();
+                        if ui.add_sized([128.0, 36.0], egui::Button::new(tr!(NavWorld))).clicked() {
+                            answer.open = Some(Open { hero: None, row: Row::Slot(trails::SLOT.to_string()), search: String::new() });
+                        }
+                    });
+                });
+            }
         });
         return answer;
     }
 
+    let filter = bar.filter.trim().to_lowercase();
+    let mut any = false;
     egui::ScrollArea::vertical().id_salt("all picks").auto_shrink(false).show(ui, |ui| {
-        for (hero_index, picks) in &cache.groups {
-            let owner = hero_index.and_then(|index| catalog.heroes.get(index));
+        for group in &cache.groups {
+            let owner = group.owner.and_then(|index| catalog.heroes.get(index));
+            let set = owner.and_then(|hero| hero.sets.get(group.set?));
             let id = owner.map(|hero| hero.id.as_str());
-            ui.add_space(6.0);
+            let group_name = owner.map_or(tr!(TheWorld), |hero| hero.name.as_str());
+            let show_group = super::fits(group_name, &filter)
+                || owner.is_some_and(|hero| hero.aliases.iter().any(|s| super::fits(s, &filter)))
+                || set.is_some_and(|set| matches_set(catalog, set, &filter));
+            let visible: Vec<_> = group.picks.iter().filter(|pick| {
+                if show_group {
+                    return true;
+                }
+                let view = pick_display(catalog, owner, pick);
+                super::fits(view.label, &filter) || super::fits(&view.value, &filter)
+                    || (pick.slot != HERO_EFFECT_SLOT && catalog.english.get(&pick.item).is_some_and(|name| super::fits(name, &filter)))
+            }).collect();
+            if visible.is_empty() {
+                continue;
+            }
+            any = true;
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(owner.map_or(tr!(TheWorld), |hero| hero.name.as_str())).size(17.0).strong());
-                ui.label(dim(tr!(PickCount, count = picks.len())).small());
+                let (portrait, _) = ui.allocate_exact_size(vec2(44.0, 27.0), Sense::hover());
+                if ui.is_rect_visible(portrait) {
+                    if let Some(owner) = owner {
+                        super::tiles::fill_with(ui.painter(), pictures, owner.picture.as_deref(), portrait, 5, 1.0);
+                    } else {
+                        ui.painter().rect_filled(portrait, CornerRadius::same(5), theme::card_hover());
+                        super::icons::paint(ui.painter(), super::icons::Icon::World, egui::Rect::from_center_size(portrait.center(), vec2(21.0, 21.0)), theme::text());
+                    }
+                }
+                ui.label(theme::title(group_name, 17.0));
+                ui.label(dim(tr!(PickCount, count = visible.len())).small());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(14.0);
-                    let hint = if owner.is_some() { tr!(ResetHeroHint) } else { tr!(ResetWorldHint) };
-                    if ui.add(egui::Button::new(dim(tr!(Reset))).frame(false)).on_hover_text(hint).clicked() {
-                        loadout.clear_owner(id);
-                        answer.changed = true;
+                    if filter.is_empty() {
+                        let hint = if owner.is_some() { tr!(ResetHeroHint) } else { tr!(ResetWorldHint) };
+                        if ui.add(egui::Button::new(dim(tr!(Reset))).frame(false)).on_hover_text(hint).clicked() {
+                            loadout.clear_owner(id);
+                            answer.changed = true;
+                        }
+                    }
+                    if let Some(set) = set {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if set_link(ui, catalog, set) {
+                                answer.open = Some(Open { hero: id.map(str::to_string), row: Row::Sets, search: set.name.clone() });
+                            }
+                        });
                     }
                 });
             });
@@ -307,10 +415,14 @@ pub fn show(
             let room = (ui.available_width() - 14.0).max(0.0);
             let columns = (((room + GAP) / (PICK_WIDTH + GAP)).floor() as usize).max(1);
             let width = ((room + GAP) / columns as f32 - GAP).max(0.0);
-            for line in picks.chunks(columns) {
+            for line in visible.chunks(columns) {
+                if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, vec2(room, ROW_HEIGHT))) {
+                    ui.allocate_space(vec2(room, ROW_HEIGHT));
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(GAP, 4.0);
-                    for pick in line {
+                    for &pick in line {
                         let view = pick_display(catalog, owner, pick);
                         let look = RowLook {
                             label: view.label,
@@ -318,6 +430,7 @@ pub fn show(
                             picture: view.picture,
                             band: view.band,
                             open: false,
+                            in_picks: true,
                             clear_hint: tr!(TakePickOff),
                             has_warning: view.has_warning,
                             color_dot: view.color_dot,
@@ -329,7 +442,7 @@ pub fn show(
                                     pictures,
                                     &look,
                                     view.has_effect,
-                                    || view.value,
+                                    || Cow::Borrowed(view.value.as_ref()),
                                     || view.gaps.and_then(gaps_note),
                                 )
                             })
@@ -339,14 +452,62 @@ pub fn show(
                             answer.changed = true;
                         }
                         if said.clicked {
-                            answer.open = Some(Open { hero: id.map(str::to_string), row: view.target_row, search: String::new() });
+                            answer.open = Some(Open { hero: id.map(str::to_string), row: view.target_row(), search: String::new() });
                         }
                     }
                 });
             }
         }
+        if !any {
+            ui.add_space(22.0);
+            ui.vertical_centered(|ui| {
+                ui.label(dim(tr!(NothingNamed)));
+                if ui.button(tr!(ClearSearch)).clicked() {
+                    bar.filter.clear();
+                }
+            });
+        }
     });
     answer
+}
+
+fn matches_set(catalog: &Catalog, set: &Set, filter: &str) -> bool {
+    super::fits(&set.name, filter)
+        || catalog.english.get(&set.key).is_some_and(|name| super::fits(name, filter))
+        || set.rarity.and_then(|rank| catalog.rarities.get(rank)).is_some_and(|rarity| {
+            super::fits(&rarity.name, filter) || super::fits(&rarity.id, filter)
+        })
+}
+
+fn set_link(ui: &mut Ui, catalog: &Catalog, set: &Set) -> bool {
+    let (title, ink) = match rarity::named(&catalog.rarities, set.rarity) {
+        Some((rarity, color)) => (format!("{rarity} · {}", set.name), color),
+        None => (set.name.clone(), theme::text_dim()),
+    };
+    let facet = egui::Atom::paint(vec2(12.0, 12.0), move |ui, args| super::tiles::facet(ui.painter(), args.rect.center(), 6.0, ink));
+    let label = egui::Button::new((facet, dim(&title).small())).gap(5.0).truncate().frame_when_inactive(false);
+    ui.add(label).on_hover_text(format!("{}\n{title}", tr!(WholeSets))).clicked()
+}
+
+fn item_presets(ui: &mut Ui, unfiltered: bool) -> Option<ItemPreset> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.add_sized([0.0, 32.0], egui::Label::new(theme::title(tr!(ItemPresets), theme::BODY)).extend());
+        for (preset, hint) in [(ItemPreset::HighRarity, tr!(HighRarityHint)), (ItemPreset::SurpriseMe, tr!(SurpriseMeHint))] {
+            let icon = egui::Atom::paint(vec2(18.0, 18.0), move |ui, args| {
+                match preset {
+                    ItemPreset::HighRarity => super::tiles::facet(ui.painter(), args.rect.center(), 8.0, theme::warn()),
+                    ItemPreset::SurpriseMe => super::icons::paint(ui.painter(), super::icons::Icon::Die, args.rect, theme::accent_text()),
+                }
+            });
+            let button = ui.add_enabled(unfiltered, egui::Button::new((icon, preset.name())).gap(6.0));
+            if button.on_hover_text(hint).on_disabled_hover_text(tr!(ClearFilterForSets)).clicked() {
+                picked = Some(preset);
+            }
+        }
+        ui.label(dim(tr!(SetPerHero)).small());
+    });
+    picked
 }
 
 const PRESET_INPUT_PAD: f32 = 48.0;
@@ -364,7 +525,7 @@ fn preset_bar(ui: &mut Ui, presets: &[Preset], changes: &[PresetChanges], bar: &
         egui::ScrollArea::vertical().id_salt("presets").max_height(CHIPS_HIGH).auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                ui.label(dim(tr!(Presets)));
+                ui.add_sized([0.0, 28.0], egui::Label::new(dim(tr!(Presets))).extend());
                 for (place, preset) in presets.iter().enumerate() {
                     let worn = !loadout.is_empty() && changes.get(place).is_some_and(PresetChanges::none);
                     let said = preset_chip(ui, &preset.name, preset.picks.len(), worn, bar.open == Some(place), max_chip_wide);
@@ -386,16 +547,12 @@ fn preset_bar(ui: &mut Ui, presets: &[Preset], changes: &[PresetChanges], bar: &
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        if presets.is_empty() {
-            ui.label(dim(tr!(Presets)));
-            ui.label(dim(tr!(NoneYet)).small());
-            ui.add_space(10.0);
-        }
         let can_save = !loadout.is_empty();
         let hint = if can_save { tr!(PresetNameHint) } else { tr!(PickFirst) };
         let hint_text_w = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(theme::BODY), theme::text_dim()).size().x;
         let input_wide = preset_input_width(hint_text_w, bar_wide);
-        let typed = ui.add_enabled(can_save, egui::TextEdit::singleline(&mut bar.name).hint_text(hint).char_limit(LONGEST_NAME).desired_width(input_wide));
+        let typed = ui.add_enabled(can_save, egui::TextEdit::singleline(&mut bar.name)
+            .id(egui::Id::unique(NEW_NAME)).hint_text(hint).char_limit(LONGEST_NAME).desired_width(input_wide));
         let entered = typed.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let named = can_save && !bar.name.trim().is_empty();
         let save = ui.add_enabled(named, egui::Button::new(tr!(SaveAsPreset)));
@@ -408,7 +565,6 @@ fn preset_bar(ui: &mut Ui, presets: &[Preset], changes: &[PresetChanges], bar: &
             }
         }
     });
-    ui.add_space(6.0);
 }
 
 fn preset_card(ui: &mut Ui, presets: &Presets, cache: &PicksCache, bar: &mut PresetBar, loadout: &Loadout, answer: &mut Answer) {
@@ -498,7 +654,7 @@ fn preset_card(ui: &mut Ui, presets: &Presets, cache: &PicksCache, bar: &mut Pre
                 Some(Asked::Name { typed, opened }) => {
                     ui.horizontal_wrapped(|ui| {
                         let wide = ui.available_width().clamp(120.0, 240.0);
-                        let edit = ui.add(egui::TextEdit::singleline(typed).char_limit(LONGEST_NAME).desired_width(wide));
+                        let edit = ui.add(egui::TextEdit::singleline(typed).id(egui::Id::unique(RENAME)).char_limit(LONGEST_NAME).desired_width(wide));
                         if std::mem::take(opened) {
                             edit.request_focus();
                         }
@@ -617,7 +773,13 @@ struct PickDisplay<'a> {
     has_effect: bool,
     color_dot: Option<[u8; 3]>,
     gaps: Option<&'a [dme_core::catalog::Gap]>,
-    target_row: Row,
+    slot: Option<&'a str>,
+}
+
+impl PickDisplay<'_> {
+    fn target_row(&self) -> Row {
+        self.slot.map_or(Row::Sets, |id| Row::Slot(id.to_owned()))
+    }
 }
 
 fn pick_display<'a>(catalog: &'a Catalog, owner: Option<&'a Hero>, pick: &'a Pick) -> PickDisplay<'a> {
@@ -639,7 +801,7 @@ fn pick_display<'a>(catalog: &'a Catalog, owner: Option<&'a Hero>, pick: &'a Pic
             has_effect: true,
             color_dot: effect.and_then(|effect| effect_color(effect, pick.style)),
             gaps: None,
-            target_row: Row::Sets,
+            slot: None,
         };
     }
     let id = owner.map(|hero| hero.id.as_str());
@@ -663,7 +825,7 @@ fn pick_display<'a>(catalog: &'a Catalog, owner: Option<&'a Hero>, pick: &'a Pic
         has_effect: pick.effective_effect().is_some(),
         color_dot,
         gaps: entry.map(|entry| entry.gaps.as_slice()),
-        target_row: Row::Slot(pick.slot.clone()),
+        slot: Some(&pick.slot),
     }
 }
 
@@ -673,6 +835,122 @@ mod tests {
 
     use super::super::tests::page_frame;
     use super::*;
+
+    #[test]
+    fn typing_filters_picks_without_stealing_preset_names_or_their_escape_key() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(656.0, 620.0));
+        let mut loadout = Loadout::from_picks([Pick::world("courier", "1")]);
+        let mut pictures = Pictures::test_inert(&ctx);
+        let mut bar = PresetBar::default();
+        let mut draw = |bar: &mut PresetBar, events| {
+            page_frame(&ctx, screen, events, |ui| {
+                bar.type_to_search(&ctx);
+                show(ui, &Catalog::default(), &mut loadout, &mut pictures, &Presets::default(), bar, None, false);
+            });
+        };
+        let escape = || vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }];
+        draw(&mut bar, Vec::new());
+        draw(&mut bar, vec![egui::Event::Text("courier".into())]);
+        assert_eq!(bar.filter, "courier");
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(NEW_NAME)));
+        draw(&mut bar, vec![egui::Event::Text("Evening".into())]);
+        assert_eq!(bar.name, "Evening");
+        draw(&mut bar, escape());
+        assert_eq!(bar.filter, "courier");
+        draw(&mut bar, escape());
+        assert!(bar.filter.is_empty());
+        assert_eq!(bar.name, "Evening");
+    }
+
+    #[test]
+    fn filtering_picks_finds_the_hero_slot_or_item_and_hides_group_resets_until_cleared() {
+        use egui::epaint::Shape;
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, false);
+        let mut pictures = Pictures::test_inert(&ctx);
+        let entry = |id: &str, name: &str| Entry {
+            id: id.into(), name: name.into(), picture: None, styles: vec![], rarity: None, worn_in: None, persona: None, gaps: vec![],
+        };
+        let slot = |id: &str, name: &str| Slot {
+            id: id.into(), name: id.into(), default: entry("0", "Default"), items: vec![entry(if id == "head" { "2" } else { "1" }, name)], effects: Default::default(), shared_with: vec![],
+        };
+        let axe = Hero {
+            id: "npc_dota_hero_axe".into(), name: "Axe".into(), aliases: vec!["Mogul".into()], attribute: None, picture: None, sets: vec![],
+            slots: vec![slot("weapon", "Blade"), slot("head", "Шлем")],
+        };
+        let mut catalog = Catalog { heroes: vec![axe], world: vec![slot("courier", "Hyeonmu")], ..Default::default() };
+        catalog.english.insert("2".into(), "Helmet".into());
+        catalog.rebuild_indexes();
+        let mut loadout = Loadout::from_picks([
+            Pick::hero("npc_dota_hero_axe", "weapon", "1"),
+            Pick::hero("npc_dota_hero_axe", "head", "2"),
+            Pick::world("courier", "1"),
+        ]);
+        let before = loadout.clone();
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(656.0, 620.0)));
+        for (filter, expected) in [
+            ("", [true, true, true]),
+            (" aXe ", [true, true, false]),
+            ("mogul", [true, true, false]),
+            ("weap", [true, false, false]),
+            ("шле", [false, true, false]),
+            ("helm", [false, true, false]),
+            ("hye", [false, false, true]),
+            ("missing", [false, false, false]),
+        ] {
+            let mut bar = PresetBar { filter: filter.into(), ..Default::default() };
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    show(ui, &catalog, &mut loadout, &mut pictures, &Presets::default(), &mut bar, None, false);
+                });
+            });
+            output.textures_delta.clear();
+            let seen = |s: &str| output.shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text() == s));
+            for clipped in &output.shapes {
+                if let Shape::Text(t) = &clipped.shape && matches!(t.galley.text(), "Blade" | "Шлем" | "Hyeonmu") {
+                    let name = t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(output.shapes.iter().any(|c| matches!(&c.shape,
+                        Shape::Rect(r) if r.fill == theme::card() && r.rect.contains_rect(name) && r.rect.height() == ROW_HEIGHT
+                    )), "pick name should fit inside its card");
+                }
+            }
+            assert_eq!(["Blade", "Шлем", "Hyeonmu"].map(seen), expected, "{filter}");
+            assert_eq!(seen(tr!(Reset)), filter.is_empty());
+            assert_eq!(seen(tr!(NothingNamed)), !expected.contains(&true));
+            assert_eq!(loadout, before);
+        }
+    }
+
+    #[test]
+    fn a_whole_set_can_be_found_in_both_languages_and_loses_its_label_with_a_piece() {
+        use dme_core::catalog::Rarity;
+        let pieces = [Pick::hero("axe", "back", "1"), Pick::hero("axe", "head", "2")];
+        let set = Set { key: "stone".into(), name: "Камень".into(), picture: None, pieces: pieces.to_vec(), rarity: Some(0) };
+        let hero = Hero {
+            id: "axe".into(), name: "Axe".into(), aliases: vec![], attribute: None, picture: None, sets: vec![set], slots: vec![],
+        };
+        let mut catalog = Catalog { heroes: vec![hero], ..Default::default() };
+        catalog.rarities.push(Rarity { id: "immortal".into(), name: "Бессмертный".into(), color: [0; 3] });
+        catalog.english.insert("stone".into(), "Stone Armor".into());
+        catalog.rebuild_indexes();
+        let mut loadout = Loadout::from_picks(pieces);
+        loadout.set(Pick::hero("axe", "head", "2").styled(2));
+        loadout.set_hero_effect_with_style("axe", Some(15), 3);
+        let groups = group_active_picks(&catalog, &loadout);
+        let set = &catalog.heroes[0].sets[groups[0].set.unwrap()];
+        for query in ["stone", "каме", "immortal", "бессмер"] {
+            assert!(matches_set(&catalog, set, query));
+        }
+        assert!(!matches_set(&catalog, set, "arcana"));
+        loadout.set(Pick::hero("axe", "weapon", "4"));
+        assert_eq!(group_active_picks(&catalog, &loadout)[0].set, None);
+        loadout.clear(Some("axe"), "weapon");
+        loadout.clear(Some("axe"), "head");
+        assert_eq!(group_active_picks(&catalog, &loadout)[0].set, None);
+    }
 
     #[test]
     fn changes_count_slots_once_regardless_of_order_and_case() {
@@ -701,7 +979,7 @@ mod tests {
         let first = refresh_cache(None, &catalog, &presets, &loadout, &[]);
         let second = refresh_cache(Some(Arc::clone(&first)), &catalog, &presets, &loadout, &[]);
         assert!(Arc::ptr_eq(&first, &second), "unchanged state reuses the entire cache");
-        assert_eq!(first.groups.iter().map(|(owner, _)| *owner).collect::<Vec<_>>(), [None, Some(0), Some(1)], "world first, then hero grid order");
+        assert_eq!(first.groups.iter().map(|g| g.owner).collect::<Vec<_>>(), [None, Some(0), Some(1)], "world first, then hero grid order");
         assert_eq!(first.preset_changes, [PresetChanges { picks: (0, 0, 1), scope: false }]);
 
         loadout.clear(Some("npc_dota_hero_lina"), "weapon");
@@ -709,7 +987,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &third));
         assert!(Arc::ptr_eq(&first.settled, &third.settled), "loadout edit reuses settled presets");
         assert!(third.preset_changes[0].none());
-        assert_eq!(third.groups.iter().map(|(owner, _)| *owner).collect::<Vec<_>>(), [None, Some(0)]);
+        assert_eq!(third.groups.iter().map(|g| g.owner).collect::<Vec<_>>(), [None, Some(0)]);
 
         loadout.set_effects_for(EffectsFor::Every);
         let fourth = refresh_cache(Some(Arc::clone(&third)), &catalog, &presets, &loadout, &[]);
@@ -792,7 +1070,7 @@ mod tests {
         assert_eq!(view.picture, Some("heroes/npc_dota_hero_axe.vtex_c"));
         assert!(view.has_effect);
         assert_eq!(view.color_dot, Some([255, 202, 21]));
-        assert_eq!(view.target_row, Row::Sets);
+        assert_eq!(view.target_row(), Row::Sets);
 
         let default_style = Pick::hero("npc_dota_hero_axe", HERO_EFFECT_SLOT, "15");
         let view_def = pick_display(&catalog, Some(&catalog.heroes[0]), &default_style);
@@ -803,7 +1081,7 @@ mod tests {
         let view_plain = pick_display(&catalog, Some(&catalog.heroes[0]), &plain);
         assert_eq!(view_plain.value, "Frostbloom");
         assert_eq!(view_plain.color_dot, None);
-        assert_eq!(view_plain.target_row, Row::Sets);
+        assert_eq!(view_plain.target_row(), Row::Sets);
     }
 
     #[test]
@@ -897,7 +1175,7 @@ mod tests {
         theme::install_fonts(&ctx, false);
         theme::apply(&ctx, theme::Theme::Night);
         let narrow = vec2(420.0, 560.0);
-        let mut bar = PresetBar { name: long_latin.clone(), open: Some(0), asked: None };
+        let mut bar = PresetBar { name: long_latin.clone(), open: Some(0), ..Default::default() };
         let mut answer = Answer::default();
         let mut time = 0.0;
         let mut run = |events: Vec<egui::Event>, bar: &mut PresetBar, answer: &mut Answer| {

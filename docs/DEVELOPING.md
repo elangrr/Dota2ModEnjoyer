@@ -39,8 +39,22 @@ For package regressions, use a disposable installation and a separate data folde
 trees alone, a shader alone, both together, then a hero with trees. The first three should
 omit the item database. Compare the individual material bytes and run `dme dev check-vpk`
 against each generated directory. Test **My picks → Check and apply** on that copy with
-launch disabled. At 760 × 560, check the rarity and hero color menus as well as the first
-row of sets. At 1280 × 820, check the inline filters and swatches.
+launch disabled. At 760 × 560, check the compact navigation, rarity, style and hero color
+menus, the first row of sets and the full effect list. At 1280 × 820, check the inline filters,
+style strip and swatches. Try both languages and both themes. Switch the hero grid size with a
+filter active and check that the filter stays put and the grid size survives a restart.
+
+In **My picks**, start empty and select **High Rarity**. Check that each dressed hero
+shows a single set, click again and undo back to empty. Try **Surprise me** twice with
+a courier and a whole-hero effect selected. Both should stay and heroes with other sets
+should change. Save one roll, try another and use the saved preset to get the same items
+back. Check the full selection on the disposable install and verify the package as above.
+
+Search by an alias, slot, item, set or set rarity. Hidden picks must survive the search and
+the group reset buttons must be unavailable until the search is clear. Check that typing a
+preset name still works. Press Ctrl+F to return to search. Check all four Settings tabs at
+minimum height, then open the hero pool directly from Draft. In Builds, try the section
+buttons with a build that needs scrolling.
 
 On the disposable copy, use `--dota <copy> --data-dir <scratch> --no-start --no-glass
 --no-restart --screenshot out.png --size 760x560 --open setup`. Alter a byte of a generated

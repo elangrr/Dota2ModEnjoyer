@@ -16,7 +16,7 @@ use super::draft::{delta_color, paint_structured_reasons};
 use super::tiles;
 use super::widgets::{self, Asked, Fetched, LINE_HIGH, Line, RANKS_WIDE, SOURCE_PAGE};
 use super::{dim, hero_name_of, title_bar};
-use crate::lang::{signed, words};
+use crate::lang::{self, T, signed, words};
 use crate::pictures::Pictures;
 use crate::theme;
 use crate::worker::Failure;
@@ -171,7 +171,25 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
         return answer;
     };
 
-    ui.label(dim(tr!(BuildSample, patch = builds.patch, count = with_spaces(build.matches))).small());
+    let links_id = ui.make_persistent_id(("build jumps", &hero.id));
+    let show_links = ui.data(|d| d.get_temp::<bool>(links_id)).unwrap_or(false);
+    let mut jump = None;
+    ui.horizontal(|ui| {
+        ui.label(dim(tr!(BuildSample, patch = builds.patch, count = with_spaces(build.matches))).small());
+        if show_links {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for section in [T::PartTalents, T::PartSkills, T::PartCore, T::PartStart] {
+                    if section == T::PartTalents && cached.talent_rows.is_empty() {
+                        continue;
+                    }
+                    if ui.link(egui::RichText::new(lang::t(section)).size(13.0).color(theme::accent_text())).clicked() {
+                        jump = Some(section);
+                    }
+                }
+            });
+        }
+    });
     let own = texts.talents(&hero.id);
     let (grows, stays) = if cached.neutrals.is_some() { (GROWS + NEUTRAL_GROWS, STAYS + NEUTRAL_STAYS) } else { (GROWS, STAYS) };
     let larger = ((ui.available_height() - stays) / grows).clamp(1.0, MOST_LARGER);
@@ -179,9 +197,12 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
     let line = item.y + under(item);
     let content_wide = (ui.available_width() - LABEL - SCROLL_BAR).max(120.0);
 
-    egui::ScrollArea::vertical().id_salt("build").auto_shrink(false).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = (5.0 * larger).round();
-        ui.add_space(2.0);
+    let scroll = egui::ScrollArea::vertical().id_salt(("build", &hero.id)).auto_shrink(false).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = (8.0 * larger).round();
+        if jump == Some(T::PartStart) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        ui.add_space(4.0);
 
         let start_rows = wrap_item_rows(&cached.start, item, content_wide, |b| b.bought.copies);
         let start_high = row_stack_height(line, start_rows.len());
@@ -206,6 +227,9 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
         let core_line = core_item.y + under(core_item);
         let core_rows = wrap_item_rows_with_gap(&cached.core, core_item, content_wide, CORE_GAP, |_| 1);
         let core_high = row_stack_height(core_line.max(line), core_rows.len());
+        if jump == Some(T::PartCore) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
         part(ui, tr!(PartCore), tr!(PartCoreNote), core_high, |ui| {
             if cached.core.is_empty() {
                 ui.label(dim(tr!(NoCore)).small());
@@ -285,6 +309,9 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
         }
 
         let skills_high = (POINT * larger).round() + OVER + if cached.fallback_order_role.is_some() { 18.0 } else { 0.0 };
+        if jump == Some(T::PartSkills) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
         part(ui, tr!(PartSkills), tr!(PartSkillsNote), skills_high, |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
@@ -297,7 +324,10 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
             });
         });
         if !cached.talent_rows.is_empty() {
-            let high = (TALENT * larger).round();
+            if jump == Some(T::PartTalents) {
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+            }
+            let high = (TALENT * larger).round().max(29.0);
             let note = if cached.counted_talents { tr!(TalentsCounted) } else { tr!(TalentsNotCounted) };
             part(ui, tr!(PartTalents), note, 4.0 * high + 3.0 * BETWEEN_TALENTS, |ui| talents(ui, &cached.talent_rows, build, high, cached.counted_talents));
         }
@@ -326,6 +356,11 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Answer {
             });
         });
     });
+    let overflow = scroll.content_size.y > scroll.inner_rect.height() + 1.0;
+    if overflow != show_links {
+        ui.data_mut(|d| d.insert_temp(links_id, overflow));
+        ui.ctx().request_repaint();
+    }
     answer
 }
 
@@ -363,6 +398,8 @@ fn role_pill(ui: &mut Ui, pictures: &mut Pictures, pill: &CachedRole, active: bo
         painter.galley(pos2(name_x, rect.center().y - name_galley.size().y / 2.0), name_galley, name_ink);
         painter.galley(pos2(pct_x, rect.center().y - pct_galley.size().y / 2.0), pct_galley, pct_ink);
     }
+    theme::focus_ring(ui, &response, rect);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, words::role(pill.role)));
     response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr!(RoleHint))
 }
 
@@ -563,6 +600,8 @@ fn part(ui: &mut Ui, name: &str, note: &str, high: f32, add: impl FnOnce(&mut Ui
 
 fn part_styled(ui: &mut Ui, name: &str, note: &str, highlight_gold_line: bool, high: f32, add: impl FnOnce(&mut Ui)) {
     let label_w = LABEL - GAP;
+    let divider = ui.next_widget_position() - vec2(0.0, ui.spacing().item_spacing.y * 0.5);
+    ui.painter().hline(divider.x..=(divider.x + ui.available_width() - SCROLL_BAR).max(divider.x), divider.y, Stroke::new(1.0, theme::line().gamma_multiply(0.75)));
     let note_job = if highlight_gold_line
         && let Some((first, second)) = note.split_once('\n')
     {
@@ -582,7 +621,7 @@ fn part_styled(ui: &mut Ui, name: &str, note: &str, highlight_gold_line: bool, h
         let (rect, _) = ui.allocate_exact_size(vec2(label_w, row_high), Sense::hover());
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
-            let title = widgets::ellipsized_galley(painter, name, theme::heavy(14.0), theme::text(), rect.width(), 1);
+            let title = widgets::ellipsized_galley(painter, name, theme::heavy(14.5), theme::text(), rect.width(), 1);
             painter.galley(rect.left_top() + vec2(0.0, 1.0), title, theme::text());
             painter.galley(rect.left_top() + vec2(0.0, 20.0), note_galley, theme::text_dim());
         }
@@ -670,12 +709,17 @@ fn item_tile(ui: &mut Ui, pictures: &mut Pictures, size: egui::Vec2, shown: &Sho
         for copy in 0..count {
             let room = Rect::from_min_size(rect.min + vec2((size.x + 2.0) * copy as f32, 0.0), size);
             tiles::fill_with(painter, pictures, Some(shown.picture), room, ROUND, 1.0);
-            if shown.highlight_good {
-                painter.rect_stroke(room, CornerRadius::same(ROUND), Stroke::new(1.5, theme::good()), StrokeKind::Inside);
-            }
+            let border = if shown.highlight_good {
+                Stroke::new(1.5, theme::good())
+            } else if response.hovered() {
+                Stroke::new(1.5, theme::accent())
+            } else {
+                Stroke::new(1.0, Color32::from_white_alpha(32))
+            };
+            painter.rect_stroke(room, CornerRadius::same(ROUND), border, StrokeKind::Inside);
         }
         if let Some(corner) = shown.corner.or(how_many.as_deref()) {
-            let words = painter.layout_no_wrap(corner.to_string(), FontId::proportional(10.0 + 2.0 * more), Color32::WHITE);
+            let words = painter.layout_no_wrap(corner.to_string(), theme::heavy(10.5 + 2.0 * more), Color32::WHITE);
             let plate = Rect::from_min_size(pos2(rect.right() - words.size().x - 6.0, rect.top() + size.y - words.size().y - 2.0), words.size() + vec2(6.0, 2.0));
             painter.rect_filled(plate, CornerRadius { nw: 5, ne: 0, sw: 0, se: ROUND }, Color32::from_black_alpha(200));
             painter.galley(plate.min + vec2(3.0, 1.0), words, Color32::WHITE);
